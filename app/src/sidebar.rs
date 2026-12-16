@@ -24,6 +24,8 @@ pub struct SidebarState {
     pub(crate) settings: Option<(i64, ClaudeOptions)>,
     /// The "New session in a worktree" dialog.
     pub(crate) worktree: Option<Worktree>,
+    /// "Resume a conversation?": the session and the folder's past conversations.
+    pub(crate) resume: Option<(i64, Vec<crate::resume::Past>)>,
     pub armed: Option<(Target, Instant)>,
 }
 
@@ -245,6 +247,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     new_project_field(app, ui);
     settings_dialog(app, ui);
     worktree_dialog(app, ui);
+    crate::resume::dialog(app, ui);
     ui.add_space(4.0);
     let projects = app.store.projects().unwrap_or_default();
     if projects.is_empty() {

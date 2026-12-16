@@ -286,6 +286,16 @@ impl Store {
             .optional()
     }
 
+    /// Points the session at another Claude conversation, e.g. one picked to resume.
+    pub fn set_claude_id(&self, id: i64, claude_id: &str) -> Result<()> {
+        self.conn
+            .execute(
+                "UPDATE sessions SET claude_id=?2 WHERE id=?1",
+                params![id, claude_id],
+            )
+            .map(drop)
+    }
+
     pub fn delete_session(&self, id: i64) -> Result<()> {
         self.conn
             .execute("DELETE FROM sessions WHERE id=?1", [id])

@@ -6,6 +6,7 @@ mod hook;
 mod notify;
 mod overview;
 mod palette;
+mod resume;
 mod session;
 mod sidebar;
 mod term;
@@ -286,6 +287,22 @@ impl App {
             .is_some_and(|l| !l.terminal.exited())
     }
 
+    /// Before a session's first launch, asks whether to pick up one of the
+    /// folder's earlier Claude conversations. Asked once per session.
+    fn offer_resume(&mut self, session_id: i64, claude_id: Option<&str>, dir: &str) -> bool {
+        let key = resume::asked_key(session_id);
+        let started = claude_id.is_none_or(|u| session::find_transcript(u).is_some());
+        if started || matches!(self.store.setting(&key), Ok(Some(_))) {
+            return false;
+        }
+        let past = resume::past_sessions(std::path::Path::new(dir), claude_id);
+        if past.is_empty() {
+            return false;
+        }
+        self.ui_state.resume = Some((session_id, past));
+        true
+    }
+
     /// Selecting a session is the only thing that launches it.
     pub(crate) fn open_session(&mut self, ctx: &egui::Context, session_id: i64) {
         self.selected = Some(session_id);
@@ -304,6 +321,9 @@ impl App {
         let Some(route) = self.report(self.store.route(s.route_id)) else {
             return;
         };
+        if self.offer_resume(session_id, s.claude_id.as_deref(), &route.path) {
+            return;
+        }
         // Claude only writes a transcript after the first prompt; resuming an
         // id without one exits at once, so a fresh id is started instead.
         let program = s.claude_id.as_ref().map(|uuid| {
