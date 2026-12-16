@@ -87,7 +87,7 @@ fn stacked_toast(app: &mut App, ui: &mut egui::Ui, sid: i64) {
             ui.horizontal(|ui| {
                 now = ui
                     .add(theme::primary_button("Send now"))
-                    .on_hover_text("Interrupt the running leg and run this one")
+                    .on_hover_text("Send it to Claude now; the running leg keeps going")
                     .clicked();
                 keep = ui.button("Keep queued").clicked();
             });
@@ -718,16 +718,29 @@ fn queued_card(
         if edit_text(ui, st, g, action) {
             return;
         }
-        if let Some((_, name)) = q.milestone {
-            ui.add(
-                egui::Label::new(RichText::new(format!("◆ {name}")).small().color(MUTED()))
+        let origin = g.stacked.then_some("from Claude's prompt");
+        let milestone = q.milestone.map(|(_, name)| format!("◆ {name}"));
+        let tags: Vec<String> = milestone
+            .into_iter()
+            .chain(origin.map(String::from))
+            .collect();
+        if !tags.is_empty() {
+            let r = ui.add(
+                egui::Label::new(RichText::new(tags.join(" · ")).small().color(MUTED()))
                     .selectable(false),
             );
+            if g.stacked {
+                r.on_hover_text(
+                    "Typed in Claude's prompt while it worked, then queued by the hook",
+                );
+            }
         }
         ui.horizontal(|ui| {
             let send = ui
                 .add_enabled(q.live, egui::Button::new("Pass now").small())
-                .on_hover_text("Interrupt the running leg and run this one now")
+                .on_hover_text(
+                    "Send it to Claude now as a plain prompt; the running leg keeps going",
+                )
                 .on_disabled_hover_text("Open the session first");
             if send.clicked() {
                 *action = Some(CardAction::SendNow(g.id));
@@ -927,12 +940,13 @@ fn drop_target(
     let Some(pos) = ui.ctx().pointer_latest_pos() else {
         return;
     };
+    let (over_trash, trash_top) = trash(ui, pos);
     // Slot k = before card k; rects.len() = after the last one.
     let slot = rects
         .iter()
         .position(|r| pos.y < r.center().y)
         .unwrap_or(rects.len());
-    let unchanged = slot == from || slot == from + 1;
+    let unchanged = over_trash || slot == from || slot == from + 1;
     if !unchanged {
         let y = match rects.get(slot) {
             Some(r) => r.top() - 3.0,
@@ -945,7 +959,12 @@ fn drop_target(
     let width = rects[from].width();
     egui::Area::new(egui::Id::unique("queue-drag-ghost"))
         .order(egui::Order::Tooltip)
-        .fixed_pos(pos - st.grab)
+        // Over the bin, the card lifts above it so the bin stays visible.
+        .fixed_pos(if over_trash {
+            egui::pos2(pos.x - st.grab.x, trash_top - 64.0)
+        } else {
+            pos - st.grab
+        })
         .interactable(false)
         .show(ui.ctx(), |ui| {
             egui::Frame::new()
@@ -961,16 +980,77 @@ fn drop_target(
                 .inner_margin(egui::Margin::symmetric(14, 8))
                 .show(ui, |ui| {
                     ui.set_width(width - 28.0);
-                    ui.label(RichText::new("Moving").small().color(BATON()));
+                    let (label, color) = if over_trash {
+                        ("Delete", BRICK())
+                    } else {
+                        ("Moving", BATON())
+                    };
+                    ui.label(RichText::new(label).small().color(color));
                     ui.label(RichText::new(&queued[from].text).color(TEXT()));
                 });
         });
     if ui.input(|i| i.pointer.any_released()) {
         st.dragging = None;
-        if !unchanged {
+        if over_trash {
+            *action = Some(CardAction::Delete(id));
+        } else if !unchanged {
             let to = if slot > from { slot - 1 } else { slot };
             *action = Some(CardAction::Move(id, to));
         }
+    }
+}
+
+/// The floating bin shown at the foot of the board while a card is dragged.
+/// Returns whether the pointer is over it, so a release there deletes, and
+/// its top edge.
+fn trash(ui: &egui::Ui, pos: egui::Pos2) -> (bool, f32) {
+    let view = ui.clip_rect();
+    let size = egui::vec2(view.width().min(220.0), 52.0);
+    let rect = egui::Rect::from_center_size(
+        egui::pos2(view.center().x, view.bottom() - size.y / 2.0 - 12.0),
+        size,
+    );
+    let over = rect.contains(pos);
+    let (fill, line, text) = if over {
+        (BRICK(), BRICK(), "Release to delete")
+    } else {
+        (RAISED(), LINE_FIELD(), "Drop here to delete")
+    };
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::unique("queue-trash"),
+    ));
+    painter.rect(
+        rect,
+        theme::R_CARD,
+        if over {
+            fill.gamma_multiply(0.25)
+        } else {
+            fill
+        },
+        egui::Stroke::new(if over { 2.0 } else { 1.0 }, line),
+        egui::StrokeKind::Inside,
+    );
+    bin_icon(&painter, rect.left_center() + egui::vec2(24.0, 0.0), line);
+    painter.text(
+        rect.center() + egui::vec2(12.0, 0.0),
+        egui::Align2::CENTER_CENTER,
+        text,
+        egui::FontId::proportional(14.0),
+        if over { TEXT() } else { TEXT_2() },
+    );
+    (over, rect.top())
+}
+
+/// A small waste bin drawn with strokes: the bundled fonts carry no bin glyph.
+fn bin_icon(painter: &egui::Painter, c: egui::Pos2, color: Color32) {
+    let s = egui::Stroke::new(1.5, color);
+    let body = egui::Rect::from_center_size(c + egui::vec2(0.0, 2.0), egui::vec2(12.0, 13.0));
+    painter.rect_stroke(body, 2.0, s, egui::StrokeKind::Middle);
+    painter.hline(c.x - 8.0..=c.x + 8.0, body.top() - 2.0, s);
+    painter.hline(c.x - 3.0..=c.x + 3.0, body.top() - 5.0, s);
+    for dx in [-3.0, 0.0, 3.0] {
+        painter.vline(c.x + dx, body.top() + 3.0..=body.bottom() - 3.0, s);
     }
 }
 

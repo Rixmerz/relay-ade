@@ -37,6 +37,19 @@ pub struct Goal {
     /// A review stop, not work: auto-pass halts when it reaches it.
     #[serde(default)]
     pub checkpoint: bool,
+    /// Typed in Claude's prompt and moved here by the hook, not added in Relay.
+    #[serde(default)]
+    pub stacked: bool,
+}
+
+/// Reason recorded on a leg sent with Pass now while another leg ran.
+pub const PASSED_ALONG: &str = "Sent alongside the running leg";
+
+/// A question asks for an answer, not a state to reach: the `/goal` evaluator
+/// rejects it, so it goes to Claude as a plain prompt.
+pub fn is_question(text: &str) -> bool {
+    let t = text.trim();
+    t.ends_with('?') || t.starts_with('¿')
 }
 
 /// The legs a pasted text stands for. A list (every non-blank line starts
@@ -339,37 +352,46 @@ impl Engine {
             .retain(|g| g.id != id || g.status == GoalStatus::Doing);
     }
 
-    /// Runs a queued goal now, interrupting the current turn if needed.
-    /// A goal already running is put back at the head of the queue.
+    /// Sends a queued leg to Claude now as a plain prompt. While Claude works,
+    /// the prompt joins the running turn and the running leg keeps its goal.
     pub fn send_goal_now(&mut self, id: i64) -> Vec<Action> {
-        let Some(target) = self
+        let Some(idx) = self
             .goals
             .iter()
             .position(|g| g.id == id && g.status == GoalStatus::Queued && !g.checkpoint)
         else {
             return Vec::new();
         };
-        let mut actions = self.interrupt_prefix();
-        if let Some(d) = self.doing_index() {
-            let mut prev = self.goals.remove(d);
-            prev.status = GoalStatus::Queued;
-            self.goals.insert(0, prev);
-            actions.push(Action::Send(GOAL_CLEAR.into()));
-            self.own_clears += 1;
-            actions.push(Action::WaitMs(SETTLE_LONG_MS));
-        }
-        let idx = self.goals.iter().position(|g| g.id == id).unwrap_or(target);
-        actions.push(self.start(idx));
-        // Pass now sends the text as typed, not as a /goal.
         let text = self.goals[idx].text.clone();
+        if self.busy {
+            // Claude Code takes a prompt typed mid-turn into the running turn,
+            // so the active `/goal` and its leg keep going untouched.
+            let mut g = self.goals.remove(idx);
+            g.status = GoalStatus::Done;
+            g.started_at = Some(now_secs());
+            g.finished_at = g.started_at;
+            g.reason = Some(PASSED_ALONG.into());
+            let at = self.doing_index().map_or(0, |d| d + 1);
+            self.goals.insert(at, g);
+            return vec![Action::Send(text)];
+        }
+        let mut action = self.start(idx);
+        // Pass now sends the text as typed, not as a /goal.
         self.plain = Some(PlainLeg {
             text: text.clone(),
             seen: false,
         });
-        if let Some(Action::Send(t)) = actions.last_mut() {
+        if let Action::Send(t) = &mut action {
             *t = text;
         }
-        actions
+        vec![action]
+    }
+
+    /// Marks a leg as one the hook moved here from Claude's prompt.
+    pub fn mark_stacked(&mut self, id: i64) {
+        if let Some(g) = self.goals.iter_mut().find(|g| g.id == id) {
+            g.stacked = true;
+        }
     }
 
     /// Stops the running leg: interrupts the turn, clears its `/goal`, puts it
@@ -422,8 +444,16 @@ impl Engine {
         self.clear_pending = false;
         self.last_text = None;
         self.pending_reason = None;
+        let text = self.goals[idx].text.clone();
+        if is_question(&text) {
+            self.plain = Some(PlainLeg {
+                text: text.clone(),
+                seen: false,
+            });
+            return Action::Send(text);
+        }
         self.plain = None;
-        Action::Send(format!("/goal {}", self.goals[idx].text))
+        Action::Send(format!("/goal {text}"))
     }
 
     fn pump(&mut self) -> Vec<Action> {
@@ -719,25 +749,30 @@ mod tests {
     }
 
     #[test]
-    fn send_goal_now_requeues_running_goal() {
-        let mut e = running(&["a", "b"]);
+    fn pass_now_joins_the_running_turn_and_keeps_its_goal() {
+        let mut e = running(&["a", "b", "c"]);
         let b = e.goals()[1].id;
-        let acts = e.send_goal_now(b);
-        assert_eq!(acts.last(), Some(&Action::Send("b".into())));
-        assert!(acts.contains(&Action::Send(GOAL_CLEAR.into())));
-        assert_eq!(e.goals()[0].text, "a");
-        assert_eq!(e.goals()[0].status, GoalStatus::Queued);
-        assert_eq!(e.goals()[1].status, GoalStatus::Doing);
+        // No Esc, no `/goal clear`: just the text, typed into the turn.
+        assert_eq!(e.send_goal_now(b), vec![Action::Send("b".into())]);
+        assert_eq!(e.doing().map(|g| g.text.as_str()), Some("a"));
+        let b_goal = e.goals().iter().find(|g| g.id == b).unwrap();
+        assert_eq!(
+            (b_goal.status, b_goal.reason.as_deref()),
+            (GoalStatus::Done, Some(PASSED_ALONG))
+        );
+        // The running leg still finishes on its own goal.
+        e.on_event(met("a"));
+        assert_eq!(e.on_event(E::TurnEnd), vec![Action::Send("/goal c".into())]);
     }
 
     #[test]
-    fn a_passed_leg_is_done_when_its_own_turn_ends() {
-        let mut e = running(&["a", "b", "c"]);
-        let b = e.goals()[1].id;
-        e.send_goal_now(b);
-        // The interrupted turn of "a" ends first: "b" is not done by it.
-        e.on_event(E::TurnEnd);
-        assert_eq!(e.doing().map(|g| g.text.as_str()), Some("b"));
+    fn pass_now_while_idle_is_done_when_its_own_turn_ends() {
+        let mut e = Engine::new(Vec::new());
+        e.add_goal("b");
+        e.add_goal("a");
+        let b = e.goals()[0].id;
+        assert_eq!(e.send_goal_now(b), vec![Action::Send("b".into())]);
+        e.set_autorun(true);
         e.on_event(E::UserPrompt("b".into()));
         e.on_event(E::AssistantText("did b".into()));
         let next = e.on_event(E::TurnEnd);
@@ -746,8 +781,24 @@ mod tests {
             (b_goal.status, b_goal.summary.as_deref()),
             (GoalStatus::Done, Some("did b"))
         );
-        // The queue goes on with a normal /goal leg.
         assert_eq!(next, vec![Action::Send("/goal a".into())]);
+    }
+
+    #[test]
+    fn a_question_leg_goes_as_a_plain_prompt() {
+        let mut e = Engine::new(Vec::new());
+        assert!(e.set_autorun(true).is_empty());
+        assert_eq!(
+            e.add_goal("como va?"),
+            vec![Action::Send("como va?".into())]
+        );
+        e.on_event(E::UserPrompt("como va?".into()));
+        e.add_goal("fix the footer");
+        let next = e.on_event(E::TurnEnd);
+        assert_eq!(e.goals()[0].status, GoalStatus::Done);
+        assert_eq!(next, vec![Action::Send("/goal fix the footer".into())]);
+        assert!(is_question("¿listo"));
+        assert!(!is_question("fix why it fails"));
     }
 
     #[test]
@@ -792,17 +843,6 @@ mod tests {
         let mut e = Engine::new(vec![g]);
         assert_eq!(e.goals()[0].status, GoalStatus::Queued);
         assert!(e.on_event(E::TurnEnd).is_empty());
-    }
-
-    #[test]
-    fn own_clear_from_send_now_keeps_new_goal() {
-        let mut e = running(&["a", "b"]);
-        let b = e.goals()[1].id;
-        e.send_goal_now(b);
-        e.on_event(E::UserPrompt(GOAL_CLEAR.into()));
-        e.on_event(E::GoalCleared);
-        assert!(e.autorun);
-        assert_eq!(e.goals()[1].status, GoalStatus::Doing);
     }
 
     #[test]

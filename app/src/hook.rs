@@ -8,6 +8,8 @@ use std::io::{Read, Write};
 
 /// Prefix that marks a prompt as a goal to stack.
 pub const PREFIX: &str = ">>";
+/// Starts a prompt that goes to Claude now even while it works.
+pub const SEND_PREFIX: &str = "<<";
 /// Starts an inbox line that says Claude waits for the user (a permission
 /// prompt, a question), not a goal. Typed text cannot contain it.
 pub const NEEDS_MARK: char = '\u{1}';
@@ -100,15 +102,19 @@ pub fn busy_flag(inbox: &std::path::Path) -> std::path::PathBuf {
 /// The legs a prompt stacks: whatever follows the prefix or, while Claude is
 /// busy, the whole prompt; a pasted list becomes one leg per item. Slash
 /// commands always pass, so the user keeps control of the session
-/// (`/goal clear`, `/model`, ...).
+/// (`/goal clear`, `/model`, ...). So do a prompt starting with `<<` and a
+/// question: Claude Code hands either to the running turn, which is what a
+/// quick "how is it going?" means.
 pub fn stacked_text(prompt: &str, busy: bool) -> Vec<String> {
     let trimmed = prompt.trim_start();
-    if trimmed.starts_with('/') || is_machine(trimmed) {
+    if trimmed.starts_with('/') || trimmed.starts_with(SEND_PREFIX) || is_machine(trimmed) {
         return Vec::new();
     }
     match trimmed.strip_prefix(PREFIX) {
         Some(rest) => relay_core::engine::split_goals(rest),
-        None if busy => relay_core::engine::split_goals(trimmed),
+        None if busy && !relay_core::engine::is_question(trimmed) => {
+            relay_core::engine::split_goals(trimmed)
+        }
         None => Vec::new(),
     }
 }
@@ -202,6 +208,13 @@ mod tests {
         assert!(stacked_text("<system-reminder>x</system-reminder>", true).is_empty());
         assert!(stacked_text("The hook-n-hooks plugin sent a message:\nhi", true).is_empty());
         assert!(stacked_text("Goal set: como va?", true).is_empty());
+        assert!(stacked_text("como va?", true).is_empty());
+        assert!(stacked_text("<< look at the log too", true).is_empty());
+        assert_eq!(
+            stacked_text(">> como va?", true),
+            ["como va?"],
+            ">> still stacks"
+        );
         assert!(
             stacked_text(">> Goal cleared: x", false).len() == 1,
             "only the bare echo is Claude's"

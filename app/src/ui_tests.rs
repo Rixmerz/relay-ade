@@ -164,6 +164,56 @@ fn the_dragged_card_follows_the_pointer() {
     assert!(h.query_by_label("Moving").is_none());
 }
 
+#[test]
+fn dropping_a_card_on_the_trash_deletes_it_with_undo() {
+    let (app, sid) = app_with_goals(&["alpha goal", "beta goal"]);
+    let mut h = harness(app);
+    let beta = h.get_by_label("beta goal").rect().center();
+    // The bin shows only while a card is dragged.
+    assert!(h.query_by_label("Drop here to delete").is_none());
+    drag(&mut h, beta, egui::pos2(180.0, 762.0));
+    assert_eq!(queue(&mut h, sid), ["alpha goal"]);
+    assert!(h.state().board_state.undo.is_some());
+}
+
+#[test]
+fn a_leg_from_claudes_prompt_says_so() {
+    let (mut app, sid) = app_with_goals(&["typed in relay"]);
+    let _ = app.board(sid).add_goal("typed in claude");
+    let id = app.board(sid).goals()[1].id;
+    app.board(sid).mark_stacked(id);
+    let mut h = harness(app);
+    h.run();
+    assert_eq!(h.query_all_by_label("from Claude's prompt").count(), 1);
+}
+
+/// Renders a drag held over the trash to `target/drag-trash.png`.
+#[test]
+#[ignore = "renders with wgpu; run by hand"]
+fn render_drag_over_trash() {
+    let (app, _) = app_with_goals(&["Fix the footer links", "Write the changelog"]);
+    let mut h = harness(app);
+    let start = h.get_by_label("Write the changelog").rect().center();
+    h.hover_at(start);
+    h.run();
+    h.drag_at(start);
+    h.run();
+    for i in 1..=10 {
+        h.hover_at(start.lerp(egui::pos2(150.0, 760.0), i as f32 / 10.0));
+        h.run();
+    }
+    h.render()
+        .expect("render")
+        .save("../target/drag-trash.png")
+        .unwrap();
+    h.hover_at(egui::pos2(180.0, 500.0));
+    h.run();
+    h.render()
+        .expect("render")
+        .save("../target/drag-trash-idle.png")
+        .unwrap();
+}
+
 /// Renders a frame in the middle of a drag to `target/drag-midway.png`, for a
 /// person to look at. Needs a GPU or a software Vulkan driver.
 #[test]
@@ -1225,7 +1275,17 @@ fn a_stacked_prompt_offers_send_now() {
     h.get_by_label("Added to the queue");
     h.get_by_label("Send now").click();
     h.run_steps(3);
+    // The prompt joins the running turn; the running leg keeps its goal.
     let doing = h.state_mut().board(sid).doing().map(|g| g.text.clone());
-    assert_eq!(doing.as_deref(), Some("also fix the footer"));
+    assert_eq!(doing.as_deref(), Some("running leg"));
+    let sent = h.state_mut().board(sid).goals()[1].clone();
+    assert_eq!(
+        (sent.text.as_str(), sent.status, sent.stacked),
+        (
+            "also fix the footer",
+            relay_core::engine::GoalStatus::Done,
+            true
+        )
+    );
     assert!(h.query_by_label("Added to the queue").is_none());
 }

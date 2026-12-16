@@ -509,6 +509,9 @@ impl App {
                     // the baton passes on its own, no switch to remember.
                     let board = self.board(session_id);
                     let mut actions = board.add_goal(&text);
+                    if let Some(id) = board.goals().last().map(|g| g.id) {
+                        board.mark_stacked(id);
+                    }
                     self.needs_you.remove(&session_id);
                     let board = self.board(session_id);
                     if !board.autorun {
