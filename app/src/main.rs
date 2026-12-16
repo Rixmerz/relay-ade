@@ -1,4 +1,4 @@
-//! stax: an ADE for goal stacking with Claude Code.
+//! relay: an ADE for goal stacking with Claude Code.
 
 mod board;
 mod fonts;
@@ -12,8 +12,8 @@ mod ui_tests;
 
 use eframe::egui;
 use session::{Incoming, SessionEvent};
-use stax_core::engine::{Action, Engine};
-use stax_store::Store;
+use relay_core::engine::{Action, Engine};
+use relay_store::Store;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -52,7 +52,7 @@ pub struct App {
     flag_pending: bool,
 }
 
-/// Path of the running binary for the hook to call. After a rebuild while stax
+/// Path of the running binary for the hook to call. After a rebuild while relay
 /// runs, Linux reports the old inode as "<path> (deleted)"; the new binary sits
 /// at the plain path, which is the one that works.
 fn current_exe_path() -> Option<String> {
@@ -65,11 +65,19 @@ fn current_exe_path() -> Option<String> {
 }
 
 fn db_path() -> PathBuf {
-    let dir = dirs::data_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("stax");
+    let data = dirs::data_dir().unwrap_or_else(std::env::temp_dir);
+    let dir = data.join("relay");
+    let db = dir.join("relay.db");
+    // Relay was called stax: carry an old database over once so projects survive.
+    let old = data.join("stax").join("stax.db");
+    if !db.exists() && old.exists() {
+        let _ = std::fs::create_dir_all(&dir);
+        if let Err(e) = std::fs::copy(&old, &db) {
+            log::warn!("cannot migrate {}: {e}", old.display());
+        }
+    }
     let _ = std::fs::create_dir_all(&dir);
-    dir.join("stax.db")
+    db
 }
 
 impl App {
@@ -156,16 +164,16 @@ impl App {
             ("claude".to_string(), args)
         });
         let mut env = HashMap::new();
-        env.insert("STAX_SESSION_ID".into(), session_id.to_string());
+        env.insert("RELAY_SESSION_ID".into(), session_id.to_string());
         let inbox = session::inbox_path(session_id);
         // Goals stacked before a restart were already read or are stale.
         let _ = std::fs::remove_file(&inbox);
         let _ = std::fs::remove_file(hook::busy_flag(&inbox));
         env.insert(hook::INBOX_ENV.into(), inbox.to_string_lossy().into_owned());
-        // An inherited STAX_BIN wins, so tests can point the hook at the real binary.
-        let bin = std::env::var("STAX_BIN").ok().or_else(current_exe_path);
+        // An inherited RELAY_BIN wins, so tests can point the hook at the real binary.
+        let bin = std::env::var("RELAY_BIN").ok().or_else(current_exe_path);
         if let Some(bin) = bin {
-            env.insert("STAX_BIN".into(), bin);
+            env.insert("RELAY_BIN".into(), bin);
         }
         let launch = Launch {
             cwd: PathBuf::from(&route.path),
@@ -243,7 +251,7 @@ impl App {
         for id in dead {
             self.close_session(id);
         }
-        // Tell `stax hook` which sessions are mid-turn: input typed there stacks.
+        // Tell `relay hook` which sessions are mid-turn: input typed there stacks.
         let ids: Vec<i64> = self.live.keys().copied().collect();
         self.flag_pending = false;
         for id in ids {
@@ -291,7 +299,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.set_height(32.0);
             ui.label(
-                RichText::new("stax")
+                RichText::new("relay")
                     .font(theme::title(15.0))
                     .color(theme::AMBER),
             );
@@ -484,11 +492,11 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1400.0, 860.0])
-            .with_title("stax"),
+            .with_title("relay"),
         ..Default::default()
     };
     eframe::run_native(
-        "stax",
+        "relay",
         options,
         Box::new(|cc| {
             theme::install(&cc.egui_ctx);

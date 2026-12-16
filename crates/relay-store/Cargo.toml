@@ -1,9 +1,9 @@
 [package]
-name = "stax-store"
+name = "relay-store"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-stax-core = { path = "../stax-core" }
+relay-core = { path = "../relay-core" }
 rusqlite = { version = "0.44", features = ["bundled"] }

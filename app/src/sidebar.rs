@@ -3,7 +3,7 @@
 use crate::App;
 use crate::theme::{self, AMBER, BRICK, LINE_FIELD, MUTED, RAISED, SAGE, TEXT, TEXT_2};
 use eframe::egui::{self, RichText, Sense, Stroke, vec2};
-use stax_core::engine::GoalStatus;
+use relay_core::engine::GoalStatus;
 use std::time::{Duration, Instant};
 
 /// A delete stays armed this long, waiting for its confirming click.
@@ -118,7 +118,7 @@ fn new_project_field(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-fn project_row(app: &mut App, ui: &mut egui::Ui, projects: &[stax_store::Project], i: usize) {
+fn project_row(app: &mut App, ui: &mut egui::Ui, projects: &[relay_store::Project], i: usize) {
     let p = &projects[i];
     let target = Target::Project(p.id);
     ui.horizontal(|ui| {
@@ -197,7 +197,7 @@ fn routes(app: &mut App, ui: &mut egui::Ui, project_id: i64) {
     }
 }
 
-fn route_row(app: &mut App, ui: &mut egui::Ui, r: &stax_store::Route) {
+fn route_row(app: &mut App, ui: &mut egui::Ui, r: &relay_store::Route) {
     let target = Target::Route(r.id);
     let name = std::path::Path::new(&r.path)
         .file_name()
@@ -244,7 +244,7 @@ fn route_row(app: &mut App, ui: &mut egui::Ui, r: &stax_store::Route) {
     });
 }
 
-fn session_row(app: &mut App, ui: &mut egui::Ui, s: &stax_store::Session) {
+fn session_row(app: &mut App, ui: &mut egui::Ui, s: &relay_store::Session) {
     let target = Target::Session(s.id);
     let live = app.is_live(s.id);
     let open = app

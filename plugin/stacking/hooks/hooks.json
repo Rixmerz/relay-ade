@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "if [ -n \"$STAX_BIN\" ]; then \"$STAX_BIN\" hook; fi"
+            "command": "if [ -n \"$RELAY_BIN\" ]; then \"$RELAY_BIN\" hook; fi"
           }
         ]
       }

@@ -5,7 +5,7 @@ use crate::App;
 use crate::sidebar::{Target, arm, confirm_delete, is_armed, more_button};
 use crate::theme::{self, AMBER, BRICK, LINE_FIELD, MUTED, RAISED, SAGE, TEXT, TEXT_2};
 use eframe::egui::{self, Color32, RichText};
-use stax_core::engine::{Goal, GoalStatus};
+use relay_core::engine::{Goal, GoalStatus};
 use std::time::Instant;
 
 const SUMMARY_PREVIEW: usize = 180;

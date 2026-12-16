@@ -1,6 +1,6 @@
-# stax design system
+# relay design system
 
-Direction: **a warm workbench**. stax is where you keep a stack of work for an
+Direction: **a warm workbench**. relay is where you keep a stack of work for an
 agent, so the screen reads like a desk under a lamp: warm graphite surfaces,
 one amber light for what is happening now, and goals as index cards in a pile.
 Tokens live in `app/src/theme.rs`; this file explains them.
@@ -39,7 +39,7 @@ Rules:
 
 ## Type
 
-Bundled Noto fonts (OFL, `app/assets/fonts`), so stax looks the same on every
+Bundled Noto fonts (OFL, `app/assets/fonts`), so relay looks the same on every
 machine and never falls back to egui's 300-weight default.
 
 | Style | Font | Size | Use |
@@ -74,7 +74,7 @@ Goals are index cards in a pile. The motif appears in:
 ## Layout
 
 ```
-┌ top bar: stax · project / path / session · agent state ────────────┐
+┌ top bar: relay · project / path / session · agent state ────────────┐
 ├ sidebar ┬ terminal tabs ─────────────────────────┬ goals ──────────┤
 │ project │ terminal                               │ Running         │
 │  path   │                                        │ Queue (pile)    │

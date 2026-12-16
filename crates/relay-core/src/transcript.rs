@@ -1,4 +1,4 @@
-//! Parses Claude Code transcript lines (JSONL) into the few events stax cares about.
+//! Parses Claude Code transcript lines (JSONL) into the few events relay cares about.
 //!
 //! The transcript is the source of truth for goal completion: the `/goal` evaluator
 //! writes a `goal_status` attachment ~2s after the `Stop` hook runs, so hook timing
@@ -8,7 +8,7 @@ use serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TranscriptEvent {
-    /// A prompt typed by the user (or by stax) was accepted.
+    /// A prompt typed by the user (or by relay) was accepted.
     UserPrompt(String),
     ToolStart {
         id: String,

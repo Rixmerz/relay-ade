@@ -2,8 +2,8 @@
 //! and an action runner that types into the PTY.
 
 use crate::term::PtyWriter;
-use stax_core::engine::{Action, Key};
-use stax_core::transcript::{TranscriptEvent, parse_line};
+use relay_core::engine::{Action, Key};
+use relay_core::transcript::{TranscriptEvent, parse_line};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
@@ -20,7 +20,7 @@ const ENTER_DELAY: Duration = Duration::from_millis(150);
 
 pub enum Incoming {
     Transcript(TranscriptEvent),
-    /// A goal typed as `>> text` in Claude's input, diverted by `stax hook`.
+    /// A goal typed as `>> text` in Claude's input, diverted by `relay hook`.
     Stacked(String),
 }
 
@@ -29,11 +29,11 @@ pub struct SessionEvent {
     pub event: Incoming,
 }
 
-/// Per-session file `stax hook` appends stacked goals to.
+/// Per-session file `relay hook` appends stacked goals to.
 pub fn inbox_path(session_id: i64) -> PathBuf {
     let dir = dirs::runtime_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join("stax");
+        .join("relay");
     let _ = std::fs::create_dir_all(&dir);
     dir.join(format!("inbox-{session_id}"))
 }

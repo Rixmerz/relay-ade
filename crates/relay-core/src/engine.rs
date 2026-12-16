@@ -55,7 +55,7 @@ pub struct Engine {
     last_text: Option<String>,
     /// A goal finished and the queue drained: `/goal clear` is owed.
     clear_pending: bool,
-    /// `/goal clear` commands stax sent itself that have not echoed back yet;
+    /// `/goal clear` commands relay sent itself that have not echoed back yet;
     /// their "Goal cleared" must not be mistaken for the user's.
     own_clears: u32,
     /// The `/goal clear` being processed now is one of `own_clears`.
@@ -63,7 +63,7 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Restores a board. A goal that was running when stax closed goes back to
+    /// Restores a board. A goal that was running when relay closed goes back to
     /// the head of the queue: its terminal is gone and must be relaunched.
     pub fn new(mut goals: Vec<Goal>) -> Self {
         if let Some(d) = goals.iter().position(|g| g.status == GoalStatus::Doing) {
@@ -260,7 +260,7 @@ impl Engine {
 
     fn goal_met(&mut self, condition: &str, reason: Option<String>) {
         let Some(d) = self.doing_index() else { return };
-        // Only a goal stax sent may move the board; correlate by its text.
+        // Only a goal relay sent may move the board; correlate by its text.
         if self.goals[d].text.trim() != condition.trim() {
             return;
         }
@@ -272,7 +272,7 @@ impl Engine {
     }
 
     /// The user cleared the goal by hand: the running card goes back to the
-    /// queue and autorun stops so stax does not fight the user.
+    /// queue and autorun stops so relay does not fight the user.
     fn goal_cleared(&mut self) {
         if std::mem::take(&mut self.clearing_own) {
             return;
@@ -465,7 +465,7 @@ mod tests {
     fn user_clear_after_own_noop_clear_is_still_seen() {
         let mut e = running(&["a"]);
         e.on_event(met("a"));
-        e.on_event(E::TurnEnd); // stax sends its own /goal clear
+        e.on_event(E::TurnEnd); // relay sends its own /goal clear
         e.on_event(E::UserPrompt(GOAL_CLEAR.into()));
         e.on_event(E::CommandDone); // "No goal set": no GoalCleared
         e.add_goal("b");

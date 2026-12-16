@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/stax-core", "crates/stax-store", "app"]
+members = ["crates/relay-core", "crates/relay-store", "app"]
 
 [workspace.package]
 version = "0.1.0"

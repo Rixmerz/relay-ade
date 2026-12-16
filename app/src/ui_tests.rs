@@ -6,7 +6,7 @@ use crate::{App, board};
 use eframe::egui;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use stax_store::Store;
+use relay_store::Store;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -109,12 +109,12 @@ fn dropping_in_place_changes_nothing_and_buttons_still_click() {
 #[test]
 fn a_line_written_by_the_hook_becomes_a_card() {
     let (app, sid) = app_with_goals(&[]);
-    let inbox = std::env::temp_dir().join(format!("stax-inbox-test-{}", std::process::id()));
+    let inbox = std::env::temp_dir().join(format!("relay-inbox-test-{}", std::process::id()));
     let _ = std::fs::remove_file(&inbox);
     let tx = app.tx.clone();
     let mut h = harness(app);
     let stop = Arc::new(AtomicBool::new(false));
-    // Same reader stax starts per session; the uuid has no transcript.
+    // Same reader relay starts per session; the uuid has no transcript.
     session::spawn_tailer(
         sid,
         "no-such-uuid".into(),
@@ -123,7 +123,7 @@ fn a_line_written_by_the_hook_becomes_a_card() {
         h.ctx.clone(),
         stop.clone(),
     );
-    // Exactly what `stax hook` appends for `>> write the README`.
+    // Exactly what `relay hook` appends for `>> write the README`.
     std::fs::write(&inbox, "write the README\n").unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while queue(&mut h, sid).is_empty() && std::time::Instant::now() < deadline {
@@ -187,14 +187,14 @@ fn render_drag_midway() {
     image.save("../target/drag-midway.png").unwrap();
 }
 
-/// End to end with a real Claude: stax opens the session (bundled plugin,
+/// End to end with a real Claude: relay opens the session (bundled plugin,
 /// inbox env), `>> text` is typed into its terminal exactly as keys would be,
 /// and the goal must show up on the board. Needs `claude`, a trusted folder in
-/// STAX_E2E_DIR and STAX_BIN pointing at a built `stax`.
+/// RELAY_E2E_DIR and RELAY_BIN pointing at a built `relay`.
 #[test]
 #[ignore = "launches a real Claude session; run by hand"]
 fn typing_stack_prefix_in_a_real_session_adds_a_card() {
-    let dir = std::env::var("STAX_E2E_DIR").expect("STAX_E2E_DIR");
+    let dir = std::env::var("RELAY_E2E_DIR").expect("RELAY_E2E_DIR");
     let store = Store::in_memory().unwrap();
     let p = store.add_project("p").unwrap();
     let r = store.add_route(p, &dir).unwrap();
@@ -238,7 +238,7 @@ fn typing_stack_prefix_in_a_real_session_adds_a_card() {
 #[test]
 fn typed_stack_prefix_reaches_the_terminal_program() {
     use crate::term::{Launch, Terminal};
-    let out = std::env::temp_dir().join(format!("stax-term-test-{}", std::process::id()));
+    let out = std::env::temp_dir().join(format!("relay-term-test-{}", std::process::id()));
     let _ = std::fs::remove_file(&out);
     let launch = Launch {
         cwd: std::env::temp_dir(),
@@ -285,7 +285,7 @@ fn typed_stack_prefix_reaches_the_terminal_program() {
 #[test]
 #[ignore = "launches a real Claude session; run by hand"]
 fn typing_while_claude_is_busy_stacks_the_message() {
-    let dir = std::env::var("STAX_E2E_DIR").expect("STAX_E2E_DIR");
+    let dir = std::env::var("RELAY_E2E_DIR").expect("RELAY_E2E_DIR");
     let store = Store::in_memory().unwrap();
     let p = store.add_project("p").unwrap();
     let r = store.add_route(p, &dir).unwrap();
@@ -316,7 +316,7 @@ fn typing_while_claude_is_busy_stacks_the_message() {
     );
     assert!(
         wait(&mut h, 30, &|h| h.state_mut().board(sid).is_busy()),
-        "stax never saw Claude busy"
+        "relay never saw Claude busy"
     );
     std::thread::sleep(std::time::Duration::from_secs(2));
     type_line(&mut h, "quick follow up");
@@ -332,7 +332,7 @@ fn typing_while_claude_is_busy_stacks_the_message() {
 #[test]
 #[ignore = "launches a real Claude session; run by hand"]
 fn typing_right_after_a_prompt_stacks_and_idle_passes() {
-    let dir = std::env::var("STAX_E2E_DIR").expect("STAX_E2E_DIR");
+    let dir = std::env::var("RELAY_E2E_DIR").expect("RELAY_E2E_DIR");
     let store = Store::in_memory().unwrap();
     let p = store.add_project("p").unwrap();
     let r = store.add_route(p, &dir).unwrap();

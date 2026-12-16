@@ -1,7 +1,7 @@
-//! Replays a real transcript (trimmed) recorded while stax drove two goals.
+//! Replays a real transcript (trimmed) recorded while relay drove two goals.
 
-use stax_core::engine::{Action, Engine, GoalStatus};
-use stax_core::transcript::parse_line;
+use relay_core::engine::{Action, Engine, GoalStatus};
+use relay_core::transcript::parse_line;
 
 const FIXTURE: &str = include_str!("fixtures/two_goals_then_clear.jsonl");
 

@@ -1,7 +1,7 @@
 //! SQLite persistence: projects > routes (paths) > sessions > goals.
 
 use rusqlite::{Connection, OptionalExtension, params};
-use stax_core::engine::{Goal, GoalStatus};
+use relay_core::engine::{Goal, GoalStatus};
 use std::path::Path;
 
 pub use rusqlite::Error;

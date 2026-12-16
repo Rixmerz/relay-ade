@@ -1,20 +1,20 @@
-# stax
+# relay
 
 A desktop ADE (Agentic Development Environment) written entirely in Rust, UI
 included, built around **goal stacking**: you queue goals for a Claude Code
-session and stax feeds them one at a time with `/goal`, moving each card through
+session and relay feeds them one at a time with `/goal`, moving each card through
 a Queue / Doing / Done board.
 
 ## Why
 
 When several requests are stacked inside Claude Code, some stay pending or get
-forgotten. stax keeps the queue outside Claude, knows which terminal each goal
+forgotten. relay keeps the queue outside Claude, knows which terminal each goal
 belongs to, sends the next goal only when the previous one is met, and sends
 `/goal clear` after the last one so the session never waits forever.
 
 ## Features
 
-- **Projects > paths > sessions**, saved in SQLite (`$XDG_DATA_HOME/stax/stax.db`).
+- **Projects > paths > sessions**, saved in SQLite (`$XDG_DATA_HOME/relay/relay.db`).
   Projects can be reordered. Nothing launches at startup: a session starts when
   you click it (`claude --resume <id>` when it has history).
 - **Real terminals** (alacritty_terminal + egui), Claude sessions or plain shells.
@@ -28,7 +28,7 @@ belongs to, sends the next goal only when the previous one is met, and sends
 
 ## How completion is detected
 
-No second agent and no hooks are needed. stax launches Claude with a known
+No second agent and no hooks are needed. relay launches Claude with a known
 `--session-id` and tails its transcript
 (`~/.claude/projects/*/<id>.jsonl`):
 
@@ -39,7 +39,7 @@ No second agent and no hooks are needed. stax launches Claude with a known
 The `Stop` hook is not enough on its own: it fires per turn, and the `/goal`
 evaluator writes its verdict about two seconds after it.
 
-Only goals that stax sent move cards; a `/goal` typed by hand in the terminal is
+Only goals that relay sent move cards; a `/goal` typed by hand in the terminal is
 left alone. After a restart, *Run queue* is off and a goal that was running goes
 back to the head of the queue.
 
@@ -51,7 +51,7 @@ tells Claude how to close a goal so its card gets a useful summary.
 ## Build
 
 ```sh
-cargo run --release -p stax
+cargo run --release -p relay
 cargo test
 ```
 
@@ -65,6 +65,6 @@ index cards) is documented in [DESIGN.md](DESIGN.md); tokens live in
 
 ## Layout
 
-- `crates/stax-core`: transcript parser and goal queue engine (pure, tested).
-- `crates/stax-store`: SQLite persistence.
+- `crates/relay-core`: transcript parser and goal queue engine (pure, tested).
+- `crates/relay-store`: SQLite persistence.
 - `app`: the egui app (terminal widget, sidebar, board).

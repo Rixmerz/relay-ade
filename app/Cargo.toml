@@ -1,12 +1,12 @@
 [package]
-name = "stax"
+name = "relay"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-stax-core = { path = "../crates/stax-core" }
-stax-store = { path = "../crates/stax-store" }
+relay-core = { path = "../crates/relay-core" }
+relay-store = { path = "../crates/relay-store" }
 eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
 alacritty_terminal = "0.26"
 log = "0.4"

@@ -1,6 +1,6 @@
-//! `stax hook`: the Claude Code UserPromptSubmit hook shipped by the stacking
+//! `relay hook`: the Claude Code UserPromptSubmit hook shipped by the stacking
 //! plugin. A prompt typed as `>> text` in Claude's own input is diverted to the
-//! stax queue of the session instead of reaching Claude. The hook fires as soon
+//! relay queue of the session instead of reaching Claude. The hook fires as soon
 //! as the prompt is submitted, even while Claude is busy, so the text never
 //! enters Claude's own message queue.
 
@@ -8,15 +8,15 @@ use std::io::{Read, Write};
 
 /// Prefix that marks a prompt as a goal to stack.
 pub const PREFIX: &str = ">>";
-/// Set by stax in each session terminal: the file the hook appends goals to.
-pub const INBOX_ENV: &str = "STAX_INBOX";
+/// Set by relay in each session terminal: the file the hook appends goals to.
+pub const INBOX_ENV: &str = "RELAY_INBOX";
 
 /// Writes the stacking plugin bundled in the binary to the data dir and returns
 /// its folder, so every session loads it with `--plugin-dir` and no install.
 pub fn bundled_plugin() -> std::io::Result<std::path::PathBuf> {
     let root = dirs::data_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join("stax/plugin/stacking");
+        .join("relay/plugin/stacking");
     let files: [(&str, &str); 3] = [
         (
             ".claude-plugin/plugin.json",
@@ -65,7 +65,7 @@ pub fn stacked_text(prompt: &str, busy: bool) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-/// Outside stax (no inbox) the hook lets every prompt through untouched.
+/// Outside relay (no inbox) the hook lets every prompt through untouched.
 pub fn run() -> i32 {
     let Ok(inbox) = std::env::var(INBOX_ENV) else {
         return 0;
@@ -82,7 +82,7 @@ pub fn run() -> i32 {
     let busy = flag.exists();
     let Some(text) = stacked_text(&prompt, busy) else {
         // A prompt reaching Claude starts a turn. Mark it busy now: the
-        // transcript, which stax reads, records the turn only a moment later,
+        // transcript, which relay reads, records the turn only a moment later,
         // and a message typed in between must still stack.
         if !prompt.trim_start().starts_with('/') && !prompt.trim().is_empty() {
             let _ = std::fs::write(&flag, b"");
@@ -96,12 +96,12 @@ pub fn run() -> i32 {
         .and_then(|mut f| writeln!(f, "{text}"));
     if let Err(e) = written {
         // Let the prompt through rather than lose it.
-        eprintln!("stax hook: cannot write {inbox}: {e}");
+        eprintln!("relay hook: cannot write {inbox}: {e}");
         return 0;
     }
     let out = serde_json::json!({
         "decision": "block",
-        "reason": format!("Stacked in stax: {text}"),
+        "reason": format!("Stacked in relay: {text}"),
     });
     println!("{out}");
     0
