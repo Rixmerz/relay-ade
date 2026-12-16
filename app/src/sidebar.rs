@@ -21,8 +21,18 @@ pub enum Target {
 
 #[derive(Default)]
 pub struct SidebarState {
-    new_project: Option<String>,
+    pub(crate) new_project: Option<NewProject>,
     pub armed: Option<(Target, Instant)>,
+}
+
+/// The "New project" dialog: a name and the folder its sessions run in.
+#[derive(Default)]
+pub(crate) struct NewProject {
+    name: String,
+    folder: String,
+    /// The name was typed by hand, so picking a folder no longer replaces it.
+    named: bool,
+    focus: bool,
 }
 
 /// Arms a delete (first step); the row then shows [`confirm_delete`].
@@ -75,15 +85,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let plus =
                 egui::Button::new(RichText::new("+").color(TEXT_2)).frame_when_inactive(false);
             if ui.add(plus).on_hover_text("New project").clicked() {
-                app.ui_state.new_project = Some(String::new());
+                open_new_project(app);
             }
         });
     });
     new_project_field(app, ui);
     ui.add_space(4.0);
     let projects = app.store.projects().unwrap_or_default();
-    if projects.is_empty() && app.ui_state.new_project.is_none() {
-        theme::empty_state(ui, "Add a project with +");
+    if projects.is_empty() {
+        theme::empty_state(ui, "No projects yet.");
+        ui.vertical_centered(|ui| {
+            if ui.add(theme::primary_button("New project")).clicked() {
+                open_new_project(app);
+            }
+        });
         return;
     }
     egui::ScrollArea::vertical()
@@ -97,24 +112,113 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         });
 }
 
+pub(crate) fn open_new_project(app: &mut App) {
+    app.ui_state.new_project = Some(NewProject {
+        focus: true,
+        ..Default::default()
+    });
+}
+
+/// The folder's last component, used as the project name until one is typed.
+fn folder_name(folder: &str) -> String {
+    std::path::Path::new(folder.trim())
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Expands a leading `~` so typed paths work like in a shell.
+fn expand_home(folder: &str) -> std::path::PathBuf {
+    let f = folder.trim();
+    match (f.strip_prefix('~'), dirs::home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest.trim_start_matches('/')),
+        _ => std::path::PathBuf::from(f),
+    }
+}
+
+/// The "New project" dialog. Creating it adds the project, its folder and a
+/// first Claude session, then opens that session.
 fn new_project_field(app: &mut App, ui: &mut egui::Ui) {
-    let Some(name) = app.ui_state.new_project.as_mut() else {
+    let Some(form) = app.ui_state.new_project.as_mut() else {
         return;
     };
-    let r = ui.add(
-        egui::TextEdit::singleline(name)
-            .hint_text("Project name, Enter to add")
-            .desired_width(f32::INFINITY),
-    );
-    r.request_focus();
-    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-        app.ui_state.new_project = None;
-    } else if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-        let name = app.ui_state.new_project.take().unwrap_or_default();
-        if !name.trim().is_empty() {
-            let res = app.store.add_project(name.trim());
-            app.report(res);
+    let mut create = false;
+    let mut cancel = false;
+    let modal = egui::Modal::new(ui.scope_id().with("new-project")).show(ui.ctx(), |ui| {
+        ui.set_width(420.0);
+        ui.label(RichText::new("New project").font(theme::title(16.0)).color(TEXT));
+        ui.add_space(12.0);
+        ui.label(RichText::new("Folder").color(TEXT_2));
+        ui.horizontal(|ui| {
+            let path = ui.add(
+                egui::TextEdit::singleline(&mut form.folder)
+                    .hint_text("~/code/my-app")
+                    .desired_width(320.0),
+            );
+            if std::mem::take(&mut form.focus) {
+                path.request_focus();
+            }
+            if ui.button("Browse…").clicked()
+                && let Some(dir) = rfd::FileDialog::new().pick_folder()
+            {
+                form.folder = dir.to_string_lossy().into_owned();
+            }
+        });
+        if !form.named {
+            form.name = folder_name(&form.folder);
         }
+        ui.add_space(8.0);
+        ui.label(RichText::new("Name").color(TEXT_2));
+        let name = ui.add(
+            egui::TextEdit::singleline(&mut form.name)
+                .hint_text("Taken from the folder")
+                .desired_width(f32::INFINITY),
+        );
+        if name.changed() {
+            form.named = true;
+        }
+        let dir = expand_home(&form.folder);
+        let valid_dir = dir.is_dir();
+        let problem = if form.folder.trim().is_empty() {
+            "Pick the folder Claude will work in."
+        } else if !valid_dir {
+            "That folder does not exist."
+        } else if form.name.trim().is_empty() {
+            "Give the project a name."
+        } else {
+            ""
+        };
+        ui.add_space(6.0);
+        ui.label(RichText::new(problem).small().color(MUTED));
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            let ok = problem.is_empty();
+            create = ui
+                .add_enabled(ok, theme::primary_button("Create project"))
+                .clicked()
+                || (ok && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+            cancel = ui.button("Cancel").clicked();
+        });
+    });
+    if modal.should_close() {
+        cancel = true;
+    }
+    if create {
+        let form = app.ui_state.new_project.take().unwrap_or_default();
+        create_project(app, ui.ctx(), form.name.trim(), &expand_home(&form.folder));
+    } else if cancel {
+        app.ui_state.new_project = None;
+    }
+}
+
+fn create_project(app: &mut App, ctx: &egui::Context, name: &str, dir: &std::path::Path) {
+    let session = app.store.add_project(name).and_then(|p| {
+        let r = app.store.add_route(p, &dir.to_string_lossy())?;
+        let uuid = uuid::Uuid::new_v4().to_string();
+        app.store.add_session(r, "claude 1", Some(&uuid))
+    });
+    if let Some(sid) = app.report(session) {
+        app.open_session(ctx, sid);
     }
 }
 

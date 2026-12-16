@@ -555,3 +555,37 @@ fn render_terminal_styles() {
         .save("../target/terminal-search.png")
         .unwrap();
 }
+
+/// The user reported typing a project name did nothing. The dialog must take
+/// typed text, fill the name from the folder, and create project, folder and
+/// a first session.
+#[test]
+fn new_project_dialog_creates_project_folder_and_session() {
+    let store = Store::in_memory().unwrap();
+    let app = App::new(store);
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(900.0, 600.0))
+        .with_context_setup(crate::theme::install)
+        .build_ui_state(|ui, app: &mut App| crate::sidebar::show(app, ui), app);
+    h.run();
+    h.get_by_label("New project").click();
+    h.run();
+    let dir = std::env::temp_dir().join(format!("relay-newproj-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // The folder field has focus as soon as the dialog opens.
+    h.event(egui::Event::Text(dir.to_string_lossy().into_owned()));
+    h.run();
+    let expected = dir.file_name().unwrap().to_string_lossy().into_owned();
+    if std::env::var_os("RELAY_RENDER").is_some() {
+        h.render().expect("render").save("../target/new-project.png").unwrap();
+    }
+    h.get_by_label("Create project").click();
+    h.run();
+    let projects = h.state().store.projects().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].name, expected);
+    let routes = h.state().store.routes(projects[0].id).unwrap();
+    assert_eq!(routes[0].path, dir.to_string_lossy());
+    assert_eq!(h.state().store.sessions(routes[0].id).unwrap().len(), 1);
+}
