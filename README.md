@@ -113,7 +113,9 @@ milestones view lists them as not installed. Relay never changes either.
 - Legs move between sessions ("Move to session"); finished legs copy as
   Markdown; files dropped on the window type their paths into the terminal.
 - **Pass now** interrupts politely: a running Bash tool is sent to the
-  background (Ctrl+B), the turn is interrupted (Esc), then the leg is sent.
+  background (Ctrl+B), the turn is interrupted (Esc), then the leg is sent as
+  a plain prompt, not as a `/goal`. It counts as done when Claude ends the
+  turn of that prompt; the queue then goes on with `/goal` legs.
 - **A real terminal** (alacritty_terminal in egui): Nerd Font icons for prompt
   themes such as Oh My Posh, powerline separators drawn as exact shapes, bold,
   italic, underline and strikeout, a palette tuned to the theme, mouse

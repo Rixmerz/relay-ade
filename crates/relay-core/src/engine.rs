@@ -140,6 +140,17 @@ pub struct Engine {
     last_message_id: Option<String>,
     /// Claude stopped on a usage limit; the message it showed.
     rate_limited: Option<String>,
+    /// The running leg went as a plain prompt (Pass now), with no `/goal`
+    /// evaluator: it is done when the turn of that prompt ends.
+    plain: Option<PlainLeg>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PlainLeg {
+    text: String,
+    /// Its prompt showed up in the transcript, so the next turn end is its own
+    /// and not the interrupted turn's.
+    seen: bool,
 }
 
 impl Engine {
@@ -349,6 +360,15 @@ impl Engine {
         }
         let idx = self.goals.iter().position(|g| g.id == id).unwrap_or(target);
         actions.push(self.start(idx));
+        // Pass now sends the text as typed, not as a /goal.
+        let text = self.goals[idx].text.clone();
+        self.plain = Some(PlainLeg {
+            text: text.clone(),
+            seen: false,
+        });
+        if let Some(Action::Send(t)) = actions.last_mut() {
+            *t = text;
+        }
         actions
     }
 
@@ -402,6 +422,7 @@ impl Engine {
         self.clear_pending = false;
         self.last_text = None;
         self.pending_reason = None;
+        self.plain = None;
         Action::Send(format!("/goal {}", self.goals[idx].text))
     }
 
@@ -475,6 +496,11 @@ impl Engine {
         match ev {
             E::UserPrompt(p) => {
                 self.busy = true;
+                if let Some(pl) = self.plain.as_mut()
+                    && pl.text.trim() == p.trim()
+                {
+                    pl.seen = true;
+                }
                 if p.trim() == GOAL_CLEAR {
                     self.clearing_own = self.own_clears > 0;
                     self.own_clears = self.own_clears.saturating_sub(1);
@@ -502,6 +528,19 @@ impl Engine {
                 }
             }
             E::GoalCleared => self.goal_cleared(),
+            E::TurnEnd if self.plain.as_ref().is_some_and(|p| p.seen) => {
+                self.plain = None;
+                if let Some(d) = self.doing_index() {
+                    let g = &mut self.goals[d];
+                    g.status = GoalStatus::Done;
+                    g.summary = self.last_text.take();
+                    g.finished_at = Some(now_secs());
+                }
+                self.busy = false;
+                self.running_tools.clear();
+                self.activity = None;
+                return self.pump();
+            }
             E::Interrupted | E::TurnEnd | E::CommandDone => {
                 self.busy = false;
                 self.running_tools.clear();
@@ -684,11 +723,31 @@ mod tests {
         let mut e = running(&["a", "b"]);
         let b = e.goals()[1].id;
         let acts = e.send_goal_now(b);
-        assert_eq!(acts.last(), Some(&Action::Send("/goal b".into())));
+        assert_eq!(acts.last(), Some(&Action::Send("b".into())));
         assert!(acts.contains(&Action::Send(GOAL_CLEAR.into())));
         assert_eq!(e.goals()[0].text, "a");
         assert_eq!(e.goals()[0].status, GoalStatus::Queued);
         assert_eq!(e.goals()[1].status, GoalStatus::Doing);
+    }
+
+    #[test]
+    fn a_passed_leg_is_done_when_its_own_turn_ends() {
+        let mut e = running(&["a", "b", "c"]);
+        let b = e.goals()[1].id;
+        e.send_goal_now(b);
+        // The interrupted turn of "a" ends first: "b" is not done by it.
+        e.on_event(E::TurnEnd);
+        assert_eq!(e.doing().map(|g| g.text.as_str()), Some("b"));
+        e.on_event(E::UserPrompt("b".into()));
+        e.on_event(E::AssistantText("did b".into()));
+        let next = e.on_event(E::TurnEnd);
+        let b_goal = e.goals().iter().find(|g| g.id == b).unwrap();
+        assert_eq!(
+            (b_goal.status, b_goal.summary.as_deref()),
+            (GoalStatus::Done, Some("did b"))
+        );
+        // The queue goes on with a normal /goal leg.
+        assert_eq!(next, vec![Action::Send("/goal a".into())]);
     }
 
     #[test]

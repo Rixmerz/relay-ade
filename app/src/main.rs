@@ -449,6 +449,19 @@ impl App {
     /// a closed terminal are dropped: the engine only emits them while autorun
     /// is on, and autorun turns off when the terminal is gone.
     pub(crate) fn apply(&mut self, session_id: i64, actions: Vec<Action>) {
+        // A plain prompt (Pass now) would be stacked back by the hook while
+        // Claude is busy; mark it as Relay's own first.
+        for a in &actions {
+            if let Action::Send(t) = a
+                && !t.starts_with('/')
+                && self.live.contains_key(&session_id)
+            {
+                let marker = hook::sent_marker(&session::inbox_path(session_id));
+                if let Err(e) = std::fs::write(&marker, t) {
+                    log::warn!("cannot mark the prompt as Relay's: {e}");
+                }
+            }
+        }
         if let Some(l) = self.live.get(&session_id) {
             session::run_actions(l.terminal.writer(), actions);
         }

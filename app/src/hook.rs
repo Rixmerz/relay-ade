@@ -72,6 +72,24 @@ pub fn bundled_plugin() -> std::io::Result<std::path::PathBuf> {
     Ok(root)
 }
 
+/// Holds the plain prompt Relay is about to type (Pass now), so the hook lets
+/// it through instead of stacking it back while Claude is busy.
+pub fn sent_marker(inbox: &std::path::Path) -> std::path::PathBuf {
+    let mut p = inbox.as_os_str().to_owned();
+    p.push(".sent");
+    p.into()
+}
+
+/// Whether `prompt` is the one Relay marked; the mark is used once.
+fn sent_by_relay(inbox: &std::path::Path, prompt: &str) -> bool {
+    let marker = sent_marker(inbox);
+    let ours = std::fs::read_to_string(&marker).is_ok_and(|t| t.trim() == prompt.trim());
+    if ours {
+        let _ = std::fs::remove_file(marker);
+    }
+    ours
+}
+
 /// Present next to the inbox while Claude is working a turn in that session.
 pub fn busy_flag(inbox: &std::path::Path) -> std::path::PathBuf {
     let mut p = inbox.as_os_str().to_owned();
@@ -127,7 +145,7 @@ pub fn run() -> i32 {
     }
     let prompt = payload["prompt"].as_str().unwrap_or_default().to_string();
     let flag = busy_flag(std::path::Path::new(&inbox));
-    let busy = flag.exists();
+    let busy = flag.exists() && !sent_by_relay(std::path::Path::new(&inbox), &prompt);
     let legs = stacked_text(&prompt, busy);
     if legs.is_empty() {
         // A prompt reaching Claude starts a turn. Mark it busy now: the
@@ -157,6 +175,20 @@ pub fn run() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_own_plain_prompt_is_recognised_once() {
+        let dir = std::env::temp_dir().join(format!("relay-sent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let inbox = dir.join("inbox");
+        std::fs::write(sent_marker(&inbox), "fix the footer\n").unwrap();
+        assert!(!sent_by_relay(&inbox, "something else"));
+        assert!(sent_by_relay(&inbox, "fix the footer"));
+        assert!(
+            !sent_by_relay(&inbox, "fix the footer"),
+            "the mark is used once"
+        );
+    }
 
     #[test]
     fn claude_code_own_prompts_pass_even_while_busy() {
