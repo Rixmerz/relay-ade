@@ -1,0 +1,329 @@
+//! SQLite persistence: projects > routes (paths) > sessions > goals.
+
+use rusqlite::{Connection, OptionalExtension, params};
+use stax_core::engine::{Goal, GoalStatus};
+use std::path::Path;
+
+pub use rusqlite::Error;
+pub type Result<T> = rusqlite::Result<T>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Project {
+    pub id: i64,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Route {
+    pub id: i64,
+    pub project_id: i64,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Session {
+    pub id: i64,
+    pub route_id: i64,
+    pub name: String,
+    /// Claude session UUID; `None` for a plain shell.
+    pub claude_id: Option<String>,
+}
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS projects (
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, position INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS routes (
+  id INTEGER PRIMARY KEY,
+  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  path TEXT NOT NULL, position INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions (
+  id INTEGER PRIMARY KEY,
+  route_id INTEGER NOT NULL REFERENCES routes(id) ON DELETE CASCADE,
+  name TEXT NOT NULL, claude_id TEXT,
+  position INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS goals (
+  session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  id INTEGER NOT NULL, position INTEGER NOT NULL, text TEXT NOT NULL,
+  status TEXT NOT NULL, summary TEXT, reason TEXT,
+  PRIMARY KEY (session_id, id));
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+";
+
+pub struct Store {
+    conn: Connection,
+}
+
+fn status_str(s: GoalStatus) -> &'static str {
+    match s {
+        GoalStatus::Queued => "queued",
+        GoalStatus::Doing => "doing",
+        GoalStatus::Done => "done",
+    }
+}
+
+fn status_from(s: &str) -> GoalStatus {
+    match s {
+        "doing" => GoalStatus::Doing,
+        "done" => GoalStatus::Done,
+        _ => GoalStatus::Queued,
+    }
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::init(Connection::open(path)?)
+    }
+
+    pub fn in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Self { conn })
+    }
+
+    fn next_pos(&self, table: &str, parent_col: Option<(&str, i64)>) -> Result<i64> {
+        let (sql, p) = match parent_col {
+            Some((col, id)) => (
+                format!("SELECT COALESCE(MAX(position)+1,0) FROM {table} WHERE {col}=?1"),
+                Some(id),
+            ),
+            None => (
+                format!("SELECT COALESCE(MAX(position)+1,0) FROM {table}"),
+                None,
+            ),
+        };
+        match p {
+            Some(id) => self.conn.query_row(&sql, [id], |r| r.get(0)),
+            None => self.conn.query_row(&sql, [], |r| r.get(0)),
+        }
+    }
+
+    pub fn add_project(&self, name: &str) -> Result<i64> {
+        let pos = self.next_pos("projects", None)?;
+        self.conn.execute(
+            "INSERT INTO projects(name, position) VALUES (?1, ?2)",
+            params![name, pos],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn projects(&self) -> Result<Vec<Project>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT id, name FROM projects ORDER BY position")?;
+        st.query_map([], |r| {
+            Ok(Project {
+                id: r.get(0)?,
+                name: r.get(1)?,
+            })
+        })?
+        .collect()
+    }
+
+    /// Persists a new project order (ids in display order).
+    pub fn reorder_projects(&mut self, ids: &[i64]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for (pos, id) in ids.iter().enumerate() {
+            tx.execute(
+                "UPDATE projects SET position=?1 WHERE id=?2",
+                params![pos as i64, id],
+            )?;
+        }
+        tx.commit()
+    }
+
+    pub fn delete_project(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM projects WHERE id=?1", [id])
+            .map(drop)
+    }
+
+    pub fn add_route(&self, project_id: i64, path: &str) -> Result<i64> {
+        let pos = self.next_pos("routes", Some(("project_id", project_id)))?;
+        self.conn.execute(
+            "INSERT INTO routes(project_id, path, position) VALUES (?1, ?2, ?3)",
+            params![project_id, path, pos],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn routes(&self, project_id: i64) -> Result<Vec<Route>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, project_id, path FROM routes WHERE project_id=?1 ORDER BY position",
+        )?;
+        st.query_map([project_id], |r| {
+            Ok(Route {
+                id: r.get(0)?,
+                project_id: r.get(1)?,
+                path: r.get(2)?,
+            })
+        })?
+        .collect()
+    }
+
+    pub fn route(&self, id: i64) -> Result<Route> {
+        self.conn.query_row(
+            "SELECT id, project_id, path FROM routes WHERE id=?1",
+            [id],
+            |r| {
+                Ok(Route {
+                    id: r.get(0)?,
+                    project_id: r.get(1)?,
+                    path: r.get(2)?,
+                })
+            },
+        )
+    }
+
+    pub fn delete_route(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM routes WHERE id=?1", [id])
+            .map(drop)
+    }
+
+    pub fn add_session(&self, route_id: i64, name: &str, claude_id: Option<&str>) -> Result<i64> {
+        let pos = self.next_pos("sessions", Some(("route_id", route_id)))?;
+        self.conn.execute(
+            "INSERT INTO sessions(route_id, name, claude_id, position) VALUES (?1, ?2, ?3, ?4)",
+            params![route_id, name, claude_id, pos],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn sessions(&self, route_id: i64) -> Result<Vec<Session>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, route_id, name, claude_id FROM sessions WHERE route_id=?1 ORDER BY position",
+        )?;
+        st.query_map([route_id], |r| {
+            Ok(Session {
+                id: r.get(0)?,
+                route_id: r.get(1)?,
+                name: r.get(2)?,
+                claude_id: r.get(3)?,
+            })
+        })?
+        .collect()
+    }
+
+    pub fn session(&self, id: i64) -> Result<Option<Session>> {
+        self.conn
+            .query_row(
+                "SELECT id, route_id, name, claude_id FROM sessions WHERE id=?1",
+                [id],
+                |r| {
+                    Ok(Session {
+                        id: r.get(0)?,
+                        route_id: r.get(1)?,
+                        name: r.get(2)?,
+                        claude_id: r.get(3)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    pub fn delete_session(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM sessions WHERE id=?1", [id])
+            .map(drop)
+    }
+
+    pub fn setting(&self, key: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row("SELECT value FROM settings WHERE key=?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO settings(key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![key, value],
+            )
+            .map(drop)
+    }
+
+    /// Replaces the stored board of a session with `goals` (in display order).
+    pub fn save_goals(&mut self, session_id: i64, goals: &[Goal]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM goals WHERE session_id=?1", [session_id])?;
+        for (pos, g) in goals.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO goals(session_id, id, position, text, status, summary, reason)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    session_id,
+                    g.id,
+                    pos as i64,
+                    g.text,
+                    status_str(g.status),
+                    g.summary,
+                    g.reason
+                ],
+            )?;
+        }
+        tx.commit()
+    }
+
+    pub fn goals(&self, session_id: i64) -> Result<Vec<Goal>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, text, status, summary, reason FROM goals WHERE session_id=?1 ORDER BY position",
+        )?;
+        st.query_map([session_id], |r| {
+            let status: String = r.get(2)?;
+            Ok(Goal {
+                id: r.get(0)?,
+                text: r.get(1)?,
+                status: status_from(&status),
+                summary: r.get(3)?,
+                reason: r.get(4)?,
+            })
+        })?
+        .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tree_roundtrip_and_cascade() -> Result<()> {
+        let mut s = Store::in_memory()?;
+        let a = s.add_project("a")?;
+        let b = s.add_project("b")?;
+        s.reorder_projects(&[b, a])?;
+        let names: Vec<_> = s.projects()?.into_iter().map(|p| p.name).collect();
+        assert_eq!(names, ["b", "a"]);
+
+        let r = s.add_route(a, "/tmp/x")?;
+        let sid = s.add_session(r, "main", Some("uuid-1"))?;
+        assert_eq!(s.sessions(r)?[0].claude_id.as_deref(), Some("uuid-1"));
+
+        let g = Goal {
+            id: 1,
+            text: "t".into(),
+            status: GoalStatus::Done,
+            summary: Some("s".into()),
+            reason: None,
+        };
+        s.save_goals(sid, std::slice::from_ref(&g))?;
+        assert_eq!(s.goals(sid)?, vec![g]);
+
+        s.set_setting("k", "1")?;
+        s.set_setting("k", "2")?;
+        assert_eq!(s.setting("k")?.as_deref(), Some("2"));
+        assert_eq!(s.setting("missing")?, None);
+
+        s.delete_project(a)?;
+        assert!(s.session(sid)?.is_none());
+        assert!(s.goals(sid)?.is_empty());
+        Ok(())
+    }
+}

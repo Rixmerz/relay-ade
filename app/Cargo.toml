@@ -1,0 +1,20 @@
+[package]
+name = "stax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+stax-core = { path = "../crates/stax-core" }
+stax-store = { path = "../crates/stax-store" }
+eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
+alacritty_terminal = "0.26"
+log = "0.4"
+env_logger = "0.11"
+uuid = { version = "1", features = ["v4"] }
+rfd = "0.15"
+dirs = "6"
+serde_json.workspace = true
+
+[dev-dependencies]
+egui_kittest = { version = "0.38", features = ["wgpu", "snapshot"] }

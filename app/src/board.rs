@@ -1,0 +1,409 @@
+//! Right panel: the goal board of the selected session, read top to bottom as
+//! time: running, queue (drawn as a pile), done.
+
+use crate::App;
+use crate::sidebar::{Target, arm, confirm_delete, is_armed, more_button};
+use crate::theme::{self, AMBER, BRICK, LINE_FIELD, MUTED, RAISED, SAGE, TEXT, TEXT_2};
+use eframe::egui::{self, Color32, RichText};
+use stax_core::engine::{Goal, GoalStatus};
+use std::time::Instant;
+
+const SUMMARY_PREVIEW: usize = 180;
+/// Inset per step of the queue pile, and how many steps it grows.
+const PILE_STEP: f32 = 6.0;
+const PILE_MAX: usize = 3;
+
+#[derive(Default)]
+pub struct BoardState {
+    pub armed: Option<(Target, Instant)>,
+    /// Queued goal being dragged to a new place in the queue.
+    pub dragging: Option<i64>,
+    /// Where the card was grabbed, from its top-left corner.
+    pub grab: egui::Vec2,
+}
+
+enum CardAction {
+    Move(i64, usize),
+    SendNow(i64),
+    Delete(i64),
+}
+
+pub fn show(app: &mut App, ui: &mut egui::Ui) {
+    ui.add_space(8.0);
+    let Some(sid) = app.selected else {
+        ui.label(RichText::new("Goals").font(theme::title(14.0)).color(TEXT));
+        theme::empty_state(ui, "Open a session to see its goals");
+        return;
+    };
+    let live = app.is_live(sid);
+    let (goals, busy, autorun) = {
+        let b = app.board(sid);
+        (b.goals().to_vec(), b.is_busy(), b.autorun)
+    };
+    header(app, ui, sid, live, autorun);
+    ui.add_space(4.0);
+    if goals.is_empty() {
+        theme::empty_state(ui, "Stack a goal below to start");
+        return;
+    }
+
+    let mut action = None;
+    egui::ScrollArea::vertical()
+        .auto_shrink(false)
+        .show(ui, |ui| {
+            let running: Vec<&Goal> = goals
+                .iter()
+                .filter(|g| g.status == GoalStatus::Doing)
+                .collect();
+            let queued: Vec<&Goal> = goals
+                .iter()
+                .filter(|g| g.status == GoalStatus::Queued)
+                .collect();
+            let done: Vec<&Goal> = goals
+                .iter()
+                .filter(|g| g.status == GoalStatus::Done)
+                .rev()
+                .collect();
+            if !running.is_empty() {
+                section(ui, "Running", running.len());
+                for g in running {
+                    running_card(ui, g, busy);
+                }
+            }
+            section(ui, "Queue", queued.len());
+            if queued.is_empty() {
+                ui.label(RichText::new("Nothing waiting.").color(MUTED));
+            }
+            let mut rects = Vec::with_capacity(queued.len());
+            for (i, g) in queued.iter().enumerate() {
+                let ctx = QueueCtx {
+                    index: i,
+                    total: queued.len(),
+                    live,
+                };
+                rects.push(queued_card(ui, &mut app.board_state, g, ctx, &mut action));
+            }
+            drop_target(ui, &mut app.board_state, &queued, &rects, &mut action);
+            if !done.is_empty() {
+                section(ui, "Done", done.len());
+                for g in done {
+                    done_card(ui, &mut app.board_state, g, &mut action);
+                }
+            }
+            ui.add_space(12.0);
+        });
+
+    if let Some(a) = action {
+        let b = app.board(sid);
+        let actions = match a {
+            CardAction::Move(id, to) => {
+                b.reorder(id, to);
+                Vec::new()
+            }
+            CardAction::Delete(id) => {
+                b.delete(id);
+                Vec::new()
+            }
+            CardAction::SendNow(id) => b.send_goal_now(id),
+        };
+        app.apply(sid, actions);
+    }
+}
+
+fn header(app: &mut App, ui: &mut egui::Ui, sid: i64, live: bool, autorun: bool) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Goals").font(theme::title(14.0)).color(TEXT));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let mut on = autorun;
+            let toggle = ui
+                .add_enabled(live, egui::Checkbox::new(&mut on, "Auto-run"))
+                .on_hover_text("Send queued goals one after another. Off after a restart.")
+                .on_disabled_hover_text("Open the session to run its queue");
+            if toggle.changed() {
+                let actions = app.board(sid).set_autorun(on);
+                app.apply(sid, actions);
+            }
+        });
+    });
+}
+
+fn section(ui: &mut egui::Ui, name: &str, n: usize) {
+    ui.add_space(12.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(name).font(theme::title(13.0)).color(TEXT_2));
+        ui.label(RichText::new(n.to_string()).small().color(MUTED));
+    });
+    ui.add_space(2.0);
+}
+
+/// A goal card: raised surface, 3 px state spine on the left, `inset` from the left.
+fn card(
+    ui: &mut egui::Ui,
+    spine: Color32,
+    inset: f32,
+    sense: egui::Sense,
+    add: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let rect = ui.horizontal(|ui| {
+        ui.add_space(inset);
+        // A sensing scope registers its interaction before its children, so
+        // buttons inside the card keep their clicks over the card's own sense.
+        let builder = egui::UiBuilder::new().sense(sense);
+        let resp = ui
+            .scope_builder(builder, |ui| {
+                egui::Frame::new()
+                    .fill(RAISED)
+                    .corner_radius(theme::R_CARD)
+                    .inner_margin(egui::Margin {
+                        left: 14,
+                        right: 10,
+                        top: 8,
+                        bottom: 8,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.vertical(add);
+                    });
+            })
+            .response;
+        let r = resp.rect;
+        let spine_rect =
+            egui::Rect::from_min_max(r.min, egui::pos2(r.left() + theme::SPINE, r.bottom()));
+        ui.painter().rect_filled(
+            spine_rect,
+            egui::CornerRadius {
+                nw: theme::R_CARD,
+                sw: theme::R_CARD,
+                ne: 0,
+                se: 0,
+            },
+            spine,
+        );
+        resp
+    });
+    ui.add_space(6.0);
+    rect.inner
+}
+
+fn running_card(ui: &mut egui::Ui, g: &Goal, busy: bool) {
+    card(ui, AMBER, 0.0, egui::Sense::hover(), |ui| {
+        ui.horizontal(|ui| {
+            if busy {
+                ui.spinner();
+            }
+            let state = if busy {
+                "● Working"
+            } else {
+                "● Waiting for the turn to end"
+            };
+            ui.label(RichText::new(state).small().color(AMBER));
+        });
+        ui.label(RichText::new(&g.text).color(TEXT));
+    });
+}
+
+#[derive(Clone, Copy)]
+struct QueueCtx {
+    index: usize,
+    total: usize,
+    live: bool,
+}
+
+fn queued_card(
+    ui: &mut egui::Ui,
+    st: &mut BoardState,
+    g: &Goal,
+    q: QueueCtx,
+    action: &mut Option<CardAction>,
+) -> egui::Rect {
+    let inset = q.index.min(PILE_MAX) as f32 * PILE_STEP;
+    let target = Target::Goal(g.id);
+    let dragged = st.dragging == Some(g.id);
+    let handle = card(ui, LINE_FIELD, inset, egui::Sense::drag(), |ui| {
+        if dragged {
+            ui.multiply_opacity(0.4);
+        }
+        let label = if q.index == 0 { "Next" } else { "Waiting" };
+        // Selectable text would take the press and turn a drag into a selection.
+        ui.add(egui::Label::new(RichText::new(label).small().color(MUTED)).selectable(false));
+        ui.add(egui::Label::new(RichText::new(&g.text).color(TEXT)).selectable(false));
+        ui.horizontal(|ui| {
+            if confirm_delete(ui, &mut st.armed, target) {
+                *action = Some(CardAction::Delete(g.id));
+                return;
+            }
+            if is_armed(&st.armed, target) {
+                return;
+            }
+            let send = ui
+                .add_enabled(q.live, egui::Button::new("Send now").small())
+                .on_hover_text("Interrupt the current turn and run this goal now")
+                .on_disabled_hover_text("Open the session first");
+            if send.clicked() {
+                *action = Some(CardAction::SendNow(g.id));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                more_button(ui, |ui| {
+                    let top = ui
+                        .add_enabled(q.index > 0, egui::Button::new("Move to top"))
+                        .clicked();
+                    let up = ui
+                        .add_enabled(q.index > 0, egui::Button::new("Move up"))
+                        .clicked();
+                    let down = ui
+                        .add_enabled(q.index + 1 < q.total, egui::Button::new("Move down"))
+                        .clicked();
+                    if top {
+                        *action = Some(CardAction::Move(g.id, 0));
+                    } else if up {
+                        *action = Some(CardAction::Move(g.id, q.index - 1));
+                    } else if down {
+                        *action = Some(CardAction::Move(g.id, q.index + 1));
+                    }
+                    ui.separator();
+                    if ui
+                        .button(RichText::new("Delete goal").color(BRICK))
+                        .clicked()
+                    {
+                        arm(&mut st.armed, target);
+                    }
+                });
+                if q.index + 1 < q.total
+                    && ui.small_button("↓").on_hover_text("Move down").clicked()
+                {
+                    *action = Some(CardAction::Move(g.id, q.index + 1));
+                }
+                if q.index > 0 && ui.small_button("↑").on_hover_text("Move up").clicked() {
+                    *action = Some(CardAction::Move(g.id, q.index - 1));
+                }
+            });
+        });
+    });
+    let handle = handle.on_hover_cursor(egui::CursorIcon::Grab);
+    let rect = handle.rect;
+    if handle.drag_started() {
+        st.dragging = Some(g.id);
+        st.grab = handle
+            .interact_pointer_pos()
+            .map_or(egui::Vec2::ZERO, |p| p - rect.min);
+    }
+    rect
+}
+
+/// While a queued card is dragged, marks where it would land and moves it there
+/// on release.
+fn drop_target(
+    ui: &mut egui::Ui,
+    st: &mut BoardState,
+    queued: &[&Goal],
+    rects: &[egui::Rect],
+    action: &mut Option<CardAction>,
+) {
+    let Some(id) = st.dragging else { return };
+    let Some(from) = queued.iter().position(|g| g.id == id) else {
+        st.dragging = None;
+        return;
+    };
+    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    let Some(pos) = ui.ctx().pointer_latest_pos() else {
+        return;
+    };
+    // Slot k = before card k; rects.len() = after the last one.
+    let slot = rects
+        .iter()
+        .position(|r| pos.y < r.center().y)
+        .unwrap_or(rects.len());
+    let unchanged = slot == from || slot == from + 1;
+    if !unchanged {
+        let y = match rects.get(slot) {
+            Some(r) => r.top() - 3.0,
+            None => rects.last().map_or(0.0, |r| r.bottom() + 3.0),
+        };
+        let x = rects.first().map_or(0.0..=0.0, |r| r.left()..=r.right());
+        ui.painter().hline(x, y, egui::Stroke::new(2.0, AMBER));
+    }
+    // The card itself follows the pointer, above everything else.
+    let width = rects[from].width();
+    egui::Area::new(egui::Id::unique("queue-drag-ghost"))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(pos - st.grab)
+        .interactable(false)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::new()
+                .fill(RAISED)
+                .stroke(egui::Stroke::new(1.0, AMBER))
+                .corner_radius(theme::R_CARD)
+                .shadow(egui::Shadow {
+                    offset: [0, 6],
+                    blur: 16,
+                    spread: 0,
+                    color: Color32::from_black_alpha(140),
+                })
+                .inner_margin(egui::Margin::symmetric(14, 8))
+                .show(ui, |ui| {
+                    ui.set_width(width - 28.0);
+                    ui.label(RichText::new("Moving").small().color(AMBER));
+                    ui.label(RichText::new(&queued[from].text).color(TEXT));
+                });
+        });
+    if ui.input(|i| i.pointer.any_released()) {
+        st.dragging = None;
+        if !unchanged {
+            let to = if slot > from { slot - 1 } else { slot };
+            *action = Some(CardAction::Move(id, to));
+        }
+    }
+}
+
+/// Strips markdown emphasis that reads as noise in a plain label.
+fn plain(s: &str) -> String {
+    s.replace("**", "").replace('`', "")
+}
+
+fn done_card(ui: &mut egui::Ui, st: &mut BoardState, g: &Goal, action: &mut Option<CardAction>) {
+    let target = Target::Goal(g.id);
+    card(ui, SAGE, 0.0, egui::Sense::hover(), |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("✔ Done").small().color(SAGE));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if confirm_delete(ui, &mut st.armed, target) {
+                    *action = Some(CardAction::Delete(g.id));
+                    return;
+                }
+                if !is_armed(&st.armed, target) {
+                    more_button(ui, |ui| {
+                        if ui
+                            .button(RichText::new("Delete card").color(BRICK))
+                            .clicked()
+                        {
+                            arm(&mut st.armed, target);
+                        }
+                    });
+                }
+            });
+        });
+        ui.label(RichText::new(&g.text).font(theme::title(14.0)).color(TEXT));
+        if let Some(s) = &g.summary {
+            let s = plain(s);
+            let long = s.chars().count() > SUMMARY_PREVIEW;
+            let preview: String = s.chars().take(SUMMARY_PREVIEW).collect();
+            ui.label(
+                RichText::new(if long {
+                    format!("{preview}…")
+                } else {
+                    preview
+                })
+                .color(TEXT_2),
+            );
+            if long {
+                egui::CollapsingHeader::new(RichText::new("Full summary").small().color(MUTED))
+                    .id_salt(("summary", g.id))
+                    .show(ui, |ui| ui.label(RichText::new(&s).color(TEXT_2)));
+            }
+        }
+        if let Some(r) = &g.reason {
+            ui.label(RichText::new(plain(r)).small().color(MUTED))
+                .on_hover_text("Why the /goal evaluator marked it met");
+        }
+    });
+}

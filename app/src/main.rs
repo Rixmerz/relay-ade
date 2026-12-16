@@ -1,0 +1,498 @@
+//! stax: an ADE for goal stacking with Claude Code.
+
+mod board;
+mod fonts;
+mod hook;
+mod session;
+mod sidebar;
+mod term;
+mod theme;
+#[cfg(test)]
+mod ui_tests;
+
+use eframe::egui;
+use session::{Incoming, SessionEvent};
+use stax_core::engine::{Action, Engine};
+use stax_store::Store;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use term::{Launch, Terminal};
+
+const LAST_SESSION: &str = "last_session";
+const HOOK_FLAG_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A session whose terminal is running.
+struct Live {
+    terminal: Terminal,
+    stop_tailer: Arc<AtomicBool>,
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.stop_tailer.store(true, Ordering::Relaxed);
+    }
+}
+
+pub struct App {
+    store: Store,
+    boards: HashMap<i64, Engine>,
+    live: HashMap<i64, Live>,
+    selected: Option<i64>,
+    tx: Sender<SessionEvent>,
+    rx: Receiver<SessionEvent>,
+    /// Focus the terminal on the next frame (after opening a session).
+    focus_terminal: bool,
+    pub(crate) ui_state: sidebar::SidebarState,
+    pub(crate) board_state: board::BoardState,
+    error: Option<String>,
+    /// A busy flag is waiting out its grace period; keep frames coming to clear it.
+    flag_pending: bool,
+}
+
+/// Path of the running binary for the hook to call. After a rebuild while stax
+/// runs, Linux reports the old inode as "<path> (deleted)"; the new binary sits
+/// at the plain path, which is the one that works.
+fn current_exe_path() -> Option<String> {
+    let exe = std::env::current_exe().ok()?.to_string_lossy().into_owned();
+    Some(
+        exe.strip_suffix(" (deleted)")
+            .map(str::to_owned)
+            .unwrap_or(exe),
+    )
+}
+
+fn db_path() -> PathBuf {
+    let dir = dirs::data_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("stax");
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join("stax.db")
+}
+
+impl App {
+    fn new(store: Store) -> Self {
+        let (tx, rx) = channel();
+        // Show the last session again, but do not launch it: that takes a click.
+        let selected = store
+            .setting(LAST_SESSION)
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse().ok())
+            .filter(|id| store.session(*id).ok().flatten().is_some());
+        Self {
+            store,
+            boards: HashMap::new(),
+            live: HashMap::new(),
+            selected,
+            tx,
+            rx,
+            focus_terminal: false,
+            ui_state: Default::default(),
+            board_state: Default::default(),
+            error: None,
+            flag_pending: false,
+        }
+    }
+
+    pub(crate) fn report<T>(&mut self, r: Result<T, impl std::fmt::Display>) -> Option<T> {
+        match r {
+            Ok(v) => Some(v),
+            Err(e) => {
+                log::error!("{e}");
+                self.error = Some(e.to_string());
+                None
+            }
+        }
+    }
+
+    pub(crate) fn board(&mut self, session_id: i64) -> &mut Engine {
+        if !self.boards.contains_key(&session_id) {
+            let goals = self.store.goals(session_id).unwrap_or_default();
+            self.boards.insert(session_id, Engine::new(goals));
+        }
+        self.boards.entry(session_id).or_default()
+    }
+
+    pub(crate) fn is_live(&self, session_id: i64) -> bool {
+        self.live
+            .get(&session_id)
+            .is_some_and(|l| !l.terminal.exited())
+    }
+
+    /// Selecting a session is the only thing that launches it.
+    pub(crate) fn open_session(&mut self, ctx: &egui::Context, session_id: i64) {
+        self.selected = Some(session_id);
+        self.focus_terminal = true;
+        let r = self
+            .store
+            .set_setting(LAST_SESSION, &session_id.to_string());
+        self.report(r);
+        if self.is_live(session_id) {
+            return;
+        }
+        self.live.remove(&session_id);
+        let Some(Some(s)) = self.report(self.store.session(session_id)) else {
+            return;
+        };
+        let Some(route) = self.report(self.store.route(s.route_id)) else {
+            return;
+        };
+        // Claude only writes a transcript after the first prompt; resuming an
+        // id without one exits at once, so a fresh id is started instead.
+        let program = s.claude_id.as_ref().map(|uuid| {
+            let flag = if session::find_transcript(uuid).is_some() {
+                "--resume"
+            } else {
+                "--session-id"
+            };
+            let mut args = vec![flag.to_string(), uuid.clone()];
+            match hook::bundled_plugin() {
+                Ok(dir) => args.extend(["--plugin-dir".into(), dir.to_string_lossy().into_owned()]),
+                Err(e) => log::warn!("stacking plugin not loaded, `>>` will not stack: {e}"),
+            }
+            ("claude".to_string(), args)
+        });
+        let mut env = HashMap::new();
+        env.insert("STAX_SESSION_ID".into(), session_id.to_string());
+        let inbox = session::inbox_path(session_id);
+        // Goals stacked before a restart were already read or are stale.
+        let _ = std::fs::remove_file(&inbox);
+        let _ = std::fs::remove_file(hook::busy_flag(&inbox));
+        env.insert(hook::INBOX_ENV.into(), inbox.to_string_lossy().into_owned());
+        // An inherited STAX_BIN wins, so tests can point the hook at the real binary.
+        let bin = std::env::var("STAX_BIN").ok().or_else(current_exe_path);
+        if let Some(bin) = bin {
+            env.insert("STAX_BIN".into(), bin);
+        }
+        let launch = Launch {
+            cwd: PathBuf::from(&route.path),
+            program,
+            env,
+        };
+        let Some(terminal) = self.report(Terminal::spawn(ctx, launch, session_id as u64)) else {
+            return;
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        if let Some(uuid) = &s.claude_id {
+            session::spawn_tailer(
+                session_id,
+                uuid.clone(),
+                inbox,
+                self.tx.clone(),
+                ctx.clone(),
+                stop.clone(),
+            );
+        }
+        self.live.insert(
+            session_id,
+            Live {
+                terminal,
+                stop_tailer: stop,
+            },
+        );
+    }
+
+    pub(crate) fn close_session(&mut self, session_id: i64) {
+        let _ = std::fs::remove_file(hook::busy_flag(&session::inbox_path(session_id)));
+        if self.live.remove(&session_id).is_some() {
+            self.board(session_id).detach();
+            self.persist(session_id);
+        }
+    }
+
+    /// Runs engine actions on the session's terminal, if it is open. Actions for
+    /// a closed terminal are dropped: the engine only emits them while autorun
+    /// is on, and autorun turns off when the terminal is gone.
+    pub(crate) fn apply(&mut self, session_id: i64, actions: Vec<Action>) {
+        if let Some(l) = self.live.get(&session_id) {
+            session::run_actions(l.terminal.writer(), actions);
+        }
+        self.persist(session_id);
+    }
+
+    pub(crate) fn persist(&mut self, session_id: i64) {
+        let goals = self.board(session_id).goals().to_vec();
+        let r = self.store.save_goals(session_id, &goals);
+        self.report(r);
+    }
+
+    fn drain_events(&mut self) {
+        while let Ok(SessionEvent { session_id, event }) = self.rx.try_recv() {
+            let actions = match event {
+                Incoming::Transcript(ev) => self.board(session_id).on_event(ev),
+                Incoming::Stacked(text) => {
+                    // Claude puts a blocked prompt back in its input box.
+                    if let Some(l) = self.live.get(&session_id) {
+                        l.terminal.writer().write(&[0x15]);
+                    }
+                    self.board(session_id).add_goal(&text)
+                }
+            };
+            self.apply(session_id, actions);
+        }
+        // A dead terminal cannot receive goals.
+        let dead: Vec<i64> = self
+            .live
+            .iter()
+            .filter(|(_, l)| l.terminal.exited())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in dead {
+            self.close_session(id);
+        }
+        // Tell `stax hook` which sessions are mid-turn: input typed there stacks.
+        let ids: Vec<i64> = self.live.keys().copied().collect();
+        self.flag_pending = false;
+        for id in ids {
+            let busy = self.board(id).is_busy();
+            let flag = hook::busy_flag(&session::inbox_path(id));
+            // The hook raises the flag as a prompt goes in, before the transcript
+            // shows the turn; give the transcript a few seconds to catch up.
+            let age = std::fs::metadata(&flag)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok());
+            match (busy, age) {
+                (true, None) => {
+                    let _ = std::fs::write(&flag, b"");
+                }
+                (false, Some(age)) if age > HOOK_FLAG_GRACE => {
+                    let _ = std::fs::remove_file(&flag);
+                }
+                (false, Some(_)) => self.flag_pending = true,
+                _ => {}
+            }
+        }
+    }
+
+    /// "project / folder / session" for the selected session.
+    fn breadcrumb(&self, session_id: i64) -> Option<(String, String, String)> {
+        let s = self.store.session(session_id).ok()??;
+        let r = self.store.route(s.route_id).ok()?;
+        let p = self
+            .store
+            .projects()
+            .ok()?
+            .into_iter()
+            .find(|p| p.id == r.project_id)?;
+        let folder = std::path::Path::new(&r.path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or(r.path);
+        Some((p.name, folder, s.name))
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        use egui::RichText;
+        use theme::{MUTED, TEXT, TEXT_2};
+        ui.horizontal(|ui| {
+            ui.set_height(32.0);
+            ui.label(
+                RichText::new("stax")
+                    .font(theme::title(15.0))
+                    .color(theme::AMBER),
+            );
+            ui.add_space(12.0);
+            let Some(sid) = self.selected else { return };
+            if let Some((p, f, s)) = self.breadcrumb(sid) {
+                ui.label(RichText::new(p).color(TEXT_2));
+                ui.label(RichText::new("/").color(MUTED));
+                ui.label(RichText::new(f).monospace().color(TEXT_2));
+                ui.label(RichText::new("/").color(MUTED));
+                ui.label(RichText::new(s).color(TEXT));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let live = self.is_live(sid);
+                let busy = self.board(sid).is_busy();
+                let (text, color) = match (live, busy) {
+                    (false, _) => ("○ Stopped", MUTED),
+                    (true, true) => ("● Agent working", theme::AMBER),
+                    (true, false) => ("● Idle", theme::SAGE),
+                };
+                ui.label(RichText::new(text).small().color(color));
+            });
+        });
+    }
+
+    fn error_banner(&mut self, ui: &mut egui::Ui) {
+        let Some(e) = self.error.clone() else { return };
+        egui::Frame::new()
+            .fill(theme::RAISED)
+            .inner_margin(egui::Margin::symmetric(12, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(format!("Error: {e}")).color(theme::BRICK));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Dismiss").clicked() {
+                            self.error = None;
+                        }
+                    });
+                });
+            });
+    }
+
+    /// Tabs for every running terminal, so switching does not need the sidebar.
+    fn tabs(&mut self, ui: &mut egui::Ui) {
+        let mut ids: Vec<i64> = self.live.keys().copied().collect();
+        ids.sort_unstable();
+        if ids.is_empty() {
+            return;
+        }
+        let mut open = None;
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            for id in ids {
+                let name = self
+                    .breadcrumb(id)
+                    .map(|(_, f, s)| format!("{f} · {s}"))
+                    .unwrap_or_default();
+                let selected = self.selected == Some(id);
+                let text = egui::RichText::new(name).color(if selected {
+                    theme::TEXT
+                } else {
+                    theme::TEXT_2
+                });
+                let r = ui.add(egui::Button::selectable(selected, text));
+                if selected {
+                    let rr = r.rect;
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(rr.left(), rr.bottom()),
+                            egui::pos2(rr.right(), rr.bottom()),
+                        ],
+                        egui::Stroke::new(2.0, theme::AMBER),
+                    );
+                }
+                if r.clicked() {
+                    open = Some(id);
+                }
+            }
+        });
+        if let Some(id) = open {
+            self.open_session(ui.ctx(), id);
+        }
+    }
+
+    fn center(&mut self, ui: &mut egui::Ui) {
+        let Some(sid) = self.selected else {
+            theme::empty_state(
+                ui,
+                "Pick a session on the left. It launches when you click it.",
+            );
+            return;
+        };
+        match self.live.get_mut(&sid) {
+            Some(l) if !l.terminal.exited() => {
+                let resp = l.terminal.show(ui);
+                // Goals are typed in Claude's own prompt; the plugin hook stacks them.
+                if std::mem::take(&mut self.focus_terminal) {
+                    resp.request_focus();
+                }
+            }
+            _ => {
+                ui.vertical_centered(|ui| {
+                    theme::empty_state(ui, "This session is not running.");
+                    if ui.add(theme::primary_button("Launch session")).clicked() {
+                        self.open_session(ui.ctx(), sid);
+                    }
+                });
+            }
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.drain_events();
+        let bar = egui::Frame::new()
+            .fill(theme::CANVAS)
+            .inner_margin(egui::Margin::symmetric(12, 2));
+        egui::Panel::top("top")
+            .frame(bar)
+            .show(ui, |ui| self.top_bar(ui));
+        if self.error.is_some() {
+            egui::Panel::top("error")
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| self.error_banner(ui));
+        }
+        let side = egui::Frame::new()
+            .fill(theme::SURFACE)
+            .inner_margin(egui::Margin::symmetric(10, 4));
+        // Side panels scale with the window so the terminal keeps most of it.
+        let w = ui.available_width();
+        let side_max = (w * 0.24).max(180.0);
+        let board_max = (w * 0.32).max(260.0);
+        egui::Panel::left("sidebar")
+            .frame(side)
+            .resizable(true)
+            .size_range(180.0..=side_max)
+            .default_size(230.0_f32.min(side_max))
+            .show(ui, |ui| sidebar::show(self, ui));
+        egui::Panel::right("board")
+            .frame(side)
+            .resizable(true)
+            .size_range(260.0..=board_max)
+            .default_size(320.0_f32.min(board_max))
+            .show(ui, |ui| board::show(self, ui));
+        egui::CentralPanel::no_frame()
+            .frame(egui::Frame::new().fill(theme::CANVAS))
+            .show(ui, |ui| {
+                if !self.live.is_empty() {
+                    egui::Panel::top("tabs")
+                        .frame(
+                            egui::Frame::new()
+                                .fill(theme::CANVAS)
+                                .inner_margin(egui::Margin::symmetric(0, 4)),
+                        )
+                        .show(ui, |ui| self.tabs(ui));
+                }
+                egui::CentralPanel::no_frame()
+                    .frame(
+                        egui::Frame::new()
+                            .fill(theme::CANVAS)
+                            .inner_margin(egui::Margin::same(8)),
+                    )
+                    .show(ui, |ui| self.center(ui));
+            });
+        if self.flag_pending {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(500));
+        }
+        // Delete confirmations expire; keep repainting while one is armed.
+        if self.board_state.armed.is_some() || self.ui_state.armed.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(250));
+        }
+    }
+}
+
+fn main() -> eframe::Result {
+    if std::env::args().nth(1).as_deref() == Some("hook") {
+        std::process::exit(hook::run());
+    }
+    env_logger::init();
+    let store = match Store::open(&db_path()) {
+        Ok(s) => s,
+        Err(e) => {
+            log::error!("cannot open database: {e}");
+            std::process::exit(1);
+        }
+    };
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1400.0, 860.0])
+            .with_title("stax"),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "stax",
+        options,
+        Box::new(|cc| {
+            theme::install(&cc.egui_ctx);
+            Ok(Box::new(App::new(store)))
+        }),
+    )
+}

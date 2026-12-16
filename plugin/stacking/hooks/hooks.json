@@ -1,0 +1,14 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -n \"$STAX_BIN\" ]; then \"$STAX_BIN\" hook; fi"
+          }
+        ]
+      }
+    ]
+  }
+}

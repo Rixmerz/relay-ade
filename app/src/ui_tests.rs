@@ -1,0 +1,455 @@
+//! Drives the real board UI headless with egui_kittest: simulated pointer
+//! events, real layout and hit testing, no window.
+
+use crate::session;
+use crate::{App, board};
+use eframe::egui;
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+use stax_store::Store;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+fn app_with_goals(goals: &[&str]) -> (App, i64) {
+    let store = Store::in_memory().unwrap();
+    let p = store.add_project("p").unwrap();
+    let r = store.add_route(p, "/tmp").unwrap();
+    let sid = store.add_session(r, "s", None).unwrap();
+    let mut app = App::new(store);
+    app.selected = Some(sid);
+    for g in goals {
+        let _ = app.board(sid).add_goal(g);
+    }
+    (app, sid)
+}
+
+fn harness(app: App) -> Harness<'static, App> {
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(360.0, 800.0))
+        .with_context_setup(crate::theme::install)
+        .build_ui_state(
+            |ui, app: &mut App| {
+                app.drain_events();
+                board::show(app, ui);
+            },
+            app,
+        );
+    h.run();
+    h
+}
+
+fn queue(h: &mut Harness<'_, App>, sid: i64) -> Vec<String> {
+    h.state_mut()
+        .board(sid)
+        .goals()
+        .iter()
+        .map(|g| g.text.clone())
+        .collect()
+}
+
+/// Presses on a card's text, moves in steps (egui needs movement past its drag
+/// threshold), and releases at `to`.
+fn drag(h: &mut Harness<'_, App>, from: egui::Pos2, to: egui::Pos2) {
+    h.hover_at(from);
+    h.run();
+    h.drag_at(from);
+    h.run();
+    for i in 1..=8 {
+        h.hover_at(from.lerp(to, i as f32 / 8.0));
+        h.run();
+    }
+    h.drop_at(to);
+    h.run();
+}
+
+#[test]
+fn dragging_the_last_card_to_the_top_reorders_the_queue() {
+    let (app, sid) = app_with_goals(&["alpha goal", "beta goal", "gamma goal"]);
+    let mut h = harness(app);
+    h.run();
+    let gamma = h.get_by_label("gamma goal").rect().center();
+    let alpha = h.get_by_label("alpha goal").rect();
+    drag(&mut h, gamma, egui::pos2(gamma.x, alpha.top() - 2.0));
+    assert_eq!(
+        queue(&mut h, sid),
+        ["gamma goal", "alpha goal", "beta goal"]
+    );
+    assert_eq!(h.state().board_state.dragging, None);
+}
+
+#[test]
+fn dragging_down_lands_between_cards() {
+    let (app, sid) = app_with_goals(&["alpha goal", "beta goal", "gamma goal"]);
+    let mut h = harness(app);
+    h.run();
+    let alpha = h.get_by_label("alpha goal").rect().center();
+    let gamma = h.get_by_label("gamma goal").rect();
+    // Just above gamma's middle: between beta and gamma.
+    drag(&mut h, alpha, egui::pos2(alpha.x, gamma.center().y - 4.0));
+    assert_eq!(
+        queue(&mut h, sid),
+        ["beta goal", "alpha goal", "gamma goal"]
+    );
+}
+
+#[test]
+fn dropping_in_place_changes_nothing_and_buttons_still_click() {
+    let (app, sid) = app_with_goals(&["alpha goal", "beta goal"]);
+    let mut h = harness(app);
+    h.run();
+    let alpha = h.get_by_label("alpha goal").rect().center();
+    drag(&mut h, alpha, alpha + egui::vec2(0.0, 6.0));
+    assert_eq!(queue(&mut h, sid), ["alpha goal", "beta goal"]);
+    // The ↓ button sits on the draggable card and must keep its click.
+    h.get_by_label("↓").click();
+    h.run();
+    assert_eq!(queue(&mut h, sid), ["beta goal", "alpha goal"]);
+}
+
+#[test]
+fn a_line_written_by_the_hook_becomes_a_card() {
+    let (app, sid) = app_with_goals(&[]);
+    let inbox = std::env::temp_dir().join(format!("stax-inbox-test-{}", std::process::id()));
+    let _ = std::fs::remove_file(&inbox);
+    let tx = app.tx.clone();
+    let mut h = harness(app);
+    let stop = Arc::new(AtomicBool::new(false));
+    // Same reader stax starts per session; the uuid has no transcript.
+    session::spawn_tailer(
+        sid,
+        "no-such-uuid".into(),
+        inbox.clone(),
+        tx,
+        h.ctx.clone(),
+        stop.clone(),
+    );
+    // Exactly what `stax hook` appends for `>> write the README`.
+    std::fs::write(&inbox, "write the README\n").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while queue(&mut h, sid).is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        h.run();
+    }
+    stop.store(true, Ordering::Relaxed);
+    let _ = std::fs::remove_file(&inbox);
+    assert_eq!(queue(&mut h, sid), ["write the README"]);
+    h.get_by_label("write the README");
+}
+
+#[test]
+fn the_dragged_card_follows_the_pointer() {
+    let (app, _) = app_with_goals(&["alpha goal", "beta goal", "gamma goal"]);
+    let mut h = harness(app);
+    let start = h.get_by_label("alpha goal").rect().center();
+    h.hover_at(start);
+    h.run();
+    h.drag_at(start);
+    h.run();
+    for dy in [60.0, 120.0, 180.0] {
+        let p = start + egui::vec2(0.0, dy);
+        h.hover_at(p);
+        h.run();
+        let ghost = h.get_by_label("Moving").rect();
+        assert!(
+            (ghost.center().y - p.y).abs() < 40.0,
+            "ghost at {ghost:?}, pointer at {p:?}"
+        );
+    }
+    h.drop_at(start);
+    h.run();
+    assert!(h.query_by_label("Moving").is_none());
+}
+
+/// Renders a frame in the middle of a drag to `target/drag-midway.png`, for a
+/// person to look at. Needs a GPU or a software Vulkan driver.
+#[test]
+#[ignore = "renders with wgpu; run by hand"]
+fn render_drag_midway() {
+    let (app, _) = app_with_goals(&[
+        "Add drag and drop to reorder queued cards",
+        "Write the README section about the design system",
+        "Run cargo clippy and fix every warning in the app crate",
+    ]);
+    let mut h = harness(app);
+    let start = h
+        .get_by_label("Add drag and drop to reorder queued cards")
+        .rect()
+        .center();
+    h.hover_at(start);
+    h.run();
+    h.drag_at(start);
+    h.run();
+    for i in 1..=10 {
+        h.hover_at(start + egui::vec2(10.0, 13.0 * i as f32));
+        h.run();
+    }
+    let image = h.render().expect("render");
+    image.save("../target/drag-midway.png").unwrap();
+}
+
+/// End to end with a real Claude: stax opens the session (bundled plugin,
+/// inbox env), `>> text` is typed into its terminal exactly as keys would be,
+/// and the goal must show up on the board. Needs `claude`, a trusted folder in
+/// STAX_E2E_DIR and STAX_BIN pointing at a built `stax`.
+#[test]
+#[ignore = "launches a real Claude session; run by hand"]
+fn typing_stack_prefix_in_a_real_session_adds_a_card() {
+    let dir = std::env::var("STAX_E2E_DIR").expect("STAX_E2E_DIR");
+    let store = Store::in_memory().unwrap();
+    let p = store.add_project("p").unwrap();
+    let r = store.add_route(p, &dir).unwrap();
+    let uuid = uuid::Uuid::new_v4().to_string();
+    let sid = store.add_session(r, "s", Some(&uuid)).unwrap();
+    let app = App::new(store);
+    let mut h = harness(app);
+    let ctx = h.ctx.clone();
+    h.state_mut().open_session(&ctx, sid);
+    assert!(h.state().is_live(sid), "terminal did not start");
+    let wait =
+        |h: &mut Harness<'_, App>, secs: u64, done: &dyn Fn(&mut Harness<'_, App>) -> bool| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+            while !done(h) && std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                h.run();
+            }
+            done(h)
+        };
+    // Let Claude draw its prompt.
+    wait(&mut h, 12, &|_| false);
+    let w = h.state().live[&sid].terminal.writer();
+    w.write(b">> e2e stacked goal");
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    w.write(b"\r");
+    let ok = wait(&mut h, 20, &|h| queue(h, sid) == ["e2e stacked goal"]);
+    let transcript = session::find_transcript(&uuid)
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default();
+    h.state_mut().close_session(sid);
+    assert!(ok, "board: {:?}", queue(&mut h, sid));
+    // Claude logs the block as a system notice; only a user entry means the
+    // prompt reached it.
+    let reached = transcript
+        .lines()
+        .filter(|l| l.contains("e2e stacked goal"))
+        .any(|l| l.contains(r#""type":"user""#));
+    assert!(!reached, "prompt reached Claude");
+}
+
+#[test]
+fn typed_stack_prefix_reaches_the_terminal_program() {
+    use crate::term::{Launch, Terminal};
+    let out = std::env::temp_dir().join(format!("stax-term-test-{}", std::process::id()));
+    let _ = std::fs::remove_file(&out);
+    let launch = Launch {
+        cwd: std::env::temp_dir(),
+        program: Some((
+            "sh".into(),
+            vec![
+                "-c".into(),
+                format!("stty raw -echo; cat > {}", out.display()),
+            ],
+        )),
+        env: Default::default(),
+    };
+    let ctx = egui::Context::default();
+    let term = Terminal::spawn(&ctx, launch, 99).unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(400.0, 300.0))
+        .with_context_setup(crate::theme::install)
+        .build_ui_state(
+            |ui, t: &mut Terminal| {
+                let r = t.show(ui);
+                r.request_focus();
+            },
+            term,
+        );
+    h.run();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    h.event(egui::Event::Text(">> prueba".into()));
+    h.run();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut got = String::new();
+    while std::time::Instant::now() < deadline {
+        got = std::fs::read_to_string(&out).unwrap_or_default();
+        if got.contains("prueba") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = std::fs::remove_file(&out);
+    assert_eq!(got, ">> prueba");
+}
+
+/// End to end with a real Claude: while it works a turn, a plain message typed
+/// in its input lands on the board instead of Claude's own queue.
+#[test]
+#[ignore = "launches a real Claude session; run by hand"]
+fn typing_while_claude_is_busy_stacks_the_message() {
+    let dir = std::env::var("STAX_E2E_DIR").expect("STAX_E2E_DIR");
+    let store = Store::in_memory().unwrap();
+    let p = store.add_project("p").unwrap();
+    let r = store.add_route(p, &dir).unwrap();
+    let uuid = uuid::Uuid::new_v4().to_string();
+    let sid = store.add_session(r, "s", Some(&uuid)).unwrap();
+    let mut h = harness(App::new(store));
+    let ctx = h.ctx.clone();
+    h.state_mut().open_session(&ctx, sid);
+    let wait =
+        |h: &mut Harness<'_, App>, secs: u64, done: &dyn Fn(&mut Harness<'_, App>) -> bool| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+            while !done(h) && std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                h.run();
+            }
+            done(h)
+        };
+    wait(&mut h, 12, &|_| false);
+    let type_line = |h: &mut Harness<'_, App>, text: &str| {
+        let w = h.state().live[&sid].terminal.writer();
+        w.write(text.as_bytes());
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        w.write(b"\r");
+    };
+    type_line(
+        &mut h,
+        "Run this bash command in the foreground and wait: sleep 25",
+    );
+    assert!(
+        wait(&mut h, 30, &|h| h.state_mut().board(sid).is_busy()),
+        "stax never saw Claude busy"
+    );
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    type_line(&mut h, "quick follow up");
+    let ok = wait(&mut h, 15, &|h| queue(h, sid) == ["quick follow up"]);
+    let board = queue(&mut h, sid);
+    h.state_mut().close_session(sid);
+    assert!(ok, "board: {board:?}");
+}
+
+/// End to end with a real Claude: a message typed right after a prompt, before
+/// the transcript shows the turn, still stacks; once the turn is over, a
+/// message reaches Claude again.
+#[test]
+#[ignore = "launches a real Claude session; run by hand"]
+fn typing_right_after_a_prompt_stacks_and_idle_passes() {
+    let dir = std::env::var("STAX_E2E_DIR").expect("STAX_E2E_DIR");
+    let store = Store::in_memory().unwrap();
+    let p = store.add_project("p").unwrap();
+    let r = store.add_route(p, &dir).unwrap();
+    let uuid = uuid::Uuid::new_v4().to_string();
+    let sid = store.add_session(r, "s", Some(&uuid)).unwrap();
+    let mut h = harness(App::new(store));
+    let ctx = h.ctx.clone();
+    h.state_mut().open_session(&ctx, sid);
+    let wait =
+        |h: &mut Harness<'_, App>, secs: u64, done: &dyn Fn(&mut Harness<'_, App>) -> bool| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+            while !done(h) && std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                h.run();
+            }
+            done(h)
+        };
+    wait(&mut h, 12, &|_| false);
+    let type_line = |h: &mut Harness<'_, App>, text: &str| {
+        let w = h.state().live[&sid].terminal.writer();
+        w.write(text.as_bytes());
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        w.write(b"\r");
+    };
+    type_line(&mut h, "Reply with just the word ready.");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    type_line(&mut h, "right after");
+    assert!(
+        wait(&mut h, 10, &|h| queue(h, sid) == ["right after"]),
+        "board: {:?}",
+        queue(&mut h, sid)
+    );
+    // Turn over and flag cleared, then a plain message goes to Claude.
+    let flag = crate::hook::busy_flag(&crate::session::inbox_path(sid));
+    assert!(
+        wait(&mut h, 40, &|h| !h.state_mut().board(sid).is_busy()
+            && !flag.exists()),
+        "busy flag never cleared"
+    );
+    type_line(&mut h, "Reply with just the word second.");
+    let transcript = session::find_transcript(&uuid).unwrap();
+    let reached = wait(&mut h, 20, &|_| {
+        std::fs::read_to_string(&transcript)
+            .unwrap_or_default()
+            .lines()
+            .any(|l| l.contains(r#""type":"user""#) && l.contains("word second"))
+    });
+    let board = queue(&mut h, sid);
+    h.state_mut().close_session(sid);
+    assert!(
+        reached,
+        "idle message did not reach Claude; board: {board:?}"
+    );
+    assert_eq!(board, ["right after"]);
+}
+
+#[test]
+fn dragging_over_terminal_text_and_copying_puts_it_on_the_clipboard() {
+    use crate::term::{Launch, Terminal};
+    let launch = Launch {
+        cwd: std::env::temp_dir(),
+        program: Some((
+            "sh".into(),
+            vec!["-c".into(), "printf 'hello world'; sleep 10".into()],
+        )),
+        env: Default::default(),
+    };
+    let term = Terminal::spawn(&egui::Context::default(), launch, 97).unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(400.0, 300.0))
+        .with_context_setup(crate::theme::install)
+        .build_ui_state(
+            |ui, t: &mut Terminal| {
+                t.show(ui);
+            },
+            term,
+        );
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    h.run();
+    // The grid starts at the top-left; cells are monospace at 14 px.
+    let cell_w = h
+        .ctx
+        .fonts_mut(|f| f.glyph_width(&egui::FontId::monospace(14.0), 'M'));
+    let (x0, y) = (8.0, 16.0);
+    let from = egui::pos2(x0 + 1.0, y);
+    let to = egui::pos2(x0 + cell_w * 5.0 - 1.0, y);
+    drag_plain(&mut h, from, to);
+    h.event(egui::Event::Copy);
+    // One frame: `run` would step on and keep only the last frame's output.
+    h.step();
+    let copied: Vec<String> = h
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            egui::OutputCommand::CopyText(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(copied, ["hello"]);
+}
+
+fn drag_plain<S>(h: &mut Harness<'_, S>, from: egui::Pos2, to: egui::Pos2) {
+    h.hover_at(from);
+    h.run();
+    h.drag_at(from);
+    h.run();
+    for i in 1..=6 {
+        h.hover_at(from.lerp(to, i as f32 / 6.0));
+        h.run();
+    }
+    h.event(egui::Event::PointerButton {
+        pos: to,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run();
+}
