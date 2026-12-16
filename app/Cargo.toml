@@ -15,6 +15,7 @@ uuid = { version = "1", features = ["v4"] }
 rfd = "0.15"
 dirs = "6"
 serde_json.workspace = true
+jiff = "1"
 
 [dev-dependencies]
 egui_kittest = { version = "0.38", features = ["wgpu", "snapshot", "eframe"] }

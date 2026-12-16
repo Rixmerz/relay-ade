@@ -20,6 +20,44 @@ pub struct Route {
     pub path: String,
 }
 
+/// A leg found by [`Store::search_goals`], with where it lives.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Found {
+    pub session_id: i64,
+    pub session: String,
+    pub project: String,
+    pub goal: Goal,
+}
+
+/// File paths are stored one per line.
+fn files_to_text(files: &[String]) -> Option<String> {
+    (!files.is_empty()).then(|| files.join("\n"))
+}
+
+fn files_from_text(t: Option<String>) -> Vec<String> {
+    t.map(|t| t.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+const GOAL_COLS: &str = "g.id, g.text, g.status, g.summary, g.reason, g.started_at, g.finished_at, g.tokens, g.files, g.checkpoint";
+
+/// Reads a goal from a row whose first columns are `GOAL_COLS`.
+fn goal_from_row(r: &rusqlite::Row) -> Result<Goal> {
+    let status: String = r.get(2)?;
+    Ok(Goal {
+        id: r.get(0)?,
+        text: r.get(1)?,
+        status: status_from(&status),
+        summary: r.get(3)?,
+        reason: r.get(4)?,
+        started_at: r.get(5)?,
+        finished_at: r.get(6)?,
+        tokens: r.get(7)?,
+        files: files_from_text(r.get(8)?),
+        checkpoint: r.get(9)?,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Session {
     pub id: i64,
@@ -46,6 +84,7 @@ CREATE TABLE IF NOT EXISTS goals (
   id INTEGER NOT NULL, position INTEGER NOT NULL, text TEXT NOT NULL,
   status TEXT NOT NULL, summary TEXT, reason TEXT,
   started_at INTEGER, finished_at INTEGER,
+  tokens INTEGER, files TEXT, checkpoint INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (session_id, id));
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
@@ -75,9 +114,16 @@ fn status_from(s: &str) -> GoalStatus {
 fn migrate(conn: &Connection) -> Result<()> {
     let mut st = conn.prepare("SELECT name FROM pragma_table_info('goals')")?;
     let cols: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<Result<_>>()?;
-    for col in ["started_at", "finished_at"] {
+    let added = [
+        ("started_at", "INTEGER"),
+        ("finished_at", "INTEGER"),
+        ("tokens", "INTEGER"),
+        ("files", "TEXT"),
+        ("checkpoint", "INTEGER NOT NULL DEFAULT 0"),
+    ];
+    for (col, ty) in added {
         if !cols.iter().any(|c| c == col) {
-            conn.execute_batch(&format!("ALTER TABLE goals ADD COLUMN {col} INTEGER"))?;
+            conn.execute_batch(&format!("ALTER TABLE goals ADD COLUMN {col} {ty}"))?;
         }
     }
     Ok(())
@@ -271,8 +317,8 @@ impl Store {
         for (pos, g) in goals.iter().enumerate() {
             tx.execute(
                 "INSERT INTO goals(session_id, id, position, text, status, summary, reason,
-                                   started_at, finished_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                   started_at, finished_at, tokens, files, checkpoint)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     session_id,
                     g.id,
@@ -282,7 +328,10 @@ impl Store {
                     g.summary,
                     g.reason,
                     g.started_at,
-                    g.finished_at
+                    g.finished_at,
+                    g.tokens,
+                    files_to_text(&g.files),
+                    g.checkpoint
                 ],
             )?;
         }
@@ -290,20 +339,41 @@ impl Store {
     }
 
     pub fn goals(&self, session_id: i64) -> Result<Vec<Goal>> {
-        let mut st = self.conn.prepare(
-            "SELECT id, text, status, summary, reason, started_at, finished_at
-             FROM goals WHERE session_id=?1 ORDER BY position",
-        )?;
-        st.query_map([session_id], |r| {
-            let status: String = r.get(2)?;
-            Ok(Goal {
-                id: r.get(0)?,
-                text: r.get(1)?,
-                status: status_from(&status),
-                summary: r.get(3)?,
-                reason: r.get(4)?,
-                started_at: r.get(5)?,
-                finished_at: r.get(6)?,
+        let sql =
+            format!("SELECT {GOAL_COLS} FROM goals g WHERE g.session_id=?1 ORDER BY g.position");
+        let mut st = self.conn.prepare(&sql)?;
+        st.query_map([session_id], goal_from_row)?.collect()
+    }
+
+    /// Legs of every project whose text or summary contains `query` (case
+    /// ignored), newest first.
+    pub fn search_goals(&self, query: &str, limit: usize) -> Result<Vec<Found>> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let escaped = q
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let like = format!("%{escaped}%");
+        let sql = format!(
+            "SELECT {GOAL_COLS}, s.id, s.name, p.name FROM goals g
+             JOIN sessions s ON s.id = g.session_id
+             JOIN routes r ON r.id = s.route_id
+             JOIN projects p ON p.id = r.project_id
+             WHERE (g.text LIKE ?1 ESCAPE '\\' OR g.summary LIKE ?1 ESCAPE '\\')
+               AND g.checkpoint = 0
+             ORDER BY COALESCE(g.finished_at, g.started_at, 0) DESC
+             LIMIT ?2"
+        );
+        let mut st = self.conn.prepare(&sql)?;
+        st.query_map(params![like, limit as i64], |r| {
+            Ok(Found {
+                goal: goal_from_row(r)?,
+                session_id: r.get(10)?,
+                session: r.get(11)?,
+                project: r.get(12)?,
             })
         })?
         .collect()
@@ -353,7 +423,20 @@ mod tests {
             ..Goal::default()
         };
         s.save_goals(sid, std::slice::from_ref(&g))?;
-        assert_eq!(s.goals(sid)?, vec![g]);
+        assert_eq!(s.goals(sid)?, vec![g.clone()]);
+
+        let mut h = g.clone();
+        h.id = 2;
+        h.text = "Fix 100% of the login bug".into();
+        h.tokens = Some(42);
+        h.files = vec!["/a.rs".into(), "/b.rs".into()];
+        s.save_goals(sid, &[g.clone(), h.clone()])?;
+        assert_eq!(s.goals(sid)?[1], h);
+        let found = s.search_goals("LOGIN", 10)?;
+        assert_eq!((found.len(), found[0].project.as_str()), (1, "a"));
+        assert_eq!(s.search_goals("100%", 10)?.len(), 1);
+        assert!(s.search_goals("_", 10)?.is_empty());
+        s.save_goals(sid, std::slice::from_ref(&g))?;
 
         s.set_setting("k", "1")?;
         s.set_setting("k", "2")?;

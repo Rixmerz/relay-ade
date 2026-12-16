@@ -22,6 +22,8 @@ pub enum Incoming {
     Transcript(TranscriptEvent),
     /// A goal typed as `>> text` in Claude's input, diverted by `relay hook`.
     Stacked(String),
+    /// Claude waits for the user: a permission prompt or a question.
+    NeedsYou(String),
 }
 
 pub struct SessionEvent {
@@ -96,7 +98,10 @@ pub fn spawn_tailer(
             let mut events: Vec<Incoming> =
                 read_new_lines(&inbox, &mut inbox_offset, &mut inbox_pending)
                     .into_iter()
-                    .map(Incoming::Stacked)
+                    .map(|l| match l.strip_prefix(crate::hook::NEEDS_MARK) {
+                        Some(msg) => Incoming::NeedsYou(msg.to_string()),
+                        None => Incoming::Stacked(l),
+                    })
                     .collect();
             if path.is_none() {
                 path = find_transcript(&uuid);

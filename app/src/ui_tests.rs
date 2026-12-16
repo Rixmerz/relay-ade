@@ -499,6 +499,10 @@ fn render_track_states() {
             GoalStatus::Queued,
             None,
         ),
+        Goal {
+            checkpoint: true,
+            ..goal(7, "Stop here for review", GoalStatus::Queued, None)
+        },
         goal(
             6,
             "Cut a release build and smoke-test it",
@@ -506,8 +510,37 @@ fn render_track_states() {
             None,
         ),
     ]);
+    {
+        let b = app.board(sid);
+        let g = &mut b.goals().to_vec();
+        g.rotate_left(1);
+        g[0].tokens = Some(38_400);
+        g[0].started_at = Some(1000);
+        g[0].finished_at = Some(1000 + 260);
+        g[0].files = vec!["/src/main.rs".into(), "/README.md".into()];
+        *b = Engine::new(g.clone());
+    }
     // A fresh engine puts a running goal back in the queue; start it again.
     let _ = app.board(sid).send_goal_now(3);
+    {
+        use relay_core::transcript::TranscriptEvent as E;
+        let b = app.board(sid);
+        b.on_event(E::Usage {
+            message_id: "m".into(),
+            output: 12_000,
+            context: 145_000,
+        });
+        b.on_event(E::ToolStart {
+            id: "t".into(),
+            name: "Edit".into(),
+            detail: Some("/app/src/board.rs".into()),
+        });
+        b.on_event(E::GoalStatus {
+            met: false,
+            condition: "x".into(),
+            reason: Some("Cards still cannot be dropped above the first one".into()),
+        });
+    }
     // The running leg shows a spinner, which never settles: step a fixed count.
     let mut h = Harness::builder()
         .with_size(egui::vec2(360.0, 800.0))
@@ -752,4 +785,62 @@ fn reopen_relaunches_sessions_only_when_turned_on() {
     app.reopen(&ctx);
     assert!(app.is_live(s));
     app.close_session(s);
+}
+
+#[test]
+fn a_deleted_leg_comes_back_with_undo() {
+    let (mut app, sid) = app_with_goals(&["keep me", "delete me"]);
+    let goal = app.board(sid).goals()[1].clone();
+    app.board(sid).delete(goal.id);
+    app.board_state.undo = Some(board::Undo {
+        session_id: sid,
+        goal,
+        index: 1,
+        at: std::time::Instant::now(),
+    });
+    let mut h = harness(app);
+    h.get_by_label("Undo").click();
+    h.run();
+    assert_eq!(queue(&mut h, sid), ["keep me", "delete me"]);
+    assert!(h.state().board_state.undo.is_none());
+}
+
+#[test]
+fn needs_you_shows_until_claude_moves_on() {
+    use relay_core::transcript::TranscriptEvent as E;
+    let (mut app, sid) = app_with_goals(&[]);
+    let send = |app: &App, event| {
+        app.tx
+            .send(session::SessionEvent {
+                session_id: sid,
+                event,
+            })
+            .unwrap();
+    };
+    send(
+        &app,
+        session::Incoming::NeedsYou("Claude needs your permission to use Bash".into()),
+    );
+    app.drain_events();
+    assert_eq!(
+        app.needs_you.get(&sid).map(String::as_str),
+        Some("Claude needs your permission to use Bash")
+    );
+    send(
+        &app,
+        session::Incoming::Transcript(E::ToolEnd { id: "t".into() }),
+    );
+    app.drain_events();
+    assert!(app.needs_you.is_empty());
+}
+
+#[test]
+fn a_checkpoint_in_the_queue_is_shown_and_removable() {
+    let (mut app, sid) = app_with_goals(&["a"]);
+    app.board(sid).add_checkpoint();
+    let mut h = harness(app);
+    h.get_by_label("⏸ Stop here for review");
+    h.get_by_label("✕").click();
+    h.run();
+    assert_eq!(queue(&mut h, sid), ["a"]);
 }

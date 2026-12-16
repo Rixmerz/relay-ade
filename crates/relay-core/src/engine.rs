@@ -28,7 +28,64 @@ pub struct Goal {
     /// Unix seconds when the leg was met.
     #[serde(default)]
     pub finished_at: Option<i64>,
+    /// Output tokens Claude spent on this leg.
+    #[serde(default)]
+    pub tokens: Option<i64>,
+    /// Files Claude edited or wrote during this leg, in first-touch order.
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// A review stop, not work: auto-pass halts when it reaches it.
+    #[serde(default)]
+    pub checkpoint: bool,
 }
+
+/// The legs a pasted text stands for. A list (every non-blank line starts
+/// with `- `, `* `, `• `, `+ `, `- [ ] `, `1. ` or `2) `) is one leg per item;
+/// anything else is a single leg, so a prompt written in paragraphs is not
+/// cut apart.
+pub fn split_goals(text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let is_list = lines.len() > 1
+        && lines
+            .iter()
+            .all(|l| strip_marker(l).len() < l.trim_start().len());
+    if is_list {
+        return lines
+            .iter()
+            .map(|l| strip_marker(l).trim().to_string())
+            .collect();
+    }
+    let one = lines.join(" ");
+    let one = strip_marker(&one)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if one.is_empty() {
+        Vec::new()
+    } else {
+        vec![one]
+    }
+}
+
+fn strip_marker(line: &str) -> &str {
+    let l = line.trim_start();
+    for m in ["- [ ] ", "- ", "* ", "• ", "+ "] {
+        if let Some(rest) = l.strip_prefix(m) {
+            return rest;
+        }
+    }
+    let digits = l.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0 {
+        let rest = &l[digits..];
+        if let Some(r) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")) {
+            return r;
+        }
+    }
+    l
+}
+
+/// Tools whose `detail` is a file they change.
+const EDIT_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
 
 /// Unix time in seconds, for leg timestamps.
 pub fn now_secs() -> i64 {
@@ -74,6 +131,15 @@ pub struct Engine {
     own_clears: u32,
     /// The `/goal clear` being processed now is one of `own_clears`.
     clearing_own: bool,
+    /// The `/goal` evaluator's latest reason for *not* marking the leg met.
+    pending_reason: Option<String>,
+    /// The tool Claude started last in this turn, and what it works on.
+    activity: Option<(String, Option<String>)>,
+    /// Context size of the last API call: what the next turn will carry.
+    context_tokens: u64,
+    last_message_id: Option<String>,
+    /// Claude stopped on a usage limit; the message it showed.
+    rate_limited: Option<String>,
 }
 
 impl Engine {
@@ -97,6 +163,43 @@ impl Engine {
 
     pub fn is_busy(&self) -> bool {
         self.busy
+    }
+
+    /// Why the running leg is not met yet, as the evaluator last said.
+    pub fn pending_reason(&self) -> Option<&str> {
+        self.pending_reason.as_deref()
+    }
+
+    /// What Claude is doing right now: tool name and its target.
+    pub fn activity(&self) -> Option<(&str, Option<&str>)> {
+        self.activity
+            .as_ref()
+            .map(|(n, d)| (n.as_str(), d.as_deref()))
+    }
+
+    pub fn context_tokens(&self) -> u64 {
+        self.context_tokens
+    }
+
+    pub fn rate_limited(&self) -> Option<&str> {
+        self.rate_limited.as_deref()
+    }
+
+    /// Picks the work up again after a usage limit reset.
+    pub fn resume_after_limit(&mut self) -> Vec<Action> {
+        if self.rate_limited.take().is_none() {
+            return Vec::new();
+        }
+        if self.doing_index().is_some() {
+            self.busy = true;
+            return vec![Action::Send("continue".into())];
+        }
+        self.pump()
+    }
+
+    /// The running leg, if any.
+    pub fn doing(&self) -> Option<&Goal> {
+        self.doing_index().map(|i| &self.goals[i])
     }
 
     pub fn bash_running(&self) -> bool {
@@ -128,6 +231,43 @@ impl Engine {
             ..Goal::default()
         });
         self.pump()
+    }
+
+    /// Adds a review stop at the end of the queue.
+    pub fn add_checkpoint(&mut self) {
+        let id = self.next_id();
+        self.goals.push(Goal {
+            id,
+            text: "Stop here for review".into(),
+            checkpoint: true,
+            ..Goal::default()
+        });
+    }
+
+    /// Removes a queued leg so it can move to another session.
+    pub fn take_goal(&mut self, id: i64) -> Option<Goal> {
+        let i = self
+            .goals
+            .iter()
+            .position(|g| g.id == id && g.status == GoalStatus::Queued)?;
+        Some(self.goals.remove(i))
+    }
+
+    /// Appends a leg taken from another session, under a fresh id.
+    pub fn push_goal(&mut self, mut goal: Goal) -> Vec<Action> {
+        goal.id = self.next_id();
+        goal.status = GoalStatus::Queued;
+        self.goals.push(goal);
+        self.pump()
+    }
+
+    /// Puts a deleted leg back where it was (undo).
+    pub fn restore(&mut self, goal: Goal, at: usize) {
+        if self.goals.iter().any(|g| g.id == goal.id) {
+            return;
+        }
+        let at = at.min(self.goals.len());
+        self.goals.insert(at, goal);
     }
 
     pub fn set_autorun(&mut self, on: bool) -> Vec<Action> {
@@ -174,7 +314,7 @@ impl Engine {
         let Some(text) = self
             .goals
             .iter()
-            .find(|g| g.id == id && g.status == GoalStatus::Done)
+            .find(|g| g.id == id && g.status == GoalStatus::Done && !g.checkpoint)
             .map(|g| g.text.clone())
         else {
             return Vec::new();
@@ -194,7 +334,7 @@ impl Engine {
         let Some(target) = self
             .goals
             .iter()
-            .position(|g| g.id == id && g.status == GoalStatus::Queued)
+            .position(|g| g.id == id && g.status == GoalStatus::Queued && !g.checkpoint)
         else {
             return Vec::new();
         };
@@ -209,6 +349,21 @@ impl Engine {
         }
         let idx = self.goals.iter().position(|g| g.id == id).unwrap_or(target);
         actions.push(self.start(idx));
+        actions
+    }
+
+    /// Stops the running leg: interrupts the turn, clears its `/goal`, puts it
+    /// back at the head of the queue and turns auto-pass off.
+    pub fn halt(&mut self) -> Vec<Action> {
+        if self.doing_index().is_none() {
+            return Vec::new();
+        }
+        let mut actions = self.interrupt_prefix();
+        self.requeue_doing();
+        self.autorun = false;
+        self.own_clears += 1;
+        self.busy = true;
+        actions.push(Action::Send(GOAL_CLEAR.into()));
         actions
     }
 
@@ -246,11 +401,13 @@ impl Engine {
         self.busy = true;
         self.clear_pending = false;
         self.last_text = None;
+        self.pending_reason = None;
         Action::Send(format!("/goal {}", self.goals[idx].text))
     }
 
     fn pump(&mut self) -> Vec<Action> {
-        if !self.autorun || self.busy || self.doing_index().is_some() {
+        if !self.autorun || self.busy || self.rate_limited.is_some() || self.doing_index().is_some()
+        {
             return Vec::new();
         }
         if let Some(i) = self
@@ -258,6 +415,9 @@ impl Engine {
             .iter()
             .position(|g| g.status == GoalStatus::Queued)
         {
+            if self.goals[i].checkpoint {
+                return self.reach_checkpoint(i);
+            }
             return vec![self.start(i)];
         }
         if self.clear_pending {
@@ -267,6 +427,47 @@ impl Engine {
             return vec![Action::Send(GOAL_CLEAR.into())];
         }
         Vec::new()
+    }
+
+    /// Auto-pass met a review stop: it is marked passed and auto-pass turns
+    /// off. A goal that finished before it is still cleared.
+    fn reach_checkpoint(&mut self, i: usize) -> Vec<Action> {
+        let now = now_secs();
+        let g = &mut self.goals[i];
+        g.status = GoalStatus::Done;
+        g.started_at = Some(now);
+        g.finished_at = Some(now);
+        self.autorun = false;
+        if std::mem::take(&mut self.clear_pending) {
+            self.busy = true;
+            self.own_clears += 1;
+            return vec![Action::Send(GOAL_CLEAR.into())];
+        }
+        Vec::new()
+    }
+
+    fn on_tool_start(&mut self, id: String, name: String, detail: Option<String>) {
+        if let (Some(d), Some(file)) = (self.doing_index(), detail.as_ref())
+            && EDIT_TOOLS.contains(&name.as_str())
+            && !self.goals[d].files.contains(file)
+        {
+            self.goals[d].files.push(file.clone());
+        }
+        self.activity = Some((name.clone(), detail));
+        self.running_tools.insert(id, name);
+    }
+
+    fn on_usage(&mut self, message_id: String, output: u64, context: u64) {
+        // One API message is written as several lines that repeat its usage.
+        if self.last_message_id.as_deref() == Some(message_id.as_str()) {
+            return;
+        }
+        self.last_message_id = Some(message_id);
+        self.context_tokens = context;
+        if let Some(d) = self.doing_index() {
+            let t = self.goals[d].tokens.get_or_insert(0);
+            *t = t.saturating_add(output as i64);
+        }
     }
 
     pub fn on_event(&mut self, ev: TranscriptEvent) -> Vec<Action> {
@@ -279,9 +480,13 @@ impl Engine {
                     self.own_clears = self.own_clears.saturating_sub(1);
                 }
             }
-            E::ToolStart { id, name } => {
-                self.running_tools.insert(id, name);
-            }
+            E::ToolStart { id, name, detail } => self.on_tool_start(id, name, detail),
+            E::Usage {
+                message_id,
+                output,
+                context,
+            } => self.on_usage(message_id, output, context),
+            E::RateLimited(msg) => self.rate_limited = Some(msg),
             E::ToolEnd { id } => {
                 self.running_tools.remove(&id);
             }
@@ -291,11 +496,16 @@ impl Engine {
                 condition,
                 reason,
             } => self.goal_met(&condition, reason),
-            E::GoalStatus { .. } => {}
+            E::GoalStatus { reason, .. } => {
+                if self.doing_index().is_some() {
+                    self.pending_reason = reason;
+                }
+            }
             E::GoalCleared => self.goal_cleared(),
             E::Interrupted | E::TurnEnd | E::CommandDone => {
                 self.busy = false;
                 self.running_tools.clear();
+                self.activity = None;
                 return self.pump();
             }
         }
@@ -444,6 +654,7 @@ mod tests {
         e.on_event(E::ToolStart {
             id: "t".into(),
             name: "Bash".into(),
+            detail: None,
         });
         assert_eq!(
             e.send_now("also do y"),
@@ -564,5 +775,140 @@ mod tests {
         assert_eq!(e.goals()[0].text, "fix the bug");
         e.on_event(met("fix the bug"));
         assert_eq!(e.goals()[0].status, GoalStatus::Done);
+    }
+
+    fn usage(id: &str, output: u64) -> E {
+        E::Usage {
+            message_id: id.into(),
+            output,
+            context: 1000,
+        }
+    }
+
+    #[test]
+    fn split_goals_drops_list_markers_and_blanks() {
+        let t = "- fix a\n\n* fix b\n1. fix c\n2) fix d\n• fix e\n- [ ] fix f";
+        assert_eq!(
+            split_goals(t),
+            ["fix a", "fix b", "fix c", "fix d", "fix e", "fix f"]
+        );
+        assert_eq!(split_goals("2024 plan"), ["2024 plan"]);
+        assert_eq!(split_goals("- only one"), ["only one"]);
+        // Prose stays one leg even when it spans lines.
+        assert_eq!(
+            split_goals("Fix the login.\nThen check:\n- tests"),
+            ["Fix the login. Then check: - tests"]
+        );
+        assert!(split_goals("  \n ").is_empty());
+    }
+
+    #[test]
+    fn leg_counts_tokens_once_per_message_and_files_once() {
+        let mut e = running(&["a"]);
+        e.on_event(usage("m1", 10));
+        e.on_event(usage("m1", 10));
+        e.on_event(usage("m2", 5));
+        for id in ["t1", "t2"] {
+            e.on_event(E::ToolStart {
+                id: id.into(),
+                name: "Edit".into(),
+                detail: Some("/x.rs".into()),
+            });
+        }
+        e.on_event(E::ToolStart {
+            id: "t3".into(),
+            name: "Read".into(),
+            detail: Some("/y.rs".into()),
+        });
+        let g = e.doing().expect("running");
+        assert_eq!(
+            (g.tokens, g.files.clone()),
+            (Some(15), vec!["/x.rs".to_string()])
+        );
+        assert_eq!(e.activity(), Some(("Read", Some("/y.rs"))));
+        assert_eq!(e.context_tokens(), 1000);
+        e.on_event(E::TurnEnd);
+        assert_eq!(e.activity(), None);
+    }
+
+    #[test]
+    fn unmet_reason_shows_until_next_leg() {
+        let mut e = running(&["a", "b"]);
+        e.on_event(E::GoalStatus {
+            met: false,
+            condition: "a".into(),
+            reason: Some("tests fail".into()),
+        });
+        assert_eq!(e.pending_reason(), Some("tests fail"));
+        e.on_event(met("a"));
+        e.on_event(E::TurnEnd);
+        assert_eq!(e.pending_reason(), None);
+    }
+
+    #[test]
+    fn checkpoint_stops_auto_pass_and_clears_the_goal() {
+        let mut e = running(&["a"]);
+        e.add_checkpoint();
+        e.add_goal("b");
+        e.on_event(met("a"));
+        assert_eq!(
+            e.on_event(E::TurnEnd),
+            vec![Action::Send("/goal clear".into())]
+        );
+        assert!(!e.autorun);
+        assert!(e.goals()[1].checkpoint && e.goals()[1].status == GoalStatus::Done);
+        assert_eq!(e.goals()[2].status, GoalStatus::Queued);
+        // Turning auto-pass on again runs the leg after the stop.
+        e.on_event(E::CommandDone);
+        assert_eq!(e.set_autorun(true), vec![Action::Send("/goal b".into())]);
+    }
+
+    #[test]
+    fn usage_limit_holds_the_queue_until_resumed() {
+        let mut e = running(&["a"]);
+        e.on_event(E::RateLimited("hit your limit".into()));
+        e.on_event(E::TurnEnd);
+        assert_eq!(e.rate_limited(), Some("hit your limit"));
+        assert_eq!(
+            e.resume_after_limit(),
+            vec![Action::Send("continue".into())]
+        );
+        assert_eq!(e.resume_after_limit(), vec![]);
+    }
+
+    #[test]
+    fn legs_move_between_sessions_and_deletes_undo() {
+        let mut a = Engine::default();
+        a.add_goal("x");
+        a.add_goal("y");
+        let mut b = Engine::default();
+        b.add_goal("z");
+        let g = a.take_goal(1).expect("queued");
+        b.push_goal(g);
+        assert_eq!(b.goals()[1].text, "x");
+        assert_eq!(b.goals()[1].id, 2);
+        let y = a.goals()[0].clone();
+        a.delete(y.id);
+        a.restore(y, 0);
+        assert_eq!(a.goals()[0].text, "y");
+    }
+
+    #[test]
+    fn halt_requeues_the_leg_and_stops_auto_pass() {
+        let mut e = running(&["a", "b"]);
+        assert_eq!(
+            e.halt(),
+            vec![
+                Action::Key(Key::Esc),
+                Action::WaitMs(SETTLE_LONG_MS),
+                Action::Send("/goal clear".into())
+            ]
+        );
+        assert!(!e.autorun && e.doing().is_none());
+        assert_eq!(e.goals()[0].text, "a");
+        // Its own clear does not count as the user's.
+        e.on_event(E::UserPrompt("/goal clear".into()));
+        e.on_event(E::GoalCleared);
+        assert_eq!(e.halt(), vec![]);
     }
 }

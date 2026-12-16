@@ -13,7 +13,19 @@ pub enum TranscriptEvent {
     ToolStart {
         id: String,
         name: String,
+        /// What the tool works on: a file, a command's description, a pattern.
+        detail: Option<String>,
     },
+    /// Token usage of one API message. A message spans several lines that
+    /// repeat it, so `message_id` lets the reader count it once.
+    Usage {
+        message_id: String,
+        output: u64,
+        /// Input plus cache tokens: the context the call carried.
+        context: u64,
+    },
+    /// Claude stopped because a usage limit was hit; the text it showed.
+    RateLimited(String),
     ToolEnd {
         id: String,
     },
@@ -61,17 +73,22 @@ pub fn parse_line(line: &str) -> Vec<TranscriptEvent> {
             _ => {}
         },
         Some("assistant") => {
+            parse_usage(&v, &mut out);
+            let api_error = v["isApiErrorMessage"].as_bool() == Some(true);
             for item in v["message"]["content"].as_array().into_iter().flatten() {
                 match item["type"].as_str() {
                     Some("text") => {
                         let t = item["text"].as_str().unwrap_or_default().trim();
-                        if !t.is_empty() {
+                        if api_error && is_limit_message(t) {
+                            out.push(TranscriptEvent::RateLimited(t.to_string()));
+                        } else if !t.is_empty() {
                             out.push(TranscriptEvent::AssistantText(t.to_string()));
                         }
                     }
                     Some("tool_use") => out.push(TranscriptEvent::ToolStart {
                         id: item["id"].as_str().unwrap_or_default().to_string(),
                         name: item["name"].as_str().unwrap_or_default().to_string(),
+                        detail: tool_detail(&item["input"]),
                     }),
                     _ => {}
                 }
@@ -97,6 +114,78 @@ pub fn parse_line(line: &str) -> Vec<TranscriptEvent> {
         _ => {}
     }
     out
+}
+
+fn parse_usage(v: &Value, out: &mut Vec<TranscriptEvent>) {
+    let m = &v["message"];
+    let u = &m["usage"];
+    let (Some(id), Some(output)) = (m["id"].as_str(), u["output_tokens"].as_u64()) else {
+        return;
+    };
+    let n = |k: &str| u[k].as_u64().unwrap_or(0);
+    out.push(TranscriptEvent::Usage {
+        message_id: id.to_string(),
+        output,
+        context: n("input_tokens")
+            + n("cache_creation_input_tokens")
+            + n("cache_read_input_tokens"),
+    });
+}
+
+fn is_limit_message(t: &str) -> bool {
+    let t = t.to_ascii_lowercase();
+    t.contains("limit") && (t.contains("usage") || t.contains("reset") || t.contains("hit your"))
+}
+
+/// The most telling input field of a tool call, cut to one short line.
+fn tool_detail(input: &Value) -> Option<String> {
+    let raw = [
+        "file_path",
+        "notebook_path",
+        "description",
+        "pattern",
+        "url",
+        "command",
+    ]
+    .iter()
+    .find_map(|k| input[*k].as_str())?;
+    let line = raw.lines().next().unwrap_or_default().trim();
+    if line.is_empty() {
+        return None;
+    }
+    Some(match line.char_indices().nth(80) {
+        Some((i, _)) => format!("{}…", &line[..i]),
+        None => line.to_string(),
+    })
+}
+
+/// Minutes from `now` (minute of the local day) until the reset time a usage
+/// limit message names, such as "resets 3pm", "resets 3:30pm" or
+/// "reset at 15:00". One minute of margin is added. `None` when the message
+/// names no time.
+pub fn minutes_until_reset(msg: &str, now: u32) -> Option<u32> {
+    let lower = msg.to_ascii_lowercase();
+    let after = &lower[lower.find("reset")?..];
+    let start = after.find(|c: char| c.is_ascii_digit())?;
+    let tail = &after[start..];
+    let end = tail
+        .find(|c: char| !(c.is_ascii_digit() || c == ':'))
+        .unwrap_or(tail.len());
+    let (clock, rest) = tail.split_at(end);
+    let mut parts = clock.split(':');
+    let mut hour: u32 = parts.next()?.parse().ok()?;
+    let minute: u32 = parts.next().map_or(Some(0), |m| m.parse().ok())?;
+    let rest = rest.trim_start();
+    if rest.starts_with("pm") && hour < 12 {
+        hour += 12;
+    } else if rest.starts_with("am") && hour == 12 {
+        hour = 0;
+    }
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+    let target = hour * 60 + minute;
+    Some((target + 1440 - now % 1440) % 1440 + 1)
 }
 
 fn parse_user_string(s: &str, out: &mut Vec<TranscriptEvent>) {
@@ -163,7 +252,8 @@ mod tests {
                 E::AssistantText("hi".into()),
                 E::ToolStart {
                     id: "t1".into(),
-                    name: "Bash".into()
+                    name: "Bash".into(),
+                    detail: None,
                 }
             ]
         );
@@ -182,6 +272,51 @@ mod tests {
         assert_eq!(parse_line(s), vec![E::TurnEnd]);
         let g = r#"{"type":"user","message":{"content":"<local-command-stdout>Goal cleared: x</local-command-stdout>"}}"#;
         assert_eq!(parse_line(g), vec![E::GoalCleared, E::CommandDone]);
+    }
+
+    #[test]
+    fn usage_tool_detail_and_limit() {
+        let a = r#"{"type":"assistant","message":{"id":"m1","usage":{"input_tokens":2,"cache_creation_input_tokens":10,"cache_read_input_tokens":100,"output_tokens":7},"content":[{"type":"tool_use","id":"t","name":"Edit","input":{"file_path":"/a/b.rs","old_string":"x"}}]}}"#;
+        assert_eq!(
+            parse_line(a),
+            vec![
+                E::Usage {
+                    message_id: "m1".into(),
+                    output: 7,
+                    context: 112
+                },
+                E::ToolStart {
+                    id: "t".into(),
+                    name: "Edit".into(),
+                    detail: Some("/a/b.rs".into())
+                }
+            ]
+        );
+        let l = r#"{"type":"assistant","isApiErrorMessage":true,"message":{"content":[{"type":"text","text":"You've hit your limit · resets 3pm"}]}}"#;
+        assert_eq!(
+            parse_line(l),
+            vec![E::RateLimited("You've hit your limit · resets 3pm".into())]
+        );
+    }
+
+    #[test]
+    fn reset_time_in_limit_messages() {
+        let at = |h: u32, m: u32| h * 60 + m;
+        assert_eq!(
+            minutes_until_reset("You've hit your limit · resets 3pm", at(14, 0)),
+            Some(61)
+        );
+        assert_eq!(
+            minutes_until_reset("resets 3:30pm (America/Santiago)", at(15, 0)),
+            Some(31)
+        );
+        assert_eq!(
+            minutes_until_reset("limit reached, reset at 15:00", at(16, 0)),
+            Some(23 * 60 + 1)
+        );
+        assert_eq!(minutes_until_reset("resets 12am", at(23, 0)), Some(61));
+        assert_eq!(minutes_until_reset("usage limit reached", at(1, 0)), None);
+        assert_eq!(minutes_until_reset("resets 99pm", at(1, 0)), None);
     }
 
     #[test]

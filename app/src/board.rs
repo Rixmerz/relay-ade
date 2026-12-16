@@ -2,7 +2,7 @@
 //! legs read top to bottom: running, next (takes the baton), queued, finished.
 
 use crate::App;
-use crate::sidebar::{Target, arm, confirm_delete, is_armed, more_button};
+use crate::sidebar::more_button;
 use crate::theme::{
     self, BATON, BATON_TEXT, BRICK, DONE, LINE, LINE_FIELD, MUTED, RAISED, SELECTED, SURFACE, TEXT,
     TEXT_2,
@@ -15,16 +15,33 @@ const SUMMARY_PREVIEW: usize = 180;
 /// Width of the leg-number column left of each card.
 const RAIL: f32 = 36.0;
 const MARK_R: f32 = 12.0;
+/// How long a deleted leg can be brought back.
+const UNDO_WINDOW: std::time::Duration = std::time::Duration::from_secs(8);
+/// Choices for the per-session leg time limit, in minutes (0 = off).
+pub const LEG_LIMITS: [u64; 5] = [0, 15, 30, 60, 120];
+
+/// Setting key for a session's leg time limit in minutes.
+pub fn limit_key(session_id: i64) -> String {
+    format!("leg_limit:{session_id}")
+}
+
+/// A leg deleted moments ago, kept so the toast can undo it.
+pub struct Undo {
+    pub session_id: i64,
+    pub goal: Goal,
+    pub index: usize,
+    pub at: Instant,
+}
 
 #[derive(Default)]
 pub struct BoardState {
-    pub armed: Option<(Target, Instant)>,
     /// Queued goal being dragged to a new place in the queue.
     pub dragging: Option<i64>,
     /// Where the card was grabbed, from its top-left corner.
     pub grab: egui::Vec2,
     /// Queued goal whose text is being edited, and the draft.
     pub editing: Option<(i64, String)>,
+    pub undo: Option<Undo>,
 }
 
 enum CardAction {
@@ -33,6 +50,19 @@ enum CardAction {
     Delete(i64),
     Edit(i64, String),
     Retry(i64),
+    Halt,
+    /// Move a queued leg to another session.
+    MoveTo(i64, i64),
+}
+
+/// What the running card shows besides the goal itself.
+struct RunInfo {
+    busy: bool,
+    number: usize,
+    activity: Option<(String, Option<String>)>,
+    pending: Option<String>,
+    context: u64,
+    live: bool,
 }
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
@@ -47,12 +77,22 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         return;
     };
     let live = app.is_live(sid);
-    let (goals, busy, autorun) = {
+    let (goals, busy, autorun, activity, pending, context) = {
         let b = app.board(sid);
-        (b.goals().to_vec(), b.is_busy(), b.autorun)
+        (
+            b.goals().to_vec(),
+            b.is_busy(),
+            b.autorun,
+            b.activity()
+                .map(|(n, d)| (n.to_string(), d.map(str::to_string))),
+            b.pending_reason().map(str::to_string),
+            b.context_tokens(),
+        )
     };
-    header(app, ui, sid, live, autorun);
+    let others = other_sessions(app, sid);
+    header(app, ui, sid, live, autorun, &goals);
     ui.add_space(4.0);
+    undo_toast(app, ui, sid);
     if goals.is_empty() {
         theme::empty_state(
             ui,
@@ -78,9 +118,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 .filter(|g| g.status == GoalStatus::Done)
                 .rev()
                 .collect();
-            let first_leg = done.len() + 1;
+            let first_leg = done.iter().filter(|g| !g.checkpoint).count() + 1;
             for g in &running {
-                running_card(ui, g, busy, first_leg);
+                let info = RunInfo {
+                    busy,
+                    number: first_leg,
+                    activity: activity.clone(),
+                    pending: pending.clone(),
+                    context,
+                    live,
+                };
+                running_card(ui, g, &info, &mut action);
             }
             let first_queued = first_leg + running.len();
             if queued.is_empty() {
@@ -88,13 +136,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 ui.label(RichText::new("Nothing waiting.").color(MUTED()));
             }
             let mut rects = Vec::with_capacity(queued.len());
+            let mut stops = 0;
             for (i, g) in queued.iter().enumerate() {
+                // Review stops are not legs: they take no number.
+                stops += usize::from(g.checkpoint);
                 let ctx = QueueCtx {
                     index: i,
                     total: queued.len(),
-                    leg: first_queued + i,
+                    leg: first_queued + i - stops,
                     after_running: !running.is_empty(),
                     live,
+                    others: &others,
                 };
                 rects.push(queued_card(ui, &mut app.board_state, g, ctx, &mut action));
             }
@@ -104,7 +156,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 ui.separator();
                 section(ui, "Finished", done.len());
                 for g in done {
-                    done_card(ui, &mut app.board_state, g, &mut action);
+                    done_card(ui, g, &mut action);
                 }
             }
             ui.add_space(12.0);
@@ -118,7 +170,26 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 Vec::new()
             }
             CardAction::Delete(id) => {
+                let index = b.goals().iter().position(|g| g.id == id);
+                let goal = index.map(|i| b.goals()[i].clone());
                 b.delete(id);
+                if let (Some(goal), Some(index)) = (goal, index) {
+                    app.board_state.undo = Some(Undo {
+                        session_id: sid,
+                        goal,
+                        index,
+                        at: Instant::now(),
+                    });
+                }
+                Vec::new()
+            }
+            CardAction::Halt => b.halt(),
+            CardAction::MoveTo(id, to) => {
+                if let Some(goal) = b.take_goal(id) {
+                    app.persist(sid);
+                    let actions = app.board(to).push_goal(goal);
+                    app.apply(to, actions);
+                }
                 Vec::new()
             }
             CardAction::SendNow(id) => b.send_goal_now(id),
@@ -132,7 +203,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-fn header(app: &mut App, ui: &mut egui::Ui, sid: i64, live: bool, autorun: bool) {
+fn header(app: &mut App, ui: &mut egui::Ui, sid: i64, live: bool, autorun: bool, goals: &[Goal]) {
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("Relay")
@@ -140,25 +211,7 @@ fn header(app: &mut App, ui: &mut egui::Ui, sid: i64, live: bool, autorun: bool)
                 .color(TEXT()),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let transcript = app
-                .store
-                .session(sid)
-                .ok()
-                .flatten()
-                .and_then(|s| s.claude_id)
-                .and_then(|uuid| crate::session::find_transcript(&uuid));
-            more_button(ui, |ui| {
-                let open = ui
-                    .add_enabled(transcript.is_some(), egui::Button::new("Open transcript"))
-                    .on_hover_text("The session's full Claude log, every leg included")
-                    .on_disabled_hover_text("No transcript yet: the session has not run");
-                if open.clicked()
-                    && let Some(path) = &transcript
-                    && let Err(e) = std::process::Command::new("xdg-open").arg(path).spawn()
-                {
-                    log::warn!("cannot open transcript: {e}");
-                }
-            });
+            more_button(ui, |ui| header_menu(app, ui, sid, goals));
             let mut on = autorun;
             let toggle = ui
                 .add_enabled(live, egui::Checkbox::new(&mut on, "Auto-pass"))
@@ -172,6 +225,166 @@ fn header(app: &mut App, ui: &mut egui::Ui, sid: i64, live: bool, autorun: bool)
             }
         });
     });
+}
+
+fn header_menu(app: &mut App, ui: &mut egui::Ui, sid: i64, goals: &[Goal]) {
+    if ui
+        .button("Add review stop")
+        .on_hover_text("Auto-pass halts here so you can check the work so far")
+        .clicked()
+    {
+        app.board(sid).add_checkpoint();
+        app.persist(sid);
+    }
+    let finished = goals
+        .iter()
+        .any(|g| g.status == GoalStatus::Done && !g.checkpoint);
+    let copy = ui
+        .add_enabled(finished, egui::Button::new("Copy finished legs"))
+        .on_hover_text("As Markdown, for a commit message or a standup");
+    if copy.clicked() {
+        ui.ctx().copy_text(finished_markdown(goals));
+    }
+    ui.separator();
+    ui.label(RichText::new("Leg time limit").small().color(MUTED()));
+    let key = limit_key(sid);
+    let current: u64 = app
+        .store
+        .setting(&key)
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    for m in LEG_LIMITS {
+        let label = if m == 0 {
+            "Off".to_string()
+        } else {
+            format!("{m} min")
+        };
+        if ui.radio(current == m, label).clicked() {
+            let r = app.store.set_setting(&key, &m.to_string());
+            app.report(r);
+        }
+    }
+    ui.separator();
+    let transcript = app
+        .store
+        .session(sid)
+        .ok()
+        .flatten()
+        .and_then(|s| s.claude_id)
+        .and_then(|uuid| crate::session::find_transcript(&uuid));
+    let open = ui
+        .add_enabled(transcript.is_some(), egui::Button::new("Open transcript"))
+        .on_hover_text("The session's full Claude log, every leg included")
+        .on_disabled_hover_text("No transcript yet: the session has not run");
+    if open.clicked()
+        && let Some(path) = &transcript
+    {
+        crate::open_path(&path.to_string_lossy());
+    }
+}
+
+/// Every other Claude session, as (id, "project / session"), for "Move to".
+fn other_sessions(app: &App, sid: i64) -> Vec<(i64, String)> {
+    let mut out = Vec::new();
+    for p in app.store.projects().unwrap_or_default() {
+        for r in app.store.routes(p.id).unwrap_or_default() {
+            for s in app.store.sessions(r.id).unwrap_or_default() {
+                if s.id != sid && s.claude_id.is_some() {
+                    out.push((s.id, format!("{} / {}", p.name, s.name)));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// "Leg deleted · Undo" for a few seconds after a delete.
+fn undo_toast(app: &mut App, ui: &mut egui::Ui, sid: i64) {
+    if app
+        .board_state
+        .undo
+        .as_ref()
+        .is_some_and(|u| u.at.elapsed() > UNDO_WINDOW)
+    {
+        app.board_state.undo = None;
+    }
+    let Some(u) = app
+        .board_state
+        .undo
+        .as_ref()
+        .filter(|u| u.session_id == sid)
+    else {
+        return;
+    };
+    let mut undo = false;
+    egui::Frame::new()
+        .fill(RAISED())
+        .stroke(egui::Stroke::new(1.0, LINE_FIELD()))
+        .corner_radius(theme::R_CONTROL)
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let text: String = u.goal.text.chars().take(40).collect();
+                ui.label(
+                    RichText::new(format!("Deleted: {text}"))
+                        .small()
+                        .color(TEXT_2()),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    undo = ui.button("Undo").clicked();
+                });
+            });
+        });
+    ui.add_space(6.0);
+    if undo && let Some(u) = app.board_state.undo.take() {
+        app.board(sid).restore(u.goal, u.index);
+        app.persist(sid);
+    }
+}
+
+/// Finished legs, oldest first, as a Markdown list with their summaries.
+pub fn finished_markdown(goals: &[Goal]) -> String {
+    let mut out = String::new();
+    for g in goals
+        .iter()
+        .filter(|g| g.status == GoalStatus::Done && !g.checkpoint)
+    {
+        out.push_str(&format!("- {}\n", g.text));
+        if let Some(s) = &g.summary {
+            let first = plain(s)
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .to_string();
+            if !first.is_empty() {
+                out.push_str(&format!("  {}\n", first.trim()));
+            }
+        }
+    }
+    out
+}
+
+/// Token counts that fit a card: "950", "38k", "1.2M".
+pub fn short_count(n: u64) -> String {
+    match n {
+        0..1000 => n.to_string(),
+        1000..1_000_000 => format!("{}k", n / 1000),
+        _ => format!("{:.1}M", n as f64 / 1e6),
+    }
+}
+
+fn files_changed(n: usize) -> String {
+    if n == 1 {
+        "1 file changed".to_string()
+    } else {
+        format!("{n} files changed")
+    }
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
 }
 
 fn section(ui: &mut egui::Ui, name: &str, n: usize) {
@@ -265,9 +478,9 @@ fn paint_mark(ui: &egui::Ui, left: f32, card: egui::Rect, leg: Leg) {
     );
 }
 
-fn running_card(ui: &mut egui::Ui, g: &Goal, busy: bool, number: usize) {
+fn running_card(ui: &mut egui::Ui, g: &Goal, info: &RunInfo, action: &mut Option<CardAction>) {
     let leg = Leg {
-        number,
+        number: info.number,
         mark: Mark::Running,
         border: BATON(),
         fill: SELECTED(),
@@ -275,27 +488,70 @@ fn running_card(ui: &mut egui::Ui, g: &Goal, busy: bool, number: usize) {
     };
     card(ui, leg, egui::Sense::hover(), |ui| {
         ui.horizontal(|ui| {
-            if busy {
+            if info.busy {
                 ui.spinner();
             }
             let since = g.started_at.map(|t| elapsed(now_secs() - t));
-            let state = match (busy, since) {
+            let mut state = match (info.busy, since) {
                 (true, Some(d)) => format!("Running · {d}"),
                 (true, None) => "Running".to_string(),
                 (false, _) => "Running · waiting for the turn to end".to_string(),
             };
+            if let Some(t) = g.tokens {
+                state.push_str(&format!(" · {} tokens", short_count(t as u64)));
+            }
             ui.label(RichText::new(state).small().color(BATON_TEXT()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let stop = ui
+                    .add_enabled(info.live, egui::Button::new("Stop").small())
+                    .on_hover_text(
+                        "Interrupt this leg, put it back in the queue and pause auto-pass",
+                    );
+                if stop.clicked() {
+                    *action = Some(CardAction::Halt);
+                }
+            });
         });
         ui.label(
             RichText::new(&g.text)
                 .font(theme::title(14.0))
                 .color(TEXT()),
         );
+        if let Some((tool, detail)) = &info.activity {
+            let target = detail.as_deref().map(file_name).unwrap_or("");
+            ui.label(
+                RichText::new(format!("{tool} {target}").trim_end().to_string())
+                    .font(egui::FontId::monospace(11.0))
+                    .color(TEXT_2()),
+            )
+            .on_hover_text(detail.clone().unwrap_or_default());
+        }
+        if let Some(r) = &info.pending {
+            ui.label(
+                RichText::new(format!("Not yet: {}", plain(r)))
+                    .small()
+                    .color(TEXT_2()),
+            )
+            .on_hover_text("The /goal evaluator's latest reason for not marking it met");
+        }
+        let mut meta = Vec::new();
+        if !g.files.is_empty() {
+            meta.push(files_changed(g.files.len()));
+        }
+        if info.context > 0 {
+            meta.push(format!("context {}", short_count(info.context)));
+        }
+        if !meta.is_empty() {
+            ui.label(RichText::new(meta.join(" · ")).small().color(MUTED()))
+                .on_hover_text(
+                    "Context: tokens the last call carried. Claude compacts when it fills up.",
+                );
+        }
     });
 }
 
 #[derive(Clone, Copy)]
-struct QueueCtx {
+struct QueueCtx<'a> {
     index: usize,
     total: usize,
     /// Leg number shown on the rail.
@@ -303,6 +559,8 @@ struct QueueCtx {
     /// A leg is running, so the first queued one is "Next".
     after_running: bool,
     live: bool,
+    /// Sessions this leg can move to.
+    others: &'a [(i64, String)],
 }
 
 fn queued_card(
@@ -312,6 +570,9 @@ fn queued_card(
     q: QueueCtx,
     action: &mut Option<CardAction>,
 ) -> egui::Rect {
+    if g.checkpoint {
+        return checkpoint_card(ui, g, q, action);
+    }
     let next = q.index == 0;
     let leg = Leg {
         number: q.leg,
@@ -320,7 +581,6 @@ fn queued_card(
         fill: RAISED(),
         line_below: (q.index + 1 < q.total).then_some(LINE_FIELD()),
     };
-    let target = Target::Goal(g.id);
     let dragged = st.dragging == Some(g.id);
     let handle = card(ui, leg, egui::Sense::drag(), |ui| {
         if dragged {
@@ -341,13 +601,6 @@ fn queued_card(
             return;
         }
         ui.horizontal(|ui| {
-            if confirm_delete(ui, &mut st.armed, target) {
-                *action = Some(CardAction::Delete(g.id));
-                return;
-            }
-            if is_armed(&st.armed, target) {
-                return;
-            }
             let send = ui
                 .add_enabled(q.live, egui::Button::new("Pass now").small())
                 .on_hover_text("Interrupt the running leg and run this one now")
@@ -376,12 +629,21 @@ fn queued_card(
                     if ui.button("Edit text").clicked() {
                         st.editing = Some((g.id, g.text.clone()));
                     }
+                    if !q.others.is_empty() {
+                        ui.menu_button("Move to session", |ui| {
+                            for (id, name) in q.others {
+                                if ui.button(name).clicked() {
+                                    *action = Some(CardAction::MoveTo(g.id, *id));
+                                }
+                            }
+                        });
+                    }
                     ui.separator();
                     if ui
-                        .button(RichText::new("Delete goal").color(BRICK()))
+                        .button(RichText::new("Delete leg").color(BRICK()))
                         .clicked()
                     {
-                        arm(&mut st.armed, target);
+                        *action = Some(CardAction::Delete(g.id));
                     }
                 });
                 if q.index + 1 < q.total
@@ -412,6 +674,53 @@ fn queued_card(
             .interact_pointer_pos()
             .map_or(egui::Vec2::ZERO, |p| p - rect.min);
     }
+    rect
+}
+
+/// A review stop in the queue: a thin dashed marker, draggable like a leg.
+fn checkpoint_card(
+    ui: &mut egui::Ui,
+    g: &Goal,
+    q: QueueCtx,
+    action: &mut Option<CardAction>,
+) -> egui::Rect {
+    ui.add_space(2.0);
+    let row = ui.horizontal(|ui| {
+        ui.add_space(RAIL);
+        let r = ui
+            .label(
+                RichText::new("⏸ Stop here for review")
+                    .small()
+                    .color(BATON_TEXT()),
+            )
+            .on_hover_text("Auto-pass halts when it reaches this point");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .small_button("✕")
+                .on_hover_text("Remove the stop")
+                .clicked()
+            {
+                *action = Some(CardAction::Delete(g.id));
+            }
+            if q.index + 1 < q.total && ui.small_button("↓").on_hover_text("Move down").clicked()
+            {
+                *action = Some(CardAction::Move(g.id, q.index + 1));
+            }
+            if q.index > 0 && ui.small_button("↑").on_hover_text("Move up").clicked() {
+                *action = Some(CardAction::Move(g.id, q.index - 1));
+            }
+        });
+        r.rect
+    });
+    let rect = row.response.rect;
+    let y = rect.center().y;
+    let p = ui.painter();
+    let mut x = rect.left() + RAIL / 2.0 - 8.0;
+    while x < rect.left() + RAIL - 4.0 {
+        p.hline(x..=x + 3.0, y, egui::Stroke::new(1.5, BATON()));
+        x += 6.0;
+    }
+    ui.add_space(8.0);
     rect
 }
 
@@ -533,36 +842,41 @@ fn plain(s: &str) -> String {
     s.replace("**", "").replace('`', "")
 }
 
-fn done_card(ui: &mut egui::Ui, st: &mut BoardState, g: &Goal, action: &mut Option<CardAction>) {
-    let target = Target::Goal(g.id);
+fn done_card(ui: &mut egui::Ui, g: &Goal, action: &mut Option<CardAction>) {
+    if g.checkpoint {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("⏸ Stopped for review").small().color(MUTED()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("✕").on_hover_text("Remove").clicked() {
+                    *action = Some(CardAction::Delete(g.id));
+                }
+            });
+        });
+        ui.add_space(4.0);
+        return;
+    }
     ui.horizontal(|ui| {
         ui.label(RichText::new("✔").color(DONE()));
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&g.text).color(TEXT_2()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                    if confirm_delete(ui, &mut st.armed, target) {
-                        *action = Some(CardAction::Delete(g.id));
-                        return;
-                    }
-                    if !is_armed(&st.armed, target) {
-                        more_button(ui, |ui| {
-                            if ui
-                                .button("Run again")
-                                .on_hover_text("Queue this goal as a new leg")
-                                .clicked()
-                            {
-                                *action = Some(CardAction::Retry(g.id));
-                            }
-                            ui.separator();
-                            if ui
-                                .button(RichText::new("Delete card").color(BRICK()))
-                                .clicked()
-                            {
-                                arm(&mut st.armed, target);
-                            }
-                        });
-                    }
+                    more_button(ui, |ui| {
+                        if ui
+                            .button("Run again")
+                            .on_hover_text("Queue this goal as a new leg")
+                            .clicked()
+                        {
+                            *action = Some(CardAction::Retry(g.id));
+                        }
+                        ui.separator();
+                        if ui
+                            .button(RichText::new("Delete card").color(BRICK()))
+                            .clicked()
+                        {
+                            *action = Some(CardAction::Delete(g.id));
+                        }
+                    });
                 });
             });
             summary(ui, g);
@@ -582,12 +896,33 @@ fn elapsed(secs: i64) -> String {
 }
 
 fn summary(ui: &mut egui::Ui, g: &Goal) {
+    let mut meta = Vec::new();
     if let (Some(a), Some(b)) = (g.started_at, g.finished_at) {
-        ui.label(
-            RichText::new(format!("Took {}", elapsed(b - a)))
+        meta.push(format!("Took {}", elapsed(b - a)));
+    }
+    if let Some(t) = g.tokens {
+        meta.push(format!("{} tokens", short_count(t as u64)));
+    }
+    if !meta.is_empty() {
+        ui.label(RichText::new(meta.join(" · ")).small().color(MUTED()));
+    }
+    if !g.files.is_empty() {
+        egui::CollapsingHeader::new(
+            RichText::new(files_changed(g.files.len()))
                 .small()
                 .color(MUTED()),
-        );
+        )
+        .id_salt(("files", g.id))
+        .show(ui, |ui| {
+            for f in &g.files {
+                let link = ui
+                    .link(RichText::new(file_name(f)).small().monospace())
+                    .on_hover_text(f);
+                if link.clicked() {
+                    crate::open_path(f);
+                }
+            }
+        });
     }
     if let Some(s) = &g.summary {
         let s = plain(s);
@@ -613,7 +948,36 @@ fn summary(ui: &mut egui::Ui, g: &Goal) {
 
 #[cfg(test)]
 mod tests {
-    use super::elapsed;
+    use super::*;
+
+    #[test]
+    fn counts_and_markdown() {
+        assert_eq!(short_count(950), "950");
+        assert_eq!(short_count(38_400), "38k");
+        assert_eq!(short_count(1_250_000), "1.2M");
+        let done = |id, text: &str, summary: Option<&str>, checkpoint| Goal {
+            id,
+            text: text.into(),
+            status: GoalStatus::Done,
+            summary: summary.map(str::to_string),
+            checkpoint,
+            ..Goal::default()
+        };
+        let goals = [
+            done(
+                1,
+                "fix login",
+                Some("\n**Fixed** the `token` check.\nMore."),
+                false,
+            ),
+            done(2, "Stop here for review", None, true),
+            done(3, "add tests", None, false),
+        ];
+        assert_eq!(
+            finished_markdown(&goals),
+            "- fix login\n  Fixed the token check.\n- add tests\n"
+        );
+    }
 
     #[test]
     fn durations_read_in_words() {

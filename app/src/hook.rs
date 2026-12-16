@@ -8,6 +8,32 @@ use std::io::{Read, Write};
 
 /// Prefix that marks a prompt as a goal to stack.
 pub const PREFIX: &str = ">>";
+/// Starts an inbox line that says Claude waits for the user (a permission
+/// prompt, a question), not a goal. Typed text cannot contain it.
+pub const NEEDS_MARK: char = '\u{1}';
+/// Claude's own reminder that it sat idle; not a reason to call the user.
+const IDLE_NOTICE: &str = "idle_prompt";
+
+/// The inbox line for a Notification hook payload, if it means Claude waits.
+pub fn needs_line(payload: &serde_json::Value) -> Option<String> {
+    if payload["notification_type"].as_str() == Some(IDLE_NOTICE) {
+        return None;
+    }
+    let msg = payload["message"]
+        .as_str()
+        .unwrap_or("Claude is waiting for you");
+    let one = msg.split_whitespace().collect::<Vec<_>>().join(" ");
+    Some(format!("{NEEDS_MARK}{one}"))
+}
+
+fn append(inbox: &str, lines: &[String]) -> std::io::Result<()> {
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(inbox)?;
+    lines.iter().try_for_each(|l| writeln!(f, "{l}"))
+}
+
 /// Set by relay in each session terminal: the file the hook appends goals to.
 pub const INBOX_ENV: &str = "RELAY_INBOX";
 
@@ -48,21 +74,20 @@ pub fn busy_flag(inbox: &std::path::Path) -> std::path::PathBuf {
     p.into()
 }
 
-/// The goal text a prompt stacks, as one line: anything after the prefix, or,
-/// while Claude is busy, the whole prompt. Slash commands always pass, so the
-/// user keeps control of the session (`/goal clear`, `/model`, ...).
-pub fn stacked_text(prompt: &str, busy: bool) -> Option<String> {
+/// The legs a prompt stacks: whatever follows the prefix or, while Claude is
+/// busy, the whole prompt; a pasted list becomes one leg per item. Slash
+/// commands always pass, so the user keeps control of the session
+/// (`/goal clear`, `/model`, ...).
+pub fn stacked_text(prompt: &str, busy: bool) -> Vec<String> {
     let trimmed = prompt.trim_start();
     if trimmed.starts_with('/') {
-        return None;
+        return Vec::new();
     }
-    let rest = match trimmed.strip_prefix(PREFIX) {
-        Some(rest) => rest,
-        None if busy => trimmed,
-        None => return None,
-    };
-    let text = rest.split_whitespace().collect::<Vec<_>>().join(" ");
-    (!text.is_empty()).then_some(text)
+    match trimmed.strip_prefix(PREFIX) {
+        Some(rest) => relay_core::engine::split_goals(rest),
+        None if busy => relay_core::engine::split_goals(trimmed),
+        None => Vec::new(),
+    }
 }
 
 /// Outside relay (no inbox) the hook lets every prompt through untouched.
@@ -74,13 +99,20 @@ pub fn run() -> i32 {
     if std::io::stdin().read_to_string(&mut input).is_err() {
         return 0;
     }
-    let prompt = serde_json::from_str::<serde_json::Value>(&input)
-        .ok()
-        .and_then(|v| v.get("prompt")?.as_str().map(str::to_owned))
-        .unwrap_or_default();
+    let payload: serde_json::Value = serde_json::from_str(&input).unwrap_or_default();
+    if payload["hook_event_name"].as_str() == Some("Notification") {
+        if let Some(line) = needs_line(&payload)
+            && let Err(e) = append(&inbox, &[line])
+        {
+            eprintln!("relay hook: cannot write {inbox}: {e}");
+        }
+        return 0;
+    }
+    let prompt = payload["prompt"].as_str().unwrap_or_default().to_string();
     let flag = busy_flag(std::path::Path::new(&inbox));
     let busy = flag.exists();
-    let Some(text) = stacked_text(&prompt, busy) else {
+    let legs = stacked_text(&prompt, busy);
+    if legs.is_empty() {
         // A prompt reaching Claude starts a turn. Mark it busy now: the
         // transcript, which relay reads, records the turn only a moment later,
         // and a message typed in between must still stack.
@@ -88,20 +120,18 @@ pub fn run() -> i32 {
             let _ = std::fs::write(&flag, b"");
         }
         return 0;
-    };
-    let written = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&inbox)
-        .and_then(|mut f| writeln!(f, "{text}"));
-    if let Err(e) = written {
+    }
+    if let Err(e) = append(&inbox, &legs) {
         // Let the prompt through rather than lose it.
         eprintln!("relay hook: cannot write {inbox}: {e}");
         return 0;
     }
     let out = serde_json::json!({
         "decision": "block",
-        "reason": format!("Stacked in relay: {text}"),
+        "reason": match legs.as_slice() {
+            [one] => format!("Stacked in relay: {one}"),
+            many => format!("Stacked {} legs in relay", many.len()),
+        },
     });
     println!("{out}");
     0
@@ -109,34 +139,55 @@ pub fn run() -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::stacked_text;
+    use super::*;
+
+    #[test]
+    fn notifications_mark_the_session_as_waiting_except_idle() {
+        let perm = serde_json::json!({"message": "Claude needs your\npermission to use Bash", "notification_type": "permission_prompt"});
+        assert_eq!(
+            needs_line(&perm),
+            Some(format!(
+                "{NEEDS_MARK}Claude needs your permission to use Bash"
+            ))
+        );
+        let idle = serde_json::json!({"message": "waiting", "notification_type": "idle_prompt"});
+        assert_eq!(needs_line(&idle), None);
+    }
+
+    fn one(s: &str) -> Vec<String> {
+        vec![s.to_string()]
+    }
 
     #[test]
     fn prefix_marks_a_goal() {
         assert_eq!(
             stacked_text(">> fix the login", false),
-            Some("fix the login".into())
+            one("fix the login")
         );
-        assert_eq!(stacked_text("  >>fix\n  it", false), Some("fix it".into()));
+        assert_eq!(stacked_text("  >>fix\n  it", false), one("fix it"));
+        assert_eq!(
+            stacked_text(">> - fix a\n- fix b", false),
+            vec!["fix a".to_string(), "fix b".to_string()]
+        );
     }
 
     #[test]
     fn idle_prompts_pass() {
-        assert_eq!(stacked_text("fix >> it", false), None);
-        assert_eq!(stacked_text(">>   ", false), None);
-        assert_eq!(stacked_text("", false), None);
+        assert!(stacked_text("fix >> it", false).is_empty());
+        assert!(stacked_text(">>   ", false).is_empty());
+        assert!(stacked_text("", false).is_empty());
     }
 
     #[test]
     fn anything_typed_while_busy_is_stacked() {
-        assert_eq!(stacked_text("a", true), Some("a".into()));
-        assert_eq!(stacked_text(">> b", true), Some("b".into()));
-        assert_eq!(stacked_text("   ", true), None);
+        assert_eq!(stacked_text("a", true), one("a"));
+        assert_eq!(stacked_text(">> b", true), one("b"));
+        assert!(stacked_text("   ", true).is_empty());
     }
 
     #[test]
     fn slash_commands_always_pass() {
-        assert_eq!(stacked_text("/goal clear", true), None);
-        assert_eq!(stacked_text("/model", false), None);
+        assert!(stacked_text("/goal clear", true).is_empty());
+        assert!(stacked_text("/model", false).is_empty());
     }
 }

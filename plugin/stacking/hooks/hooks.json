@@ -9,6 +9,16 @@
           }
         ]
       }
+    ],
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -n \"$RELAY_BIN\" ]; then \"$RELAY_BIN\" hook; fi"
+          }
+        ]
+      }
     ]
   }
 }

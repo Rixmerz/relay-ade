@@ -31,6 +31,59 @@ pub(crate) const REOPEN: &str = "reopen_sessions";
 pub(crate) const THEME: &str = "theme";
 const HOOK_FLAG_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// What a session is doing, as the sidebar, tabs and top bar show it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SessionState {
+    Stopped,
+    Idle,
+    Working,
+    /// Claude waits for the user: a permission prompt or a question.
+    NeedsYou,
+    /// Held by a usage limit until it resets.
+    Limited,
+}
+
+impl SessionState {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Stopped => "Stopped",
+            Self::Idle => "Idle",
+            Self::Working => "Agent working",
+            Self::NeedsYou => "Needs you",
+            Self::Limited => "Usage limit",
+        }
+    }
+
+    pub(crate) fn color(self) -> egui::Color32 {
+        match self {
+            Self::Stopped | Self::Limited => theme::LINE_FIELD(),
+            Self::Idle => theme::DONE(),
+            Self::Working | Self::NeedsYou => theme::BATON(),
+        }
+    }
+}
+
+/// When a usage limit names no reset time, try again after this long.
+const LIMIT_RETRY_MIN: u32 = 30;
+
+/// Minute of the local day, for usage limit reset times.
+fn local_minute() -> u32 {
+    let now = jiff::ZonedDateTime::now();
+    now.hour() as u32 * 60 + now.minute() as u32
+}
+
+/// Quotes a dropped path for the shell when it needs it.
+fn shell_quote(path: &str) -> String {
+    let plain = path
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/._-+,:@%".contains(c));
+    if plain {
+        path.to_string()
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
+}
+
 /// A session whose terminal is running.
 struct Live {
     terminal: Terminal,
@@ -63,6 +116,10 @@ pub struct App {
     error: Option<String>,
     /// A busy flag is waiting out its grace period; keep frames coming to clear it.
     flag_pending: bool,
+    /// Sessions where Claude waits for the user, with what it asked.
+    needs_you: HashMap<i64, String>,
+    /// Sessions held by a usage limit, and when to pick the work up again.
+    limit_until: HashMap<i64, std::time::Instant>,
 }
 
 /// Path of the running binary for the hook to call. After a rebuild while relay
@@ -75,6 +132,13 @@ fn current_exe_path() -> Option<String> {
             .map(str::to_owned)
             .unwrap_or(exe),
     )
+}
+
+/// Opens a file, folder or link with the desktop's default program.
+pub(crate) fn open_path(target: &str) {
+    if let Err(e) = std::process::Command::new("xdg-open").arg(target).spawn() {
+        log::warn!("cannot open {target}: {e}");
+    }
 }
 
 /// Below this window width the sidebar folds into a rail.
@@ -126,6 +190,8 @@ impl App {
             board_state: Default::default(),
             error: None,
             flag_pending: false,
+            needs_you: HashMap::new(),
+            limit_until: HashMap::new(),
         }
     }
 
@@ -146,6 +212,40 @@ impl App {
             self.boards.insert(session_id, Engine::new(goals));
         }
         self.boards.entry(session_id).or_default()
+    }
+
+    pub(crate) fn state(&mut self, session_id: i64) -> SessionState {
+        if !self.is_live(session_id) {
+            return SessionState::Stopped;
+        }
+        if self.needs_you.contains_key(&session_id) {
+            return SessionState::NeedsYou;
+        }
+        if self.limit_until.contains_key(&session_id) {
+            return SessionState::Limited;
+        }
+        if self.board(session_id).is_busy() {
+            SessionState::Working
+        } else {
+            SessionState::Idle
+        }
+    }
+
+    /// Local clock time a held session resumes at, as "15:05".
+    pub(crate) fn resume_time(&self, session_id: i64) -> Option<String> {
+        let at = self.limit_until.get(&session_id)?;
+        let left = at.saturating_duration_since(std::time::Instant::now());
+        let when = jiff::ZonedDateTime::now()
+            .checked_add(jiff::SignedDuration::try_from(left).ok()?)
+            .ok()?;
+        Some(when.strftime("%H:%M").to_string())
+    }
+
+    /// Notifies on the desktop unless the user is already looking at it.
+    fn notify_unless_seen(&self, session_id: i64, title: &str, body: &str) {
+        if !self.window_focused || self.selected != Some(session_id) {
+            notify::send(title, body);
+        }
     }
 
     pub(crate) fn is_live(&self, session_id: i64) -> bool {
@@ -292,15 +392,11 @@ impl App {
     fn drain_events(&mut self) {
         while let Ok(SessionEvent { session_id, event }) = self.rx.try_recv() {
             let actions = match event {
-                Incoming::Transcript(ev) => {
-                    let board = self.board(session_id);
-                    let before = board.goals().to_vec();
-                    let actions = board.on_event(ev);
-                    let note = notify::finished(&before, board.goals());
-                    if let Some((title, body)) = note.filter(|_| !self.window_focused) {
-                        notify::send(&title, &body);
-                    }
-                    actions
+                Incoming::Transcript(ev) => self.on_transcript(session_id, ev),
+                Incoming::NeedsYou(msg) => {
+                    self.notify_unless_seen(session_id, "Relay: Claude needs you", &msg);
+                    self.needs_you.insert(session_id, msg);
+                    Vec::new()
                 }
                 Incoming::Stacked(text) => {
                     // Claude puts a blocked prompt back in its input box.
@@ -311,6 +407,8 @@ impl App {
                     // the baton passes on its own, no switch to remember.
                     let board = self.board(session_id);
                     let mut actions = board.add_goal(&text);
+                    self.needs_you.remove(&session_id);
+                    let board = self.board(session_id);
                     if !board.autorun {
                         actions.extend(board.set_autorun(true));
                     }
@@ -354,6 +452,116 @@ impl App {
         }
     }
 
+    fn on_transcript(
+        &mut self,
+        session_id: i64,
+        ev: relay_core::transcript::TranscriptEvent,
+    ) -> Vec<Action> {
+        use relay_core::transcript::TranscriptEvent as E;
+        // Claude moved on, so whatever it asked was answered.
+        if matches!(
+            ev,
+            E::ToolEnd { .. } | E::TurnEnd | E::Interrupted | E::UserPrompt(_) | E::CommandDone
+        ) {
+            self.needs_you.remove(&session_id);
+        }
+        let board = self.board(session_id);
+        let before = board.goals().to_vec();
+        let actions = board.on_event(ev);
+        let note = notify::finished(&before, board.goals());
+        let limited = board.rate_limited().map(str::to_string);
+        if let Some((title, body)) = note.filter(|_| !self.window_focused) {
+            notify::send(&title, &body);
+        }
+        if let Some(msg) = limited.filter(|_| !self.limit_until.contains_key(&session_id)) {
+            let wait = relay_core::transcript::minutes_until_reset(&msg, local_minute())
+                .unwrap_or(LIMIT_RETRY_MIN);
+            let at =
+                std::time::Instant::now() + std::time::Duration::from_secs(u64::from(wait) * 60);
+            self.limit_until.insert(session_id, at);
+            let when = self.resume_time(session_id).unwrap_or_default();
+            notify::send(
+                "Relay: usage limit",
+                &format!("The queue resumes at {when}. {msg}"),
+            );
+        }
+        actions
+    }
+
+    /// Resumes sessions whose usage limit has reset, and stops legs that ran
+    /// past their session's time limit.
+    fn timers(&mut self, ctx: &egui::Context) {
+        let now = std::time::Instant::now();
+        let due: Vec<i64> = self
+            .limit_until
+            .iter()
+            .filter(|(_, at)| **at <= now)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in due {
+            self.limit_until.remove(&id);
+            let actions = self.board(id).resume_after_limit();
+            self.apply(id, actions);
+        }
+        let mut next_check = None;
+        for id in self.live_ids() {
+            let limit: u64 = self
+                .store
+                .setting(&board::limit_key(id))
+                .ok()
+                .flatten()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let started = self.board(id).doing().and_then(|g| g.started_at);
+            let (Some(started), true) = (started, limit > 0) else {
+                continue;
+            };
+            let ran = (relay_core::engine::now_secs() - started).max(0) as u64;
+            if ran >= limit * 60 {
+                let actions = self.board(id).halt();
+                self.apply(id, actions);
+                notify::send(
+                    "Relay: leg stopped",
+                    &format!("It ran past the {limit} min limit and went back to the queue."),
+                );
+            } else {
+                next_check =
+                    Some(next_check.map_or(limit * 60 - ran, |n: u64| n.min(limit * 60 - ran)));
+            }
+        }
+        let limit_wait = self
+            .limit_until
+            .values()
+            .map(|at| at.saturating_duration_since(now).as_secs())
+            .min();
+        if let Some(secs) = next_check.into_iter().chain(limit_wait).min() {
+            ctx.request_repaint_after(std::time::Duration::from_secs(secs.clamp(1, 60)));
+        }
+    }
+
+    /// Types the paths of files dropped on the window into the terminal, for
+    /// Claude to read.
+    fn drop_files(&mut self, ui: &egui::Ui) {
+        let dropped: Vec<String> = ui.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path())
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| shell_quote(&p.to_string_lossy()))
+                .collect()
+        });
+        if dropped.is_empty() {
+            return;
+        }
+        if let Some(l) = self.selected.and_then(|s| self.live.get(&s)) {
+            l.terminal
+                .writer()
+                .write(format!("{} ", dropped.join(" ")).as_bytes());
+            self.focus_terminal = true;
+        }
+    }
+
     /// "project / folder / session" for the selected session.
     fn breadcrumb(&self, session_id: i64) -> Option<(String, String, String)> {
         let s = self.store.session(session_id).ok()??;
@@ -392,16 +600,22 @@ impl App {
                 ui.label(RichText::new(s).color(TEXT()));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let live = self.is_live(sid);
-                let board = self.board(sid);
-                let busy = board.is_busy();
-                let legs = board.goals().iter().map(|g| g.status).collect::<Vec<_>>();
-                let (text, color) = match (live, busy) {
-                    (false, _) => ("Stopped", theme::LINE_FIELD()),
-                    (true, true) => ("Agent working", theme::BATON()),
-                    (true, false) => ("Idle", theme::DONE()),
+                let state = self.state(sid);
+                let legs = self
+                    .board(sid)
+                    .goals()
+                    .iter()
+                    .filter(|g| !g.checkpoint)
+                    .map(|g| g.status)
+                    .collect::<Vec<_>>();
+                let text = match (state, self.resume_time(sid)) {
+                    (SessionState::Limited, Some(t)) => format!("Usage limit · resumes {t}"),
+                    _ => state.label().to_string(),
                 };
-                theme::status_pill(ui, text, color);
+                let pill = theme::status_pill(ui, &text, state.color());
+                if let Some(msg) = self.needs_you.get(&sid) {
+                    pill.on_hover_text(msg);
+                }
                 ui.add_space(8.0);
                 leg_progress(ui, &legs);
             });
@@ -497,9 +711,15 @@ impl App {
                     .take(2)
                     .collect();
                 let selected = self.selected == Some(id);
+                let state = self.state(id);
                 let r = ui
                     .add(egui::Button::selectable(selected, short).min_size(egui::vec2(36.0, 36.0)))
-                    .on_hover_text(format!("{name} (Ctrl+{})", n + 1));
+                    .on_hover_text(format!("{name} · {} (Ctrl+{})", state.label(), n + 1));
+                sidebar::paint_state(
+                    ui.painter(),
+                    r.rect.right_top() + egui::vec2(-5.0, 5.0),
+                    state,
+                );
                 if selected {
                     let rr = r.rect;
                     ui.painter().line_segment(
@@ -533,6 +753,9 @@ impl App {
                     .map(|(_, f, s)| format!("{f} · {s}"))
                     .unwrap_or_default();
                 let selected = self.selected == Some(id);
+                let state = self.state(id);
+                let (dot, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                sidebar::paint_state(ui.painter(), dot.center(), state);
                 let text = egui::RichText::new(name).color(if selected {
                     theme::TEXT()
                 } else {
@@ -571,6 +794,10 @@ impl App {
             Some(l) if !l.terminal.exited() => {
                 let before = l.terminal.font_size;
                 let resp = l.terminal.show(ui);
+                // Typing in the terminal answers whatever Claude asked.
+                if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    self.needs_you.remove(&sid);
+                }
                 let after = l.terminal.font_size;
                 if after != before {
                     let r = self.store.set_setting(&font_key(sid), &after.to_string());
@@ -598,6 +825,8 @@ impl eframe::App for App {
         self.window_focused = ui.input(|i| i.viewport().focused.unwrap_or(true));
         self.shortcuts(ui);
         self.drain_events();
+        self.timers(ui.ctx());
+        self.drop_files(ui);
         let bar = egui::Frame::new()
             .fill(theme::CANVAS())
             .inner_margin(egui::Margin::symmetric(12, 2));
@@ -664,8 +893,8 @@ impl eframe::App for App {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(500));
         }
-        // Delete confirmations expire; keep repainting while one is armed.
-        if self.board_state.armed.is_some() || self.ui_state.armed.is_some() {
+        // Delete confirmations and the undo toast expire; keep repainting.
+        if self.board_state.undo.is_some() || self.ui_state.armed.is_some() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(250));
         }

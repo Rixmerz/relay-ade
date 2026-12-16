@@ -354,7 +354,7 @@ pub fn paint_baton(ui: &mut egui::Ui, size: f32) {
 
 /// Agent state: a dot and a word inside an outlined pill, so the state never
 /// depends on color alone.
-pub fn status_pill(ui: &mut egui::Ui, text: &str, dot: Color32) {
+pub fn status_pill(ui: &mut egui::Ui, text: &str, dot: Color32) -> egui::Response {
     egui::Frame::new()
         .stroke(Stroke::new(1.0, LINE_FIELD()))
         .corner_radius(R_CONTROL)
@@ -373,7 +373,8 @@ pub fn status_pill(ui: &mut egui::Ui, text: &str, dot: Color32) {
                     ui.label(egui::RichText::new(text).small().color(TEXT_2()));
                 }
             });
-        });
+        })
+        .response
 }
 
 /// The window icon, drawn in code so no image file ships: the baton on a

@@ -9,14 +9,12 @@ use std::time::{Duration, Instant};
 /// A delete stays armed this long, waiting for its confirming click.
 pub const CONFIRM_WINDOW: Duration = Duration::from_secs(3);
 const ROW_H: f32 = 28.0;
-const MAX_TICKS: usize = 5;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Target {
     Project(i64),
     Route(i64),
     Session(i64),
-    Goal(i64),
 }
 
 #[derive(Default)]
@@ -374,12 +372,8 @@ fn route_row(app: &mut App, ui: &mut egui::Ui, r: &relay_store::Route) {
 fn session_row(app: &mut App, ui: &mut egui::Ui, s: &relay_store::Session) {
     let target = Target::Session(s.id);
     let live = app.is_live(s.id);
-    let open = app
-        .board(s.id)
-        .goals()
-        .iter()
-        .filter(|g| g.status != GoalStatus::Done)
-        .count();
+    let state = app.state(s.id);
+    let (finished, total) = leg_counts(app.board(s.id).goals());
     let selected = app.selected == Some(s.id);
     let armed = is_armed(&app.ui_state.armed, target);
 
@@ -401,12 +395,7 @@ fn session_row(app: &mut App, ui: &mut egui::Ui, s: &relay_store::Session) {
         );
     }
     let cy = rect.center().y;
-    let dot = egui::pos2(rect.left() + 18.0, cy);
-    if live {
-        painter.circle_filled(dot, 3.5, DONE());
-    } else {
-        painter.circle_stroke(dot, 3.5, Stroke::new(1.0, LINE_FIELD()));
-    }
+    paint_state(&painter, egui::pos2(rect.left() + 18.0, cy), state);
     painter.text(
         egui::pos2(rect.left() + 30.0, cy),
         egui::Align2::LEFT_CENTER,
@@ -414,15 +403,22 @@ fn session_row(app: &mut App, ui: &mut egui::Ui, s: &relay_store::Session) {
         egui::FontId::proportional(14.0),
         if selected { TEXT() } else { TEXT_2() },
     );
-    if !armed {
-        paint_ticks(&painter, egui::pos2(rect.right() - 10.0, cy), open);
+    if !armed && total > 0 {
+        painter.text(
+            egui::pos2(rect.right() - 10.0, cy),
+            egui::Align2::RIGHT_CENTER,
+            format!("{finished}/{total}"),
+            egui::FontId::monospace(12.0),
+            MUTED(),
+        );
     }
-    let hover = match (live, open) {
-        (true, 0) => "Live".to_string(),
-        (true, n) => format!("Live · {n} open goals"),
-        (false, 0) => "Stopped · click to launch".to_string(),
-        (false, n) => format!("Stopped · {n} open goals · click to launch"),
-    };
+    let mut hover = state.label().to_string();
+    if total > 0 {
+        hover.push_str(&format!(" · {finished} of {total} legs finished"));
+    }
+    if !live {
+        hover.push_str(" · click to launch");
+    }
     let resp = resp.on_hover_text(hover);
     if resp.clicked() {
         app.open_session(ui.ctx(), s.id);
@@ -459,30 +455,42 @@ fn session_row(app: &mut App, ui: &mut egui::Ui, s: &relay_store::Session) {
     }
 }
 
-/// The stack motif: open goals as a pile of short bars, right-aligned at `right`.
-fn paint_ticks(painter: &egui::Painter, right: egui::Pos2, n: usize) {
-    if n == 0 {
-        return;
-    }
-    let shown = n.min(MAX_TICKS);
-    let w = 12.0;
-    let gap = 3.0;
-    let top = right.y - (shown as f32 * gap) / 2.0;
-    for i in 0..shown {
-        let y = top + i as f32 * gap;
-        let x0 = right.x - w - i as f32;
-        painter.line_segment(
-            [egui::pos2(x0, y), egui::pos2(x0 + w, y)],
-            Stroke::new(1.5, MUTED()),
-        );
-    }
-    if n > MAX_TICKS {
-        painter.text(
-            egui::pos2(right.x - w - 10.0, right.y),
-            egui::Align2::RIGHT_CENTER,
-            n.to_string(),
-            egui::FontId::proportional(12.0),
-            MUTED(),
-        );
+/// Finished and total legs, review stops left out.
+pub fn leg_counts(goals: &[relay_core::engine::Goal]) -> (usize, usize) {
+    let legs = goals.iter().filter(|g| !g.checkpoint);
+    let total = legs.clone().count();
+    let finished = legs.filter(|g| g.status == GoalStatus::Done).count();
+    (finished, total)
+}
+
+/// A session's state as a small mark: a ring when stopped, a dot when idle or
+/// working, and a "!" badge when Claude waits for the user, so the state
+/// never rests on color alone.
+pub fn paint_state(painter: &egui::Painter, c: egui::Pos2, state: crate::SessionState) {
+    use crate::SessionState as S;
+    match state {
+        S::Stopped => {
+            painter.circle_stroke(c, 3.5, Stroke::new(1.0, LINE_FIELD()));
+        }
+        S::Idle => {
+            painter.circle_filled(c, 3.5, DONE());
+        }
+        S::Working => {
+            painter.circle_filled(c, 4.0, BATON());
+        }
+        S::Limited => {
+            painter.circle_stroke(c, 4.0, Stroke::new(1.5, LINE_FIELD()));
+            painter.line_segment([c + vec2(0.0, -2.0), c], Stroke::new(1.5, LINE_FIELD()));
+        }
+        S::NeedsYou => {
+            painter.circle_filled(c, 6.0, BATON());
+            painter.text(
+                c,
+                egui::Align2::CENTER_CENTER,
+                "!",
+                egui::FontId::proportional(10.0),
+                theme::CANVAS(),
+            );
+        }
     }
 }
