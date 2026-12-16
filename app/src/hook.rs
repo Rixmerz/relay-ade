@@ -122,7 +122,12 @@ fn is_machine(prompt: &str) -> bool {
     let tagged = prompt
         .strip_prefix('<')
         .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_lowercase()));
-    tagged || (first.contains("plugin sent a message") && first.starts_with("The "))
+    // `/goal` echoes its result ("Goal set: ...") and Claude Code can submit
+    // that echo as a prompt; stacking it would queue a leg of Claude's own words.
+    let goal_echo = ["Goal set: ", "Goal cleared: ", "No goal set"]
+        .iter()
+        .any(|p| first.starts_with(p));
+    tagged || goal_echo || (first.contains("plugin sent a message") && first.starts_with("The "))
 }
 
 /// Outside relay (no inbox) the hook lets every prompt through untouched.
@@ -196,6 +201,11 @@ mod tests {
         assert!(stacked_text(report, true).is_empty());
         assert!(stacked_text("<system-reminder>x</system-reminder>", true).is_empty());
         assert!(stacked_text("The hook-n-hooks plugin sent a message:\nhi", true).is_empty());
+        assert!(stacked_text("Goal set: como va?", true).is_empty());
+        assert!(
+            stacked_text(">> Goal cleared: x", false).len() == 1,
+            "only the bare echo is Claude's"
+        );
         // What the user types still stacks, including text that merely has a `<`.
         assert_eq!(
             stacked_text("fix the <Header> layout", true),
