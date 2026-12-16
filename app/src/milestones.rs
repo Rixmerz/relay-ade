@@ -1,0 +1,661 @@
+//! Milestones (Ctrl+Shift+M): a project's legs grouped into steps, each closed
+//! by a gate. Relay organises, hook-n-hooks runs the check (`hk run`, or
+//! `hk verify` when the project has no usual command), and the good-practices
+//! rules say what "done well" means. A gate never holds the queue: it runs in
+//! the background, and a failure only adds a fix leg at the end.
+
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, RichText};
+use relay_core::engine::{Goal, GoalStatus};
+use relay_core::milestones::{self as ms, Kind, Outcome, State};
+use relay_store::Milestone;
+
+use crate::session::{Incoming, SessionEvent};
+use crate::theme::{self, BATON, BRICK, DONE, LINE, LINE_FIELD, MUTED, RAISED, TEXT, TEXT_2};
+use crate::{App, notify};
+
+/// Past this a gate counts as not checked, and the milestone moves on.
+const GATE_TIMEOUT: Duration = Duration::from_secs(600);
+const HK_VERIFY: &str = "hk verify";
+
+#[derive(Default)]
+pub struct ViewState {
+    pub open: bool,
+    new_name: String,
+    /// Draft legs typed under a milestone, by milestone id.
+    drafts: HashMap<i64, String>,
+    /// Gate command drafts, by milestone id.
+    gates: HashMap<i64, String>,
+    /// The milestone showing its editors; `None` means the first one not passed.
+    expanded: Option<i64>,
+}
+
+/// The project the view shows: the selected session's, else the first one.
+fn current_project(app: &App) -> Option<(i64, String, PathBuf)> {
+    let place = app
+        .selected
+        .and_then(|s| app.store.session_place(s).ok().flatten());
+    let (pid, dir) = match place {
+        Some(p) => p,
+        None => {
+            let p = app.store.projects().ok()?.into_iter().next()?;
+            let r = app.store.routes(p.id).ok()?.into_iter().next()?;
+            (p.id, r.path)
+        }
+    };
+    let name = app
+        .store
+        .projects()
+        .ok()?
+        .into_iter()
+        .find(|p| p.id == pid)?
+        .name;
+    Some((pid, name, PathBuf::from(dir)))
+}
+
+/// The session new legs of this project go to: the selected one if it is in
+/// the project, else the project's first session.
+fn target_session(app: &App, project: i64) -> Option<i64> {
+    if let Some(s) = app.selected
+        && app.store.session_place(s).ok().flatten().map(|p| p.0) == Some(project)
+    {
+        return Some(s);
+    }
+    let r = app.store.routes(project).ok()?;
+    r.iter()
+        .find_map(|r| app.store.sessions(r.id).ok()?.into_iter().next())
+        .map(|s| s.id)
+}
+
+/// The command a milestone's gate runs, and whether it is `hk verify`.
+pub fn gate_command(m: &Milestone, dir: &Path) -> (String, bool) {
+    if let Some(g) = m.gate.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
+        return (g.to_string(), g == HK_VERIFY);
+    }
+    match ms::default_check(ms::detect(dir), dir) {
+        Some(c) => (c, false),
+        None => (HK_VERIFY.to_string(), true),
+    }
+}
+
+impl App {
+    /// Queues a leg in a session and puts it in a milestone.
+    pub(crate) fn add_milestone_leg(&mut self, session_id: i64, milestone: i64, text: &str) {
+        let actions = self.board(session_id).add_goal(text);
+        let id = self.board(session_id).goals().last().map(|g| g.id);
+        self.apply(session_id, actions);
+        if let Some(id) = id {
+            let r = self.store.assign_leg(session_id, id, Some(milestone));
+            self.report(r);
+        }
+    }
+
+    /// After legs finish: gates every milestone whose legs are now all done.
+    pub(crate) fn gate_finished(&mut self, session_id: i64, before: &[Goal]) {
+        let was_done = |id: i64| {
+            before
+                .iter()
+                .any(|g| g.id == id && g.status == GoalStatus::Done)
+        };
+        let newly: Vec<i64> = self
+            .board(session_id)
+            .goals()
+            .iter()
+            .filter(|g| g.status == GoalStatus::Done && !was_done(g.id))
+            .map(|g| g.id)
+            .collect();
+        if newly.is_empty() {
+            return;
+        }
+        // The goals table must hold the new statuses before legs are counted.
+        self.persist(session_id);
+        let mut seen = Vec::new();
+        for id in newly {
+            let Ok(Some(m)) = self.store.leg_milestone(session_id, id) else {
+                continue;
+            };
+            if seen.contains(&m) {
+                continue;
+            }
+            seen.push(m);
+            let legs = self.store.milestone_legs(m).unwrap_or_default();
+            let all_done = legs.iter().all(|l| l.goal.status == GoalStatus::Done);
+            if all_done {
+                self.start_gate(m, session_id);
+            }
+        }
+    }
+
+    /// Runs the milestone's check on a worker thread; the answer comes back as
+    /// [`Incoming::Gate`] for `session_id`, the session a fix leg would go to.
+    pub(crate) fn start_gate(&mut self, milestone: i64, session_id: i64) {
+        let Ok(Some(m)) = self.store.milestone(milestone) else {
+            return;
+        };
+        if m.state == State::Checking {
+            return;
+        }
+        let Some((_, dir)) = self.store.session_place(session_id).ok().flatten() else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        let (cmd, via_hk_verify) = gate_command(&m, &dir);
+        let r = self
+            .store
+            .set_milestone_state(m.id, State::Checking, m.fixes, Some(&cmd));
+        self.report(r);
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let (code, output) = run_gate(&cmd, via_hk_verify, &dir);
+            let _ = tx.send(SessionEvent {
+                session_id,
+                event: Incoming::Gate {
+                    milestone,
+                    code,
+                    via_hk_verify,
+                    check: cmd,
+                    output,
+                },
+            });
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// A gate answered: record it, and queue a fix leg when it failed.
+    pub(crate) fn on_gate(&mut self, session_id: i64, gate: GateResult) {
+        let Ok(Some(m)) = self.store.milestone(gate.milestone) else {
+            return;
+        };
+        let out = ms::outcome(gate.code, gate.via_hk_verify, &gate.output);
+        let (state, fixes, leg) = ms::after_gate(m.fixes, &out, &m.name, &gate.check);
+        let fixes = if state == State::Passed { 0 } else { fixes };
+        let note = match &out {
+            Outcome::Passed => format!("{} passed", gate.check),
+            Outcome::Failed(log) | Outcome::Unverified(log) => log.clone(),
+        };
+        let r = self
+            .store
+            .set_milestone_state(m.id, state, fixes, Some(&note));
+        self.report(r);
+        if let Some(text) = leg {
+            self.add_milestone_leg(session_id, m.id, &text);
+        }
+        let (title, body) = match state {
+            State::Passed => (
+                "Relay: milestone passed",
+                format!("{} · {}", m.name, gate.check),
+            ),
+            State::Fixing => (
+                "Relay: milestone check failed",
+                format!("{}: a fix leg is queued.", m.name),
+            ),
+            State::NeedsYou => (
+                "Relay: milestone needs you",
+                format!("{}: still failing after {} fixes.", m.name, ms::MAX_FIXES),
+            ),
+            _ => (
+                "Relay: milestone not checked",
+                format!("{}: {note}", m.name),
+            ),
+        };
+        notify::send(title, &body);
+    }
+}
+
+pub struct GateResult {
+    pub milestone: i64,
+    pub code: Option<i32>,
+    pub via_hk_verify: bool,
+    pub check: String,
+    pub output: String,
+}
+
+/// `hk run` compacts the output and keeps the full log; without hk the
+/// command runs as is. `None` means it never started or timed out.
+fn run_gate(cmd: &str, via_hk_verify: bool, dir: &Path) -> (Option<i32>, String) {
+    let mut c = if via_hk_verify {
+        let mut c = Command::new("hk");
+        c.arg("verify").arg(dir);
+        c
+    } else if which("hk") {
+        let mut c = Command::new("hk");
+        c.args(["run", "--", "sh", "-c", cmd]);
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.args(["-c", cmd]);
+        c
+    };
+    c.current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = match c.spawn() {
+        Ok(ch) => ch,
+        Err(e) => return (None, format!("could not start `{cmd}`: {e}")),
+    };
+    // Both pipes are read on their own threads so a chatty command cannot
+    // fill one and stall.
+    let pipe = |r: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            if let Some(mut r) = r {
+                let _ = r.read_to_string(&mut s);
+            }
+            s
+        })
+    };
+    let out = pipe(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let err = pipe(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let start = Instant::now();
+    let code = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code(),
+            Ok(None) if start.elapsed() < GATE_TIMEOUT => {
+                std::thread::sleep(Duration::from_millis(300))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let mut text = out.join().unwrap_or_default();
+    text.push_str(&err.join().unwrap_or_default());
+    if code.is_none() && start.elapsed() >= GATE_TIMEOUT {
+        text.push_str(&format!(
+            "\ntimed out after {} min",
+            GATE_TIMEOUT.as_secs() / 60
+        ));
+    }
+    (code, text)
+}
+
+fn which(bin: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
+}
+
+fn state_label(s: State) -> &'static str {
+    match s {
+        State::Open => "Open",
+        State::Checking => "Checking…",
+        State::Passed => "Passed",
+        State::Fixing => "Fix queued",
+        State::NeedsYou => "Needs you",
+        State::Unverified => "Not checked",
+    }
+}
+
+/// The station marker on the track: a diamond, filled once passed. Its shape
+/// and label carry the state too, not only its color.
+fn paint_marker(painter: &egui::Painter, c: egui::Pos2, s: State) {
+    let r = 7.0;
+    let pts = vec![
+        c + egui::vec2(0.0, -r),
+        c + egui::vec2(r, 0.0),
+        c + egui::vec2(0.0, r),
+        c + egui::vec2(-r, 0.0),
+    ];
+    let (fill, stroke) = match s {
+        State::Passed => (DONE(), DONE()),
+        State::Checking => (BATON(), BATON()),
+        State::Fixing => (egui::Color32::TRANSPARENT, BATON()),
+        State::NeedsYou => (BRICK(), BRICK()),
+        State::Unverified => (egui::Color32::TRANSPARENT, MUTED()),
+        State::Open => (RAISED(), LINE_FIELD()),
+    };
+    painter.add(egui::Shape::convex_polygon(
+        pts,
+        fill,
+        egui::Stroke::new(1.5, stroke),
+    ));
+}
+
+/// Rule files present on this machine, with whether they are installed.
+fn rules(kind: Kind) -> Vec<(String, bool)> {
+    let root = dirs::home_dir().map(|h| h.join(".claude/rules/good-practices"));
+    kind.rules()
+        .iter()
+        .chain(ms::ALWAYS_RULES.iter())
+        .map(|f| {
+            let there = root.as_ref().is_some_and(|r| r.join(f).is_file());
+            (f.to_string(), there)
+        })
+        .collect()
+}
+
+enum Act {
+    Template,
+    Add(String),
+    Delete(i64),
+    Check(i64),
+    AddLeg(i64, String),
+    SetGate(i64, String),
+}
+
+pub fn show(app: &mut App, ui: &mut egui::Ui) {
+    let Some((pid, pname, dir)) = current_project(app) else {
+        header(app, ui, "Milestones", None);
+        theme::empty_state(
+            ui,
+            "No projects yet. Create a project to plan its milestones.",
+        );
+        return;
+    };
+    let kind = ms::detect(&dir);
+    header(app, ui, &format!("Milestones · {pname}"), Some(kind));
+    let list = app.store.milestones(pid).unwrap_or_default();
+    let mut act = None;
+    egui::ScrollArea::vertical()
+        .auto_shrink(false)
+        .show(ui, |ui| {
+            rules_line(ui, kind);
+            ui.add_space(12.0);
+            if list.is_empty() {
+                empty(ui, kind, &mut act);
+            }
+            let active = app
+                .milestones_view
+                .expanded
+                .or_else(|| list.iter().find(|m| m.state != State::Passed).map(|m| m.id));
+            for (i, m) in list.iter().enumerate() {
+                let legs = app.store.milestone_legs(m.id).unwrap_or_default();
+                let ctx = Station {
+                    expanded: active == Some(m.id),
+                    m,
+                    legs: &legs,
+                    last: i + 1 == list.len(),
+                    check: gate_command(m, &dir).0,
+                };
+                station(ui, &mut app.milestones_view, &ctx, &mut act);
+            }
+            if !list.is_empty() {
+                ui.add_space(8.0);
+                add_row(ui, &mut app.milestones_view, &mut act);
+            }
+        });
+    let Some(a) = act else { return };
+    match a {
+        Act::Template => {
+            for name in kind.template() {
+                let r = app.store.add_milestone(pid, name);
+                app.report(r);
+            }
+        }
+        Act::Add(name) => {
+            let r = app.store.add_milestone(pid, name.trim());
+            app.report(r);
+        }
+        Act::Delete(id) => {
+            let r = app.store.delete_milestone(id);
+            app.report(r);
+        }
+        Act::Check(id) => {
+            if let Some(s) = target_session(app, pid) {
+                app.start_gate(id, s);
+            }
+        }
+        Act::AddLeg(id, text) => {
+            if let Some(s) = target_session(app, pid) {
+                for leg in relay_core::engine::split_goals(&text) {
+                    app.add_milestone_leg(s, id, &leg);
+                }
+            }
+        }
+        Act::SetGate(id, gate) => {
+            let g = gate.trim();
+            let r = app
+                .store
+                .set_milestone_gate(id, (!g.is_empty()).then_some(g));
+            app.report(r);
+        }
+    }
+}
+
+fn header(app: &mut App, ui: &mut egui::Ui, title: &str, kind: Option<Kind>) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).font(theme::title(15.0)).color(TEXT()));
+        if let Some(k) = kind {
+            ui.label(RichText::new(k.label()).small().color(TEXT_2()));
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .button("Back to terminal")
+                .on_hover_text("Ctrl+Shift+M")
+                .clicked()
+            {
+                app.milestones_view.open = false;
+            }
+        });
+    });
+    ui.add_space(6.0);
+}
+
+fn rules_line(ui: &mut egui::Ui, kind: Kind) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Good practices:").small().color(TEXT_2()));
+        for (f, there) in rules(kind) {
+            let t = RichText::new(&f).small().monospace();
+            if there {
+                ui.label(t.color(TEXT()));
+            } else {
+                ui.label(t.color(MUTED()).strikethrough())
+                    .on_hover_text("Not installed in ~/.claude/rules/good-practices");
+            }
+        }
+    });
+}
+
+fn empty(ui: &mut egui::Ui, kind: Kind, act: &mut Option<Act>) {
+    theme::empty_state(
+        ui,
+        "No milestones yet. Start from the usual path for this kind of project.",
+    );
+    ui.vertical_centered(|ui| {
+        ui.label(RichText::new(kind.template().join("  →  ")).color(TEXT_2()));
+        ui.add_space(8.0);
+        let label = format!("Use the {} path", kind.label().to_lowercase());
+        if ui.add(theme::primary_button(&label)).clicked() {
+            *act = Some(Act::Template);
+        }
+    });
+}
+
+struct Station<'a> {
+    expanded: bool,
+    m: &'a Milestone,
+    legs: &'a [relay_store::MilestoneLeg],
+    last: bool,
+    check: String,
+}
+
+fn station(ui: &mut egui::Ui, st: &mut ViewState, s: &Station, act: &mut Option<Act>) {
+    let m = s.m;
+    let done = s
+        .legs
+        .iter()
+        .filter(|l| l.goal.status == GoalStatus::Done)
+        .count();
+    let total = s.legs.len();
+    let top = ui.cursor().min;
+    ui.horizontal(|ui| {
+        ui.add_space(28.0);
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                let fold = if s.expanded { "▾" } else { "▸" };
+                let name = ui
+                    .add(
+                        egui::Label::new(
+                            RichText::new(format!("{} {fold}", m.name))
+                                .font(theme::title(14.0))
+                                .color(TEXT()),
+                        )
+                        .sense(egui::Sense::click()),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Show or hide its gate and new-leg field");
+                if name.clicked() {
+                    st.expanded = if s.expanded { Some(-1) } else { Some(m.id) };
+                }
+                ui.label(RichText::new(state_label(m.state)).small().color(TEXT_2()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    crate::sidebar::more_button(ui, |ui| {
+                        if ui.button("Check now").clicked() {
+                            *act = Some(Act::Check(m.id));
+                        }
+                        ui.separator();
+                        if ui
+                            .button(RichText::new("Delete milestone").color(BRICK()))
+                            .clicked()
+                        {
+                            *act = Some(Act::Delete(m.id));
+                        }
+                    });
+                    if total > 0 {
+                        ui.label(
+                            RichText::new(format!("{done}/{total} legs"))
+                                .monospace()
+                                .color(MUTED()),
+                        );
+                    }
+                });
+            });
+            if total > 0 {
+                let w = ui.available_width();
+                let (bar, _) = ui.allocate_exact_size(egui::vec2(w, 4.0), egui::Sense::hover());
+                ui.painter().rect_filled(bar, 2.0, LINE());
+                let mut fill = bar;
+                fill.set_width(w * done as f32 / total as f32);
+                ui.painter().rect_filled(fill, 2.0, DONE());
+            }
+            for l in s.legs {
+                let (mark, color) = match l.goal.status {
+                    GoalStatus::Done => ("✓", TEXT_2()),
+                    GoalStatus::Doing => ("▶", TEXT()),
+                    GoalStatus::Queued => ("·", TEXT()),
+                };
+                ui.add(
+                    egui::Label::new(RichText::new(format!("{mark} {}", l.goal.text)).color(color))
+                        .truncate(),
+                );
+            }
+            if let Some(note) = m.note.as_deref().filter(|_| m.state != State::Open) {
+                let color = if matches!(m.state, State::NeedsYou | State::Fixing) {
+                    TEXT()
+                } else {
+                    MUTED()
+                };
+                ui.add(
+                    egui::Label::new(RichText::new(note).monospace().size(11.5).color(color))
+                        .truncate(),
+                )
+                .on_hover_text(note);
+            }
+            if s.expanded {
+                gate_row(ui, st, m, &s.check, act);
+                leg_row(ui, st, m.id, act);
+            }
+        });
+    });
+    let bottom = ui.cursor().min.y;
+    let x = top.x + 12.0;
+    let painter = ui.painter();
+    let marker = egui::pos2(x, top.y + 10.0);
+    if !s.last {
+        painter.vline(
+            x,
+            (marker.y + 8.0)..=(bottom + 12.0),
+            egui::Stroke::new(2.0, LINE_FIELD()),
+        );
+    }
+    paint_marker(painter, marker, m.state);
+    ui.add_space(16.0);
+}
+
+fn gate_row(
+    ui: &mut egui::Ui,
+    st: &mut ViewState,
+    m: &Milestone,
+    check: &str,
+    act: &mut Option<Act>,
+) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Gate").small().color(TEXT_2()));
+        let draft = st
+            .gates
+            .entry(m.id)
+            .or_insert_with(|| m.gate.clone().unwrap_or_default());
+        let field = ui.add(
+            egui::TextEdit::singleline(draft)
+                .hint_text(check)
+                .font(egui::TextStyle::Monospace)
+                .desired_width(260.0),
+        );
+        if field.lost_focus() && draft.trim() != m.gate.as_deref().unwrap_or("").trim() {
+            *act = Some(Act::SetGate(m.id, draft.clone()));
+        }
+    })
+    .response
+    .on_hover_text(
+        "Runs once every leg is done, in the background. Empty uses the project's usual check.",
+    );
+}
+
+fn leg_row(ui: &mut egui::Ui, st: &mut ViewState, id: i64, act: &mut Option<Act>) {
+    ui.horizontal(|ui| {
+        let draft = st.drafts.entry(id).or_default();
+        let field = ui.add(
+            egui::TextEdit::singleline(draft)
+                .hint_text("Add a leg to this milestone")
+                .desired_width(ui.available_width() - 60.0),
+        );
+        let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let add = ui
+            .add_enabled(!draft.trim().is_empty(), egui::Button::new("Add"))
+            .clicked();
+        if (enter || add) && !draft.trim().is_empty() {
+            *act = Some(Act::AddLeg(id, std::mem::take(draft)));
+        }
+    });
+}
+
+fn add_row(ui: &mut egui::Ui, st: &mut ViewState, act: &mut Option<Act>) {
+    ui.horizontal(|ui| {
+        ui.add_space(28.0);
+        let field = ui.add(
+            egui::TextEdit::singleline(&mut st.new_name)
+                .hint_text("New milestone")
+                .desired_width(240.0),
+        );
+        let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let ok = !st.new_name.trim().is_empty();
+        if (ui
+            .add_enabled(ok, egui::Button::new("Add milestone"))
+            .clicked()
+            || enter)
+            && ok
+        {
+            *act = Some(Act::Add(std::mem::take(&mut st.new_name)));
+        }
+    });
+}

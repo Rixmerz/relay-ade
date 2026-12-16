@@ -53,6 +53,8 @@ enum CardAction {
     Halt,
     /// Move a queued leg to another session.
     MoveTo(i64, i64),
+    /// Put a leg in a milestone of the project, or take it out.
+    SetMilestone(i64, Option<i64>),
 }
 
 /// What the running card shows besides the goal itself.
@@ -90,6 +92,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         )
     };
     let others = other_sessions(app, sid);
+    let ms_list: Vec<(i64, String)> = app
+        .store
+        .session_place(sid)
+        .ok()
+        .flatten()
+        .and_then(|(p, _)| app.store.milestones(p).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| (m.id, m.name))
+        .collect();
+    let leg_ms = app.store.session_leg_milestones(sid).unwrap_or_default();
     header(app, ui, sid, live, autorun, &goals);
     ui.add_space(4.0);
     undo_toast(app, ui, sid);
@@ -152,6 +165,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     after_running: !running.is_empty(),
                     live,
                     others: &others,
+                    milestones: &ms_list,
+                    milestone: leg_ms
+                        .get(&g.id)
+                        .and_then(|m| ms_list.iter().find(|(id, _)| id == m)),
                 };
                 rects.push(queued_card(ui, &mut app.board_state, g, ctx, &mut action));
             }
@@ -191,10 +208,22 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             CardAction::Halt => b.halt(),
             CardAction::MoveTo(id, to) => {
                 if let Some(goal) = b.take_goal(id) {
+                    let ms = app.store.leg_milestone(sid, id).ok().flatten();
+                    let _ = app.store.assign_leg(sid, id, None);
                     app.persist(sid);
                     let actions = app.board(to).push_goal(goal);
+                    let new_id = app.board(to).goals().last().map(|g| g.id);
+                    if let (Some(m), Some(n)) = (ms, new_id) {
+                        let r = app.store.assign_leg(to, n, Some(m));
+                        app.report(r);
+                    }
                     app.apply(to, actions);
                 }
+                Vec::new()
+            }
+            CardAction::SetMilestone(id, m) => {
+                let r = app.store.assign_leg(sid, id, m);
+                app.report(r);
                 Vec::new()
             }
             CardAction::SendNow(id) => b.send_goal_now(id),
@@ -572,6 +601,9 @@ struct QueueCtx<'a> {
     live: bool,
     /// Sessions this leg can move to.
     others: &'a [(i64, String)],
+    /// The project's milestones, and the one this leg is in.
+    milestones: &'a [(i64, String)],
+    milestone: Option<&'a (i64, String)>,
 }
 
 fn queued_card(
@@ -611,6 +643,12 @@ fn queued_card(
         if edit_text(ui, st, g, action) {
             return;
         }
+        if let Some((_, name)) = q.milestone {
+            ui.add(
+                egui::Label::new(RichText::new(format!("◆ {name}")).small().color(MUTED()))
+                    .selectable(false),
+            );
+        }
         ui.horizontal(|ui| {
             let send = ui
                 .add_enabled(q.live, egui::Button::new("Pass now").small())
@@ -639,6 +677,19 @@ fn queued_card(
                     }
                     if ui.button("Edit text").clicked() {
                         st.editing = Some((g.id, g.text.clone()));
+                    }
+                    if !q.milestones.is_empty() {
+                        ui.menu_button("Milestone", |ui| {
+                            let current = q.milestone.map(|(id, _)| *id);
+                            if ui.radio(current.is_none(), "None").clicked() {
+                                *action = Some(CardAction::SetMilestone(g.id, None));
+                            }
+                            for (id, name) in q.milestones {
+                                if ui.radio(current == Some(*id), name).clicked() {
+                                    *action = Some(CardAction::SetMilestone(g.id, Some(*id)));
+                                }
+                            }
+                        });
                     }
                     if !q.others.is_empty() {
                         ui.menu_button("Move to session", |ui| {

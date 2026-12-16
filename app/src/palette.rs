@@ -30,6 +30,7 @@ enum Command {
     Template(String),
     ToggleTheme,
     ToggleOverview,
+    ToggleMilestones,
     SplitWith(i64),
     CloseSplit,
 }
@@ -115,6 +116,11 @@ fn rows(app: &mut App) -> Vec<Row> {
         label: "All sessions overview".into(),
         hint: "Ctrl+Shift+O".into(),
         command: Command::ToggleOverview,
+    });
+    out.push(Row {
+        label: "Milestones".into(),
+        hint: "Ctrl+Shift+M".into(),
+        command: Command::ToggleMilestones,
     });
     out.push(Row {
         label: if theme::is_light() {
@@ -239,6 +245,7 @@ fn run(app: &mut App, ctx: &egui::Context, c: Command) {
     match c {
         Command::OpenSession(id) => {
             app.overview = false;
+            app.milestones_view.open = false;
             app.open_session(ctx, id);
         }
         Command::NewProject => crate::sidebar::open_new_project(app),
@@ -263,7 +270,14 @@ fn run(app: &mut App, ctx: &egui::Context, c: Command) {
                 .set_setting(crate::THEME, if light { "light" } else { "dark" });
             app.report(r);
         }
-        Command::ToggleOverview => app.overview = !app.overview,
+        Command::ToggleOverview => {
+            app.overview = !app.overview;
+            app.milestones_view.open = false;
+        }
+        Command::ToggleMilestones => {
+            app.milestones_view.open = !app.milestones_view.open;
+            app.overview = false;
+        }
         Command::SplitWith(id) => {
             if !app.is_live(id) {
                 let back = app.selected;

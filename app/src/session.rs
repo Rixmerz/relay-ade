@@ -24,6 +24,14 @@ pub enum Incoming {
     Stacked(String),
     /// Claude waits for the user: a permission prompt or a question.
     NeedsYou(String),
+    /// A milestone gate finished on its worker thread.
+    Gate {
+        milestone: i64,
+        code: Option<i32>,
+        via_hk_verify: bool,
+        check: String,
+        output: String,
+    },
 }
 
 pub struct SessionEvent {

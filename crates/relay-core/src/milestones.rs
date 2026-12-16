@@ -1,0 +1,350 @@
+//! Milestones: groups of legs with a gate that checks them once all are done.
+//!
+//! Pure rules only: what kind of project a folder holds, which milestones and
+//! good-practices rules fit it, the command that checks it, and what a gate's
+//! result means for the milestone. Gates never hold the queue: a failure adds
+//! a fix leg at the end, and gives up after [`MAX_FIXES`].
+
+use std::path::Path;
+
+/// Fix legs a milestone may add before it waits for the user instead.
+pub const MAX_FIXES: u32 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Rust,
+    Shopify,
+    Web,
+    Deno,
+    Python,
+    Go,
+    Docs,
+    Other,
+}
+
+impl Kind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Rust => "Rust project",
+            Kind::Shopify => "Shopify theme",
+            Kind::Web => "Web app",
+            Kind::Deno => "Deno project",
+            Kind::Python => "Python project",
+            Kind::Go => "Go project",
+            Kind::Docs => "Document",
+            Kind::Other => "Project",
+        }
+    }
+
+    /// The usual path for this kind of work, as milestone names.
+    pub fn template(self) -> &'static [&'static str] {
+        match self {
+            Kind::Rust => &["Spec", "Core", "Tests", "Release"],
+            Kind::Shopify => &["Sections", "Responsive", "Performance", "Publish"],
+            Kind::Web | Kind::Deno => &[
+                "Scaffold",
+                "Data and auth",
+                "Screens",
+                "End-to-end tests",
+                "Deploy",
+            ],
+            Kind::Python => &["API", "Tests", "Packaging"],
+            Kind::Go => &["Core", "Tests", "Release"],
+            Kind::Docs => &["Outline", "Draft", "Review", "Export"],
+            Kind::Other => &["Plan", "Build", "Ship"],
+        }
+    }
+
+    /// The good-practices rule files Claude loads for this kind, besides the
+    /// ones that always load.
+    pub fn rules(self) -> &'static [&'static str] {
+        match self {
+            Kind::Rust => &["rust.md"],
+            Kind::Shopify => &["html.md", "css.md"],
+            Kind::Web => &["typescript.md", "typescript-tests.md", "react.md", "css.md"],
+            Kind::Deno => &["deno.md", "typescript.md"],
+            Kind::Python => &["python.md", "python-tests.md"],
+            Kind::Go => &["go.md"],
+            Kind::Docs | Kind::Other => &[],
+        }
+    }
+}
+
+/// Rule files that load in every project.
+pub const ALWAYS_RULES: [&str; 4] = ["general.md", "repo.md", "secrets.md", "workflow.md"];
+
+/// Reads the folder's marker files. Shopify comes before Web because themes
+/// often carry a package.json for their tooling.
+pub fn detect(dir: &Path) -> Kind {
+    let has = |f: &str| dir.join(f).exists();
+    if has("Cargo.toml") {
+        Kind::Rust
+    } else if has("config/settings_schema.json") {
+        Kind::Shopify
+    } else if has("deno.json") || has("deno.jsonc") {
+        Kind::Deno
+    } else if has("package.json") {
+        Kind::Web
+    } else if has("pyproject.toml") || has("setup.py") {
+        Kind::Python
+    } else if has("go.mod") {
+        Kind::Go
+    } else if has_docs(dir) {
+        Kind::Docs
+    } else {
+        Kind::Other
+    }
+}
+
+fn has_docs(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            let p = e.path();
+            p.extension()
+                .is_some_and(|x| x == "docx" || x == "tex" || x == "odt")
+        })
+}
+
+/// The command that checks the whole project, or `None` when there is no
+/// usual one and the gate falls back to `hk verify`.
+pub fn default_check(kind: Kind, dir: &Path) -> Option<String> {
+    let cmd = match kind {
+        Kind::Rust => "cargo test --workspace",
+        Kind::Deno => "deno test -A",
+        Kind::Python => "pytest -q",
+        Kind::Go => "go test ./...",
+        Kind::Web => {
+            let pkg = std::fs::read_to_string(dir.join("package.json")).unwrap_or_default();
+            let scripts: serde_json::Value = serde_json::from_str(&pkg).unwrap_or_default();
+            let has = |s: &str| scripts["scripts"][s].is_string();
+            if has("test") {
+                "npm test"
+            } else if has("build") {
+                "npm run build"
+            } else {
+                return None;
+            }
+        }
+        Kind::Shopify | Kind::Docs | Kind::Other => return None,
+    };
+    Some(cmd.to_string())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum State {
+    #[default]
+    Open,
+    Checking,
+    Passed,
+    /// The check failed and a fix leg is in the queue.
+    Fixing,
+    /// Fixes ran out; the user decides.
+    NeedsYou,
+    /// The check could not run (no command, missing tool, timeout).
+    Unverified,
+}
+
+impl State {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            State::Open => "open",
+            State::Checking => "checking",
+            State::Passed => "passed",
+            State::Fixing => "fixing",
+            State::NeedsYou => "needs_you",
+            State::Unverified => "unverified",
+        }
+    }
+
+    pub fn parse(s: &str) -> State {
+        match s {
+            "checking" => State::Checking,
+            "passed" => State::Passed,
+            "fixing" => State::Fixing,
+            "needs_you" => State::NeedsYou,
+            "unverified" => State::Unverified,
+            _ => State::Open,
+        }
+    }
+}
+
+/// What a gate run returned.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    Passed,
+    Failed(String),
+    Unverified(String),
+}
+
+/// `hk verify` uses 0 passed, 1 failed, 2 not checked; any other command is
+/// pass or fail, and `None` (it never started or timed out) is not checked.
+pub fn outcome(code: Option<i32>, via_hk_verify: bool, output: &str) -> Outcome {
+    match code {
+        Some(0) => Outcome::Passed,
+        Some(2) if via_hk_verify => Outcome::Unverified(tail(output, 3)),
+        Some(_) => Outcome::Failed(tail(output, 12)),
+        None => Outcome::Unverified(tail(output, 3)),
+    }
+}
+
+/// The last `n` non-blank lines.
+pub fn tail(output: &str, n: usize) -> String {
+    let lines: Vec<&str> = output
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
+/// The milestone's next state, its fix count, and the fix leg to queue, if any.
+pub fn after_gate(
+    fixes: u32,
+    out: &Outcome,
+    name: &str,
+    check: &str,
+) -> (State, u32, Option<String>) {
+    match out {
+        Outcome::Passed => (State::Passed, fixes, None),
+        Outcome::Unverified(_) => (State::Unverified, fixes, None),
+        Outcome::Failed(_) if fixes >= MAX_FIXES => (State::NeedsYou, fixes, None),
+        Outcome::Failed(log) => (State::Fixing, fixes + 1, Some(fix_leg(name, check, log))),
+    }
+}
+
+/// One line, because a leg is typed as a single `/goal` prompt.
+fn fix_leg(name: &str, check: &str, log: &str) -> String {
+    let mut excerpt = log
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" | ");
+    if excerpt.chars().count() > 600 {
+        excerpt = excerpt
+            .chars()
+            .rev()
+            .take(600)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        excerpt.insert(0, '…');
+    }
+    format!(
+        "Fix what fails the \"{name}\" milestone check (`{check}`), following the good-practices rules; \
+         run the check again before you finish. Output: {excerpt}"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir_with(files: &[&str]) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "relay-ms-{}-{}",
+            std::process::id(),
+            files.join("+").replace('/', "_")
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        for f in files {
+            let p = d.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "{}").unwrap();
+        }
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn detects_kinds_by_marker_files() {
+        assert_eq!(detect(&dir_with(&["Cargo.toml"])), Kind::Rust);
+        assert_eq!(
+            detect(&dir_with(&["package.json", "config/settings_schema.json"])),
+            Kind::Shopify
+        );
+        assert_eq!(detect(&dir_with(&["package.json"])), Kind::Web);
+        assert_eq!(detect(&dir_with(&["pyproject.toml"])), Kind::Python);
+        assert_eq!(detect(&dir_with(&["informe.docx"])), Kind::Docs);
+        assert_eq!(detect(&dir_with(&["notes.txt"])), Kind::Other);
+    }
+
+    #[test]
+    fn web_check_comes_from_package_scripts() {
+        let d = dir_with(&["package.json"]);
+        assert_eq!(default_check(Kind::Web, &d), None);
+        std::fs::write(
+            d.join("package.json"),
+            r#"{"scripts":{"build":"vite build"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            default_check(Kind::Web, &d).as_deref(),
+            Some("npm run build")
+        );
+        std::fs::write(
+            d.join("package.json"),
+            r#"{"scripts":{"build":"x","test":"vitest"}}"#,
+        )
+        .unwrap();
+        assert_eq!(default_check(Kind::Web, &d).as_deref(), Some("npm test"));
+    }
+
+    #[test]
+    fn exit_codes_map_to_outcomes() {
+        assert_eq!(outcome(Some(0), true, ""), Outcome::Passed);
+        assert!(matches!(
+            outcome(Some(2), true, "x"),
+            Outcome::Unverified(_)
+        ));
+        assert!(matches!(outcome(Some(2), false, "x"), Outcome::Failed(_)));
+        assert!(matches!(
+            outcome(None, false, "timeout"),
+            Outcome::Unverified(_)
+        ));
+    }
+
+    #[test]
+    fn failures_queue_a_fix_until_the_limit() {
+        let fail = Outcome::Failed("test a ... FAILED\nassert left == right".into());
+        let (s, n, leg) = after_gate(0, &fail, "Core", "cargo test");
+        assert_eq!((s, n), (State::Fixing, 1));
+        let leg = leg.unwrap();
+        assert!(
+            !leg.contains('\n') && leg.contains("FAILED | assert") && leg.contains("`cargo test`")
+        );
+        assert_eq!(
+            after_gate(MAX_FIXES, &fail, "Core", "x"),
+            (State::NeedsYou, MAX_FIXES, None)
+        );
+        assert_eq!(
+            after_gate(1, &Outcome::Passed, "Core", "x"),
+            (State::Passed, 1, None)
+        );
+    }
+
+    #[test]
+    fn long_output_keeps_its_end() {
+        let log = "x".repeat(2000) + " END";
+        let (_, _, leg) = after_gate(0, &Outcome::Failed(log), "M", "c");
+        assert!(leg.unwrap().ends_with("END"));
+    }
+
+    #[test]
+    fn state_round_trips() {
+        for s in [
+            State::Open,
+            State::Checking,
+            State::Passed,
+            State::Fixing,
+            State::NeedsYou,
+            State::Unverified,
+        ] {
+            assert_eq!(State::parse(s.as_str()), s);
+        }
+    }
+}
