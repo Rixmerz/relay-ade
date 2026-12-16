@@ -28,6 +28,11 @@ pub fn finished(before: &[Goal], after: &[Goal]) -> Option<(String, String)> {
 }
 
 pub fn send(title: &str, body: &str) {
+    // Tests drive the real UI paths that notify; they must not reach the
+    // desktop of whoever runs them.
+    if cfg!(test) {
+        return;
+    }
     let r = std::process::Command::new("notify-send")
         .args(["--app-name=Relay", "--icon=relay", title, body])
         .spawn();
