@@ -64,7 +64,10 @@ mod tests {
     fn the_last_leg_says_every_leg_finished() {
         let before = [g(1, GoalStatus::Doing)];
         let after = [g(1, GoalStatus::Done)];
-        assert_eq!(finished(&before, &after).unwrap().0, "Relay: every leg finished");
+        assert_eq!(
+            finished(&before, &after).unwrap().0,
+            "Relay: every leg finished"
+        );
     }
 
     #[test]

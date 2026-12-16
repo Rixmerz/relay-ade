@@ -38,7 +38,11 @@ enum CardAction {
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(8.0);
     let Some(sid) = app.selected else {
-        ui.label(RichText::new("Relay").font(theme::title(15.0)).color(TEXT));
+        ui.label(
+            RichText::new("Relay")
+                .font(theme::title(15.0))
+                .color(TEXT()),
+        );
         theme::empty_state(ui, "Open a session to see its legs");
         return;
     };
@@ -81,7 +85,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let first_queued = first_leg + running.len();
             if queued.is_empty() {
                 ui.add_space(4.0);
-                ui.label(RichText::new("Nothing waiting.").color(MUTED));
+                ui.label(RichText::new("Nothing waiting.").color(MUTED()));
             }
             let mut rects = Vec::with_capacity(queued.len());
             for (i, g) in queued.iter().enumerate() {
@@ -130,7 +134,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 
 fn header(app: &mut App, ui: &mut egui::Ui, sid: i64, live: bool, autorun: bool) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Relay").font(theme::title(15.0)).color(TEXT));
+        ui.label(
+            RichText::new("Relay")
+                .font(theme::title(15.0))
+                .color(TEXT()),
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let transcript = app
                 .store
@@ -154,7 +162,9 @@ fn header(app: &mut App, ui: &mut egui::Ui, sid: i64, live: bool, autorun: bool)
             let mut on = autorun;
             let toggle = ui
                 .add_enabled(live, egui::Checkbox::new(&mut on, "Auto-pass"))
-                .on_hover_text("Pass the baton to the next leg when one finishes. Off after a restart.")
+                .on_hover_text(
+                    "Pass the baton to the next leg when one finishes. Off after a restart.",
+                )
                 .on_disabled_hover_text("Open the session to run its queue");
             if toggle.changed() {
                 let actions = app.board(sid).set_autorun(on);
@@ -167,7 +177,11 @@ fn header(app: &mut App, ui: &mut egui::Ui, sid: i64, live: bool, autorun: bool)
 fn section(ui: &mut egui::Ui, name: &str, n: usize) {
     ui.add_space(12.0);
     ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("{name} · {n}")).small().color(MUTED));
+        ui.label(
+            RichText::new(format!("{name} · {n}"))
+                .small()
+                .color(MUTED()),
+        );
     });
     ui.add_space(2.0);
 }
@@ -237,9 +251,9 @@ fn paint_mark(ui: &egui::Ui, left: f32, card: egui::Rect, leg: Leg) {
         );
     }
     let (fill, ring, text) = match leg.mark {
-        Mark::Running => (BATON, BATON, theme::CANVAS),
-        Mark::Next => (SURFACE, BATON, BATON_TEXT),
-        Mark::Waiting => (SURFACE, LINE_FIELD, MUTED),
+        Mark::Running => (BATON(), BATON(), theme::CANVAS()),
+        Mark::Next => (SURFACE(), BATON(), BATON_TEXT()),
+        Mark::Waiting => (SURFACE(), LINE_FIELD(), MUTED()),
     };
     p.circle(c, MARK_R, fill, egui::Stroke::new(1.5, ring));
     p.text(
@@ -255,9 +269,9 @@ fn running_card(ui: &mut egui::Ui, g: &Goal, busy: bool, number: usize) {
     let leg = Leg {
         number,
         mark: Mark::Running,
-        border: BATON,
-        fill: SELECTED,
-        line_below: Some(BATON),
+        border: BATON(),
+        fill: SELECTED(),
+        line_below: Some(BATON()),
     };
     card(ui, leg, egui::Sense::hover(), |ui| {
         ui.horizontal(|ui| {
@@ -270,9 +284,13 @@ fn running_card(ui: &mut egui::Ui, g: &Goal, busy: bool, number: usize) {
                 (true, None) => "Running".to_string(),
                 (false, _) => "Running · waiting for the turn to end".to_string(),
             };
-            ui.label(RichText::new(state).small().color(BATON_TEXT));
+            ui.label(RichText::new(state).small().color(BATON_TEXT()));
         });
-        ui.label(RichText::new(&g.text).font(theme::title(14.0)).color(TEXT));
+        ui.label(
+            RichText::new(&g.text)
+                .font(theme::title(14.0))
+                .color(TEXT()),
+        );
     });
 }
 
@@ -298,9 +316,9 @@ fn queued_card(
     let leg = Leg {
         number: q.leg,
         mark: if next { Mark::Next } else { Mark::Waiting },
-        border: if next { LINE_FIELD } else { LINE },
-        fill: RAISED,
-        line_below: (q.index + 1 < q.total).then_some(LINE_FIELD),
+        border: if next { LINE_FIELD() } else { LINE() },
+        fill: RAISED(),
+        line_below: (q.index + 1 < q.total).then_some(LINE_FIELD()),
     };
     let target = Target::Goal(g.id);
     let dragged = st.dragging == Some(g.id);
@@ -315,7 +333,9 @@ fn queued_card(
             } else {
                 "Next"
             };
-            ui.add(egui::Label::new(RichText::new(label).small().color(TEXT_2)).selectable(false));
+            ui.add(
+                egui::Label::new(RichText::new(label).small().color(TEXT_2())).selectable(false),
+            );
         }
         if edit_text(ui, st, g, action) {
             return;
@@ -358,7 +378,7 @@ fn queued_card(
                     }
                     ui.separator();
                     if ui
-                        .button(RichText::new("Delete goal").color(BRICK))
+                        .button(RichText::new("Delete goal").color(BRICK()))
                         .clicked()
                     {
                         arm(&mut st.armed, target);
@@ -375,11 +395,13 @@ fn queued_card(
             });
         });
     });
-    let handle = handle
-        .on_hover_cursor(egui::CursorIcon::Grab);
+    let handle = handle.on_hover_cursor(egui::CursorIcon::Grab);
     // The card senses drag only (a click sense would delay drags), so read
     // the double click from the pointer itself.
-    let double = ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
+    let double = ui.input(|i| {
+        i.pointer
+            .button_double_clicked(egui::PointerButton::Primary)
+    });
     if double && handle.hovered() {
         st.editing = Some((g.id, g.text.clone()));
     }
@@ -404,13 +426,13 @@ fn edit_text(
 ) -> bool {
     let Some((_, draft)) = st.editing.as_mut().filter(|(id, _)| *id == g.id) else {
         // Selectable text would take the press and turn a drag into a selection.
-        ui.add(egui::Label::new(RichText::new(&g.text).color(TEXT)).selectable(false));
+        ui.add(egui::Label::new(RichText::new(&g.text).color(TEXT())).selectable(false));
         return false;
     };
     let hint = ui.label(
         RichText::new("Editing · Enter saves, Esc cancels")
             .small()
-            .color(MUTED),
+            .color(MUTED()),
     );
     let edit = ui.add(
         egui::TextEdit::multiline(draft)
@@ -425,7 +447,12 @@ fn edit_text(
     if !edit.has_focus() && !edit.lost_focus() {
         edit.request_focus();
     }
-    let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+    let (enter, esc) = ui.input(|i| {
+        (
+            i.key_pressed(egui::Key::Enter),
+            i.key_pressed(egui::Key::Escape),
+        )
+    });
     if esc {
         st.editing = None;
     } else if enter || edit.lost_focus() {
@@ -466,7 +493,7 @@ fn drop_target(
             None => rects.last().map_or(0.0, |r| r.bottom() + 3.0),
         };
         let x = rects.first().map_or(0.0..=0.0, |r| r.left()..=r.right());
-        ui.painter().hline(x, y, egui::Stroke::new(2.0, BATON));
+        ui.painter().hline(x, y, egui::Stroke::new(2.0, BATON()));
     }
     // The card itself follows the pointer, above everything else.
     let width = rects[from].width();
@@ -476,8 +503,8 @@ fn drop_target(
         .interactable(false)
         .show(ui.ctx(), |ui| {
             egui::Frame::new()
-                .fill(RAISED)
-                .stroke(egui::Stroke::new(1.0, BATON))
+                .fill(RAISED())
+                .stroke(egui::Stroke::new(1.0, BATON()))
                 .corner_radius(theme::R_CARD)
                 .shadow(egui::Shadow {
                     offset: [0, 6],
@@ -488,8 +515,8 @@ fn drop_target(
                 .inner_margin(egui::Margin::symmetric(14, 8))
                 .show(ui, |ui| {
                     ui.set_width(width - 28.0);
-                    ui.label(RichText::new("Moving").small().color(BATON));
-                    ui.label(RichText::new(&queued[from].text).color(TEXT));
+                    ui.label(RichText::new("Moving").small().color(BATON()));
+                    ui.label(RichText::new(&queued[from].text).color(TEXT()));
                 });
         });
     if ui.input(|i| i.pointer.any_released()) {
@@ -509,10 +536,10 @@ fn plain(s: &str) -> String {
 fn done_card(ui: &mut egui::Ui, st: &mut BoardState, g: &Goal, action: &mut Option<CardAction>) {
     let target = Target::Goal(g.id);
     ui.horizontal(|ui| {
-        ui.label(RichText::new("✔").color(DONE));
+        ui.label(RichText::new("✔").color(DONE()));
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(&g.text).color(TEXT_2));
+                ui.label(RichText::new(&g.text).color(TEXT_2()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                     if confirm_delete(ui, &mut st.armed, target) {
                         *action = Some(CardAction::Delete(g.id));
@@ -529,7 +556,7 @@ fn done_card(ui: &mut egui::Ui, st: &mut BoardState, g: &Goal, action: &mut Opti
                             }
                             ui.separator();
                             if ui
-                                .button(RichText::new("Delete card").color(BRICK))
+                                .button(RichText::new("Delete card").color(BRICK()))
                                 .clicked()
                             {
                                 arm(&mut st.armed, target);
@@ -556,22 +583,30 @@ fn elapsed(secs: i64) -> String {
 
 fn summary(ui: &mut egui::Ui, g: &Goal) {
     if let (Some(a), Some(b)) = (g.started_at, g.finished_at) {
-        ui.label(RichText::new(format!("Took {}", elapsed(b - a))).small().color(MUTED));
+        ui.label(
+            RichText::new(format!("Took {}", elapsed(b - a)))
+                .small()
+                .color(MUTED()),
+        );
     }
     if let Some(s) = &g.summary {
         let s = plain(s);
         let long = s.chars().count() > SUMMARY_PREVIEW;
         let preview: String = s.chars().take(SUMMARY_PREVIEW).collect();
-        let shown = if long { format!("{preview}…") } else { preview };
-        ui.label(RichText::new(shown).small().color(MUTED));
+        let shown = if long {
+            format!("{preview}…")
+        } else {
+            preview
+        };
+        ui.label(RichText::new(shown).small().color(MUTED()));
         if long {
-            egui::CollapsingHeader::new(RichText::new("Full summary").small().color(MUTED))
+            egui::CollapsingHeader::new(RichText::new("Full summary").small().color(MUTED()))
                 .id_salt(("summary", g.id))
-                .show(ui, |ui| ui.label(RichText::new(&s).color(TEXT_2)));
+                .show(ui, |ui| ui.label(RichText::new(&s).color(TEXT_2())));
         }
     }
     if let Some(r) = &g.reason {
-        ui.label(RichText::new(plain(r)).small().color(MUTED))
+        ui.label(RichText::new(plain(r)).small().color(MUTED()))
             .on_hover_text("Why the /goal evaluator marked it met");
     }
 }

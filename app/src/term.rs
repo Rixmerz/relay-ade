@@ -21,11 +21,16 @@ use std::sync::{Arc, OnceLock};
 pub const FONT_SIZE: f32 = 14.0;
 const FONT_MIN: f32 = 9.0;
 const FONT_MAX: f32 = 28.0;
-const BG: Color32 = crate::theme::SUNKEN;
-const FG: Color32 = crate::theme::TEXT;
+#[allow(non_snake_case, reason = "read like the constants they replaced")]
+fn BG() -> Color32 {
+    crate::theme::SUNKEN()
+}
+#[allow(non_snake_case, reason = "read like the constants they replaced")]
+fn FG() -> Color32 {
+    crate::theme::TEXT()
+}
 /// Selected text sits on a slate blue: distinct from the baton accent and from
 /// the gray Claude paints behind prompts, dark enough that text keeps contrast.
-const SELECTION_BG: Color32 = Color32::from_rgb(0x3a, 0x46, 0x60);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Size {
@@ -257,8 +262,8 @@ impl Terminal {
             .fixed_pos(rect.right_top() + Vec2::new(-320.0, 6.0))
             .show(ui.ctx(), |ui| {
                 egui::Frame::new()
-                    .fill(crate::theme::RAISED)
-                    .stroke(egui::Stroke::new(1.0, crate::theme::LINE_FIELD))
+                    .fill(crate::theme::RAISED())
+                    .stroke(egui::Stroke::new(1.0, crate::theme::LINE_FIELD()))
                     .corner_radius(crate::theme::R_CONTROL)
                     .inner_margin(egui::Margin::symmetric(8, 6))
                     .show(ui, |ui| {
@@ -271,15 +276,24 @@ impl Terminal {
                             if std::mem::take(&mut search.focus) {
                                 edit.request_focus();
                             }
-                            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                            let enter =
+                                edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                             if enter {
                                 let back = ui.input(|i| i.modifiers.shift);
-                                step = Some(if back { Direction::Left } else { Direction::Right });
+                                step = Some(if back {
+                                    Direction::Left
+                                } else {
+                                    Direction::Right
+                                });
                                 edit.request_focus();
                             } else if edit.changed() {
                                 step = Some(Direction::Left);
                             }
-                            if ui.small_button("↑").on_hover_text("Previous (Shift+Enter)").clicked() {
+                            if ui
+                                .small_button("↑")
+                                .on_hover_text("Previous (Shift+Enter)")
+                                .clicked()
+                            {
                                 step = Some(Direction::Left);
                             }
                             if ui.small_button("↓").on_hover_text("Next (Enter)").clicked() {
@@ -290,7 +304,11 @@ impl Terminal {
                             } else {
                                 "No match"
                             };
-                            ui.label(egui::RichText::new(label).small().color(crate::theme::MUTED));
+                            ui.label(
+                                egui::RichText::new(label)
+                                    .small()
+                                    .color(crate::theme::MUTED()),
+                            );
                             close = ui.small_button("✕").on_hover_text("Close (Esc)").clicked()
                                 || ui.input(|i| i.key_pressed(Key::Escape));
                         });
@@ -321,7 +339,11 @@ impl Terminal {
             (Some(m), Direction::Left) => *m.start(),
             (None, _) => Point::new(Line(term.screen_lines() as i32 - 1), Column(0)),
         };
-        let side = if dir == Direction::Right { Side::Right } else { Side::Left };
+        let side = if dir == Direction::Right {
+            Side::Right
+        } else {
+            Side::Left
+        };
         search.found = term.search_next(&mut regex, origin, dir, side, None);
         if let Some(m) = &search.found {
             term.scroll_to_point(*m.start());
@@ -429,7 +451,7 @@ impl Terminal {
 
     fn paint(&self, ui: &egui::Ui, rect: Rect, cell: Vec2, focused: bool) {
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, BG);
+        painter.rect_filled(rect, 0.0, BG());
         let term = self.term.lock();
         let content = term.renderable_content();
         let offset = content.display_offset as i32;
@@ -454,15 +476,15 @@ impl Terminal {
                 fg = fg.gamma_multiply(0.6);
             }
             if selection.is_some_and(|r| r.contains(indexed.point)) {
-                bg = SELECTION_BG;
+                bg = crate::theme::palette().selection;
             }
             if found.as_ref().is_some_and(|m| m.contains(&indexed.point)) {
-                bg = FOUND_BG;
+                bg = crate::theme::palette().found;
             }
             let wide = c.flags.contains(Flags::WIDE_CHAR);
             let width = if wide { 2.0 } else { 1.0 };
             let cell_rect = Rect::from_min_size(pos, Vec2::new(cell.x * width, cell.y));
-            if bg != BG {
+            if bg != BG() {
                 painter.rect_filled(cell_rect, 0.0, bg);
             }
             decorate(&painter, c.flags, cell_rect, fg);
@@ -527,7 +549,7 @@ fn paint_cursor(
     } = cursor.point;
     let pos = rect.min + Vec2::new(c as f32 * cell.x, (l + offset) as f32 * cell.y);
     let r = Rect::from_min_size(pos, cell);
-    let color = crate::theme::BATON.gamma_multiply(0.7);
+    let color = crate::theme::BATON().gamma_multiply(0.7);
     if focused && cursor.shape == CursorShape::Block {
         painter.rect_filled(r, 0.0, color);
     } else {
@@ -549,9 +571,6 @@ struct Run {
     ascii: bool,
     width: f32,
 }
-
-/// The current search match: the baton hue, dimmed so its text stays legible.
-const FOUND_BG: Color32 = Color32::from_rgb(0x7a, 0x34, 0x1f);
 
 /// The terminal font for a cell's bold and italic flags (see fonts.rs).
 fn term_font(size: f32, flags: Flags) -> FontId {
@@ -645,8 +664,13 @@ fn link_target(line: &str, col: usize, cwd: &std::path::Path) -> Option<String> 
         return None;
     }
     let is_sep = |c: char| c.is_whitespace() || "\"'`<>()[]{}".contains(c);
-    let start = (0..col).rev().find(|&i| is_sep(chars[i])).map_or(0, |i| i + 1);
-    let end = (col..chars.len()).find(|&i| is_sep(chars[i])).unwrap_or(chars.len());
+    let start = (0..col)
+        .rev()
+        .find(|&i| is_sep(chars[i]))
+        .map_or(0, |i| i + 1);
+    let end = (col..chars.len())
+        .find(|&i| is_sep(chars[i]))
+        .unwrap_or(chars.len());
     let token: String = chars[start..end].iter().collect();
     let token = token.trim_end_matches(['.', ',', ';', ':']);
     if token.starts_with("https://") || token.starts_with("http://") {
@@ -662,7 +686,11 @@ fn link_target(line: &str, col: usize, cwd: &std::path::Path) -> Option<String> 
         }
     }
     let p = std::path::Path::new(path);
-    let full = if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) };
+    let full = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        cwd.join(p)
+    };
     full.exists().then(|| full.to_string_lossy().into_owned())
 }
 
@@ -776,48 +804,24 @@ fn resolve(color: Color, colors: &alacritty_terminal::term::color::Colors, fg: b
                 return Color32::from_rgb(r, g, b);
             }
             match n {
-                NamedColor::Foreground | NamedColor::BrightForeground => FG,
-                NamedColor::DimForeground => FG.gamma_multiply(0.6),
-                NamedColor::Background => BG,
-                NamedColor::Cursor => FG,
+                NamedColor::Foreground | NamedColor::BrightForeground => FG(),
+                NamedColor::DimForeground => FG().gamma_multiply(0.6),
+                NamedColor::Background => BG(),
+                NamedColor::Cursor => FG(),
                 _ if (n as usize) < 16 => indexed(n as usize, colors),
-                _ if fg => FG,
-                _ => BG,
+                _ if fg => FG(),
+                _ => BG(),
             }
         }
     }
 }
-
-/// ANSI palette tuned to the graphite theme (see DESIGN.md): red leans to
-/// the baton, every color keeps at least 4.5:1 on the terminal background.
-const ANSI16: [(u8, u8, u8); 16] = [
-    (0x26, 0x2a, 0x32),
-    (0xf0, 0x6a, 0x5a),
-    (0x4f, 0xb5, 0x7a),
-    (0xe5, 0xb4, 0x5a),
-    (0x6a, 0xa3, 0xe8),
-    (0xc0, 0x8c, 0xe0),
-    (0x4f, 0xb8, 0xc0),
-    (0xc9, 0xcd, 0xd5),
-    (0x7d, 0x84, 0x92),
-    (0xff, 0x8a, 0x75),
-    (0x74, 0xd0, 0x98),
-    (0xf2, 0xcb, 0x7c),
-    (0x8f, 0xbc, 0xf5),
-    (0xd4, 0xab, 0xef),
-    (0x7a, 0xd3, 0xd9),
-    (0xe7, 0xe9, 0xee),
-];
 
 fn indexed(i: usize, colors: &alacritty_terminal::term::color::Colors) -> Color32 {
     if let Some(Rgb { r, g, b }) = colors[i] {
         return Color32::from_rgb(r, g, b);
     }
     match i {
-        0..16 => {
-            let (r, g, b) = ANSI16[i];
-            Color32::from_rgb(r, g, b)
-        }
+        0..16 => crate::theme::palette().ansi[i],
         16..232 => {
             let n = i - 16;
             let step = |v: usize| if v == 0 { 0 } else { (55 + v * 40) as u8 };
@@ -827,7 +831,7 @@ fn indexed(i: usize, colors: &alacritty_terminal::term::color::Colors) -> Color3
             let v = (8 + (i - 232) * 10) as u8;
             Color32::from_rgb(v, v, v)
         }
-        _ => FG,
+        _ => FG(),
     }
 }
 

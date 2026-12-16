@@ -474,12 +474,37 @@ fn render_track_states() {
         ..Goal::default()
     };
     *app.board(sid) = Engine::new(vec![
-        goal(1, "Rename stax to Relay", GoalStatus::Done, Some("Crates, env vars and data dir renamed; old database migrated.")),
+        goal(
+            1,
+            "Rename stax to Relay",
+            GoalStatus::Done,
+            Some("Crates, env vars and data dir renamed; old database migrated."),
+        ),
         goal(2, "Remove the composer", GoalStatus::Done, None),
-        goal(3, "Add drag and drop to reorder queued cards", GoalStatus::Doing, None),
-        goal(4, "Run cargo clippy and fix every warning in the app crate", GoalStatus::Queued, None),
-        goal(5, "Write the README section about the plugin hook", GoalStatus::Queued, None),
-        goal(6, "Cut a release build and smoke-test it", GoalStatus::Queued, None),
+        goal(
+            3,
+            "Add drag and drop to reorder queued cards",
+            GoalStatus::Doing,
+            None,
+        ),
+        goal(
+            4,
+            "Run cargo clippy and fix every warning in the app crate",
+            GoalStatus::Queued,
+            None,
+        ),
+        goal(
+            5,
+            "Write the README section about the plugin hook",
+            GoalStatus::Queued,
+            None,
+        ),
+        goal(
+            6,
+            "Cut a release build and smoke-test it",
+            GoalStatus::Queued,
+            None,
+        ),
     ]);
     // A fresh engine puts a running goal back in the queue; start it again.
     let _ = app.board(sid).send_goal_now(3);
@@ -489,7 +514,10 @@ fn render_track_states() {
         .with_context_setup(crate::theme::install)
         .build_ui_state(|ui, app: &mut App| board::show(app, ui), app);
     h.run_steps(5);
-    h.render().expect("render").save("../target/track.png").unwrap();
+    h.render()
+        .expect("render")
+        .save("../target/track.png")
+        .unwrap();
 
     let (mut app, sid) = app_with_goals(&["a", "b"]);
     let _ = app.board(sid);
@@ -498,7 +526,10 @@ fn render_track_states() {
         .with_context_setup(crate::theme::install)
         .build_ui_state(|ui, app: &mut App| app.top_bar(ui), app);
     bar.run();
-    bar.render().expect("render").save("../target/topbar.png").unwrap();
+    bar.render()
+        .expect("render")
+        .save("../target/topbar.png")
+        .unwrap();
 }
 
 /// Renders a terminal showing a powerline prompt, Nerd Font icons, text
@@ -545,7 +576,10 @@ fn render_terminal_styles() {
         .save("../target/terminal.png")
         .unwrap();
     // Find bar: Ctrl+Shift+F, a query, Enter highlights the match.
-    h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::F);
+    h.key_press_modifiers(
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        egui::Key::F,
+    );
     h.run();
     h.event(egui::Event::Text("colour3".into()));
     h.run();
@@ -578,7 +612,10 @@ fn new_project_dialog_creates_project_folder_and_session() {
     h.run();
     let expected = dir.file_name().unwrap().to_string_lossy().into_owned();
     if std::env::var_os("RELAY_RENDER").is_some() {
-        h.render().expect("render").save("../target/new-project.png").unwrap();
+        h.render()
+            .expect("render")
+            .save("../target/new-project.png")
+            .unwrap();
     }
     h.get_by_label("Create project").click();
     h.run();
@@ -602,7 +639,9 @@ fn render_full_window() {
     let (s1, s2) = {
         let store = Store::open(&db).unwrap();
         let p = store.add_project("relay").unwrap();
-        let r = store.add_route(p, &std::env::temp_dir().to_string_lossy()).unwrap();
+        let r = store
+            .add_route(p, &std::env::temp_dir().to_string_lossy())
+            .unwrap();
         let s1 = store.add_session(r, "shell", None).unwrap();
         let s2 = store.add_session(r, "logs", None).unwrap();
         let p2 = store.add_project("rust-anything").unwrap();
@@ -618,18 +657,31 @@ fn render_full_window() {
         reason: None,
         ..Goal::default()
     };
-    for (w, ht, file) in [(1440.0, 900.0, "window-wide"), (900.0, 640.0, "window-narrow")] {
+    for (w, ht, file) in [
+        (1440.0, 900.0, "window-wide"),
+        (900.0, 640.0, "window-narrow"),
+        (1440.0, 900.0, "window-light"),
+    ] {
         let path = db.clone();
         let mut h = Harness::builder()
             .with_size(egui::vec2(w, ht))
             .with_context_setup(crate::theme::install)
             .build_eframe(move |_| App::new(Store::open(&path).unwrap()));
         let ctx = h.ctx.clone();
+        crate::theme::set_light(&ctx, file == "window-light");
         let app = h.state_mut();
         *app.board(s1) = Engine::new(vec![
             goal(1, "Rename stax to Relay", GoalStatus::Done),
-            goal(2, "Add drag and drop to reorder queued cards", GoalStatus::Queued),
-            goal(3, "Run cargo clippy and fix every warning", GoalStatus::Queued),
+            goal(
+                2,
+                "Add drag and drop to reorder queued cards",
+                GoalStatus::Queued,
+            ),
+            goal(
+                3,
+                "Run cargo clippy and fix every warning",
+                GoalStatus::Queued,
+            ),
         ]);
         app.open_session(&ctx, s2);
         app.open_session(&ctx, s1);
@@ -637,7 +689,10 @@ fn render_full_window() {
         h.run_steps(3);
         std::thread::sleep(std::time::Duration::from_millis(1500));
         h.run_steps(3);
-        h.render().expect("render").save(format!("../target/{file}.png")).unwrap();
+        h.render()
+            .expect("render")
+            .save(format!("../target/{file}.png"))
+            .unwrap();
     }
     let _ = std::fs::remove_file(&db);
 }
@@ -666,7 +721,10 @@ fn double_clicking_a_queued_goal_edits_its_text() {
         h.step();
     }
     h.run();
-    assert!(h.state().board_state.editing.is_some(), "double click did not open the editor");
+    assert!(
+        h.state().board_state.editing.is_some(),
+        "double click did not open the editor"
+    );
     h.key_press(egui::Key::End);
     h.event(egui::Event::Text(" goal".into()));
     h.run();
@@ -679,9 +737,13 @@ fn double_clicking_a_queued_goal_edits_its_text() {
 fn reopen_relaunches_sessions_only_when_turned_on() {
     let store = Store::in_memory().unwrap();
     let p = store.add_project("p").unwrap();
-    let r = store.add_route(p, &std::env::temp_dir().to_string_lossy()).unwrap();
+    let r = store
+        .add_route(p, &std::env::temp_dir().to_string_lossy())
+        .unwrap();
     let s = store.add_session(r, "shell", None).unwrap();
-    store.set_setting(super::OPEN_SESSIONS, &s.to_string()).unwrap();
+    store
+        .set_setting(super::OPEN_SESSIONS, &s.to_string())
+        .unwrap();
     let ctx = egui::Context::default();
     let mut app = App::new(store);
     app.reopen(&ctx);

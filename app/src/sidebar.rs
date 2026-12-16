@@ -1,7 +1,7 @@
 //! Left panel: projects (ordered) > paths > sessions.
 
 use crate::App;
-use crate::theme::{self, BATON, BRICK, LINE_FIELD, MUTED, RAISED, DONE, TEXT, TEXT_2};
+use crate::theme::{self, BATON, BRICK, DONE, LINE_FIELD, MUTED, RAISED, TEXT, TEXT_2};
 use eframe::egui::{self, RichText, Sense, Stroke, vec2};
 use relay_core::engine::GoalStatus;
 use std::time::{Duration, Instant};
@@ -52,8 +52,8 @@ pub fn confirm_delete(
     if !armed.is_some_and(|(t, _)| t == target) {
         return false;
     }
-    let b = egui::Button::new(RichText::new("Confirm delete").color(theme::CANVAS))
-        .fill(BRICK)
+    let b = egui::Button::new(RichText::new("Confirm delete").color(theme::CANVAS()))
+        .fill(BRICK())
         .small();
     if ui.add(b).clicked() {
         *armed = None;
@@ -68,7 +68,7 @@ pub fn is_armed(armed: &Option<(Target, Instant)>, target: Target) -> bool {
 
 pub fn more_button(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     // Frameless until hovered, so rows show names rather than button boxes.
-    let button = egui::Button::new(RichText::new("⋯").color(MUTED)).frame_when_inactive(false);
+    let button = egui::Button::new(RichText::new("⋯").color(MUTED())).frame_when_inactive(false);
     let (resp, _) = egui::containers::menu::MenuButton::from_button(button).ui(ui, add);
     resp.on_hover_text("Actions");
 }
@@ -79,11 +79,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         ui.label(
             RichText::new("Projects")
                 .font(theme::title(14.0))
-                .color(TEXT),
+                .color(TEXT()),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let plus =
-                egui::Button::new(RichText::new("+").color(TEXT_2)).frame_when_inactive(false);
+                egui::Button::new(RichText::new("+").color(TEXT_2())).frame_when_inactive(false);
             more_button(ui, |ui| {
                 let key = crate::REOPEN;
                 let mut on = app.store.setting(key).ok().flatten().as_deref() == Some("1");
@@ -92,6 +92,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     .on_hover_text("Relaunch the sessions that were running when Relay closed");
                 if toggle.changed() {
                     let r = app.store.set_setting(key, if on { "1" } else { "0" });
+                    app.report(r);
+                }
+                let mut light = theme::is_light();
+                if ui.checkbox(&mut light, "Light theme").changed() {
+                    theme::set_light(ui.ctx(), light);
+                    let r = app
+                        .store
+                        .set_setting(crate::THEME, if light { "light" } else { "dark" });
                     app.report(r);
                 }
             });
@@ -157,9 +165,13 @@ fn new_project_field(app: &mut App, ui: &mut egui::Ui) {
     let mut cancel = false;
     let modal = egui::Modal::new(ui.scope_id().with("new-project")).show(ui.ctx(), |ui| {
         ui.set_width(420.0);
-        ui.label(RichText::new("New project").font(theme::title(16.0)).color(TEXT));
+        ui.label(
+            RichText::new("New project")
+                .font(theme::title(16.0))
+                .color(TEXT()),
+        );
         ui.add_space(12.0);
-        ui.label(RichText::new("Folder").color(TEXT_2));
+        ui.label(RichText::new("Folder").color(TEXT_2()));
         ui.horizontal(|ui| {
             let path = ui.add(
                 egui::TextEdit::singleline(&mut form.folder)
@@ -179,7 +191,7 @@ fn new_project_field(app: &mut App, ui: &mut egui::Ui) {
             form.name = folder_name(&form.folder);
         }
         ui.add_space(8.0);
-        ui.label(RichText::new("Name").color(TEXT_2));
+        ui.label(RichText::new("Name").color(TEXT_2()));
         let name = ui.add(
             egui::TextEdit::singleline(&mut form.name)
                 .hint_text("Taken from the folder")
@@ -200,7 +212,7 @@ fn new_project_field(app: &mut App, ui: &mut egui::Ui) {
             ""
         };
         ui.add_space(6.0);
-        ui.label(RichText::new(problem).small().color(MUTED));
+        ui.label(RichText::new(problem).small().color(MUTED()));
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             let ok = problem.is_empty();
@@ -240,7 +252,7 @@ fn project_row(app: &mut App, ui: &mut egui::Ui, projects: &[relay_store::Projec
         ui.label(
             RichText::new(&p.name)
                 .font(theme::title(13.0))
-                .color(TEXT_2),
+                .color(TEXT_2()),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if confirm_delete(ui, &mut app.ui_state.armed, target) {
@@ -276,7 +288,7 @@ fn project_row(app: &mut App, ui: &mut egui::Ui, projects: &[relay_store::Projec
                 }
                 ui.separator();
                 if ui
-                    .button(RichText::new("Delete project").color(BRICK))
+                    .button(RichText::new("Delete project").color(BRICK()))
                     .clicked()
                 {
                     arm(&mut app.ui_state.armed, target);
@@ -301,7 +313,7 @@ fn routes(app: &mut App, ui: &mut egui::Ui, project_id: i64) {
         ui.label(
             RichText::new("No folders yet. Use ⋯ to add one.")
                 .small()
-                .color(MUTED),
+                .color(MUTED()),
         );
     }
     for r in routes {
@@ -320,7 +332,7 @@ fn route_row(app: &mut App, ui: &mut egui::Ui, r: &relay_store::Route) {
         .unwrap_or(r.path.clone());
     ui.horizontal(|ui| {
         ui.add_space(4.0);
-        ui.label(RichText::new(name).monospace().color(TEXT_2))
+        ui.label(RichText::new(name).monospace().color(TEXT_2()))
             .on_hover_text(&r.path);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if confirm_delete(ui, &mut app.ui_state.armed, target) {
@@ -349,7 +361,7 @@ fn route_row(app: &mut App, ui: &mut egui::Ui, r: &relay_store::Route) {
                 }
                 ui.separator();
                 if ui
-                    .button(RichText::new("Remove folder").color(BRICK))
+                    .button(RichText::new("Remove folder").color(BRICK()))
                     .clicked()
                 {
                     arm(&mut app.ui_state.armed, target);
@@ -374,33 +386,33 @@ fn session_row(app: &mut App, ui: &mut egui::Ui, s: &relay_store::Session) {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
     let painter = ui.painter_at(rect);
     if selected || resp.hovered() {
-        painter.rect_filled(rect, theme::R_CONTROL, RAISED);
+        painter.rect_filled(rect, theme::R_CONTROL, RAISED());
     }
     if selected {
         let spine = egui::Rect::from_min_size(rect.min, vec2(theme::SPINE, rect.height()));
-        painter.rect_filled(spine, 1.0, BATON);
+        painter.rect_filled(spine, 1.0, BATON());
     }
     if resp.has_focus() {
         painter.rect_stroke(
             rect,
             theme::R_CONTROL,
-            Stroke::new(2.0, BATON),
+            Stroke::new(2.0, BATON()),
             egui::StrokeKind::Inside,
         );
     }
     let cy = rect.center().y;
     let dot = egui::pos2(rect.left() + 18.0, cy);
     if live {
-        painter.circle_filled(dot, 3.5, DONE);
+        painter.circle_filled(dot, 3.5, DONE());
     } else {
-        painter.circle_stroke(dot, 3.5, Stroke::new(1.0, LINE_FIELD));
+        painter.circle_stroke(dot, 3.5, Stroke::new(1.0, LINE_FIELD()));
     }
     painter.text(
         egui::pos2(rect.left() + 30.0, cy),
         egui::Align2::LEFT_CENTER,
         &s.name,
         egui::FontId::proportional(14.0),
-        if selected { TEXT } else { TEXT_2 },
+        if selected { TEXT() } else { TEXT_2() },
     );
     if !armed {
         paint_ticks(&painter, egui::pos2(rect.right() - 10.0, cy), open);
@@ -424,7 +436,7 @@ fn session_row(app: &mut App, ui: &mut egui::Ui, s: &relay_store::Session) {
         }
         ui.separator();
         if ui
-            .button(RichText::new("Delete session").color(BRICK))
+            .button(RichText::new("Delete session").color(BRICK()))
             .clicked()
         {
             arm(&mut app.ui_state.armed, target);
@@ -461,7 +473,7 @@ fn paint_ticks(painter: &egui::Painter, right: egui::Pos2, n: usize) {
         let x0 = right.x - w - i as f32;
         painter.line_segment(
             [egui::pos2(x0, y), egui::pos2(x0 + w, y)],
-            Stroke::new(1.5, MUTED),
+            Stroke::new(1.5, MUTED()),
         );
     }
     if n > MAX_TICKS {
@@ -470,7 +482,7 @@ fn paint_ticks(painter: &egui::Painter, right: egui::Pos2, n: usize) {
             egui::Align2::RIGHT_CENTER,
             n.to_string(),
             egui::FontId::proportional(12.0),
-            MUTED,
+            MUTED(),
         );
     }
 }

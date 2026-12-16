@@ -60,9 +60,9 @@ pub const TERM_STYLES: [(&str, &str); 4] = [
 /// The first installed Nerd Font in `style`, if fontconfig finds one. fc-match
 /// always answers with something, so the file name must say it is a Nerd Font.
 fn nerd_font(style: &str) -> Option<String> {
-    NERD_FONTS.iter().find_map(|f| {
-        fc_match(&format!("{f}:style={style}")).filter(|p| p.contains("NerdFont"))
-    })
+    NERD_FONTS
+        .iter()
+        .find_map(|f| fc_match(&format!("{f}:style={style}")).filter(|p| p.contains("NerdFont")))
 }
 
 /// Adds the four terminal families: a Nerd Font face first when installed,

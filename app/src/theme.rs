@@ -6,22 +6,176 @@ use eframe::egui::{
 };
 use std::sync::Arc;
 
+/// Every color token of one theme. See DESIGN.md for the reasoning.
+pub struct Palette {
+    pub canvas: Color32,
+    pub surface: Color32,
+    pub raised: Color32,
+    pub selected: Color32,
+    pub sunken: Color32,
+    pub line: Color32,
+    pub line_field: Color32,
+    pub text: Color32,
+    pub text_2: Color32,
+    pub muted: Color32,
+    pub baton: Color32,
+    /// Baton color for text: tuned so small labels keep their contrast.
+    pub baton_text: Color32,
+    pub done: Color32,
+    pub brick: Color32,
+    /// Background of selected text and tabs.
+    pub selection: Color32,
+    /// Background of the terminal's current search match.
+    pub found: Color32,
+    /// The terminal's 16 ANSI colors.
+    pub ansi: [Color32; 16],
+}
+
+const fn rgb(hex: u32) -> Color32 {
+    Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
+}
+
+pub const DARK: Palette = Palette {
+    canvas: rgb(0x121418),
+    surface: rgb(0x16191e),
+    raised: rgb(0x1c1f26),
+    selected: rgb(0x232730),
+    sunken: rgb(0x0e1013),
+    line: rgb(0x262a32),
+    line_field: rgb(0x6b7280),
+    text: rgb(0xe7e9ee),
+    text_2: rgb(0xc9cdd5),
+    muted: rgb(0x9ba2ae),
+    baton: rgb(0xff6a3d),
+    baton_text: rgb(0xff7a4d),
+    done: rgb(0x4fb57a),
+    brick: rgb(0xf07a6e),
+    selection: rgb(0x3a4660),
+    found: rgb(0x7a341f),
+    ansi: [
+        rgb(0x262a32),
+        rgb(0xf06a5a),
+        rgb(0x4fb57a),
+        rgb(0xe5b45a),
+        rgb(0x6aa3e8),
+        rgb(0xc08ce0),
+        rgb(0x4fb8c0),
+        rgb(0xc9cdd5),
+        rgb(0x7d8492),
+        rgb(0xff8a75),
+        rgb(0x74d098),
+        rgb(0xf2cb7c),
+        rgb(0x8fbcf5),
+        rgb(0xd4abef),
+        rgb(0x7ad3d9),
+        rgb(0xe7e9ee),
+    ],
+};
+
+/// Light theme: same roles, every text color >= 4.5:1 on its surface.
+pub const LIGHT: Palette = Palette {
+    canvas: rgb(0xf4f5f7),
+    surface: rgb(0xeceef2),
+    raised: rgb(0xffffff),
+    selected: rgb(0xe2e5eb),
+    sunken: rgb(0xfbfbfc),
+    line: rgb(0xd5d9e0),
+    line_field: rgb(0x80879a),
+    text: rgb(0x1a1d23),
+    text_2: rgb(0x3a404a),
+    muted: rgb(0x5b6270),
+    baton: rgb(0xc8401a),
+    baton_text: rgb(0xb83a16),
+    done: rgb(0x1e7444),
+    brick: rgb(0xb42318),
+    selection: rgb(0xc9d6ee),
+    found: rgb(0xf6c7b4),
+    ansi: [
+        rgb(0x1a1d23),
+        rgb(0xb42318),
+        rgb(0x1e7444),
+        rgb(0x8a5a00),
+        rgb(0x1f5fbf),
+        rgb(0x7b3fb0),
+        rgb(0x0e6e78),
+        rgb(0x5b6270),
+        rgb(0x6b7280),
+        rgb(0xc8401a),
+        rgb(0x277a4c),
+        rgb(0x946000),
+        rgb(0x2f6fd0),
+        rgb(0x8e4fc4),
+        rgb(0x167f8a),
+        rgb(0x1a1d23),
+    ],
+};
+
+static LIGHT_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The active palette.
+pub fn palette() -> &'static Palette {
+    if is_light() { &LIGHT } else { &DARK }
+}
+
+pub fn is_light() -> bool {
+    LIGHT_ON.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Switches theme and restyles egui to match.
+pub fn set_light(ctx: &egui::Context, on: bool) {
+    LIGHT_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+    apply_style(ctx);
+}
+
 // Graphite with one accent: the vermilion baton marks what is running or next.
-pub const CANVAS: Color32 = Color32::from_rgb(0x12, 0x14, 0x18);
-pub const SURFACE: Color32 = Color32::from_rgb(0x16, 0x19, 0x1e);
-pub const RAISED: Color32 = Color32::from_rgb(0x1c, 0x1f, 0x26);
-pub const SELECTED: Color32 = Color32::from_rgb(0x23, 0x27, 0x30);
-pub const SUNKEN: Color32 = Color32::from_rgb(0x0e, 0x10, 0x13);
-pub const LINE: Color32 = Color32::from_rgb(0x26, 0x2a, 0x32);
-pub const LINE_FIELD: Color32 = Color32::from_rgb(0x6b, 0x72, 0x80);
-pub const TEXT: Color32 = Color32::from_rgb(0xe7, 0xe9, 0xee);
-pub const TEXT_2: Color32 = Color32::from_rgb(0xc9, 0xcd, 0xd5);
-pub const MUTED: Color32 = Color32::from_rgb(0x9b, 0xa2, 0xae);
-pub const BATON: Color32 = Color32::from_rgb(0xff, 0x6a, 0x3d);
-/// Baton color for text: a step lighter so small labels keep their contrast.
-pub const BATON_TEXT: Color32 = Color32::from_rgb(0xff, 0x7a, 0x4d);
-pub const DONE: Color32 = Color32::from_rgb(0x4f, 0xb5, 0x7a);
-pub const BRICK: Color32 = Color32::from_rgb(0xf0, 0x7a, 0x6e);
+// Each token reads the active palette, so the light theme switches at once.
+#[allow(non_snake_case, reason = "tokens keep their constant-style names")]
+mod tokens {
+    use super::{Color32, palette};
+    pub fn CANVAS() -> Color32 {
+        palette().canvas
+    }
+    pub fn SURFACE() -> Color32 {
+        palette().surface
+    }
+    pub fn RAISED() -> Color32 {
+        palette().raised
+    }
+    pub fn SELECTED() -> Color32 {
+        palette().selected
+    }
+    pub fn SUNKEN() -> Color32 {
+        palette().sunken
+    }
+    pub fn LINE() -> Color32 {
+        palette().line
+    }
+    pub fn LINE_FIELD() -> Color32 {
+        palette().line_field
+    }
+    pub fn TEXT() -> Color32 {
+        palette().text
+    }
+    pub fn TEXT_2() -> Color32 {
+        palette().text_2
+    }
+    pub fn MUTED() -> Color32 {
+        palette().muted
+    }
+    pub fn BATON() -> Color32 {
+        palette().baton
+    }
+    pub fn BATON_TEXT() -> Color32 {
+        palette().baton_text
+    }
+    pub fn DONE() -> Color32 {
+        palette().done
+    }
+    pub fn BRICK() -> Color32 {
+        palette().brick
+    }
+}
+pub use tokens::*;
 
 pub const R_CONTROL: u8 = 6;
 pub const R_CARD: u8 = 8;
@@ -81,8 +235,18 @@ fn install_fonts(ctx: &egui::Context) {
 
 pub fn install(ctx: &egui::Context) {
     install_fonts(ctx);
-    ctx.set_theme(egui::Theme::Dark);
-    ctx.style_mut_of(egui::Theme::Dark, |s| {
+    apply_style(ctx);
+}
+
+/// Styles egui from the active palette.
+fn apply_style(ctx: &egui::Context) {
+    let theme = if is_light() {
+        egui::Theme::Light
+    } else {
+        egui::Theme::Dark
+    };
+    ctx.set_theme(theme);
+    ctx.style_mut_of(theme, |s| {
         s.text_styles = [
             (TextStyle::Small, FontId::proportional(12.0)),
             (TextStyle::Body, FontId::proportional(14.0)),
@@ -99,45 +263,45 @@ pub fn install(ctx: &egui::Context) {
         sp.menu_margin = Margin::same(6);
 
         let v = &mut s.visuals;
-        v.dark_mode = true;
+        v.dark_mode = !is_light();
         v.override_text_color = None;
-        v.panel_fill = SURFACE;
-        v.window_fill = RAISED;
-        v.extreme_bg_color = SUNKEN;
-        v.faint_bg_color = RAISED;
-        v.window_stroke = Stroke::new(1.0, LINE);
+        v.panel_fill = SURFACE();
+        v.window_fill = RAISED();
+        v.extreme_bg_color = SUNKEN();
+        v.faint_bg_color = RAISED();
+        v.window_stroke = Stroke::new(1.0, LINE());
         v.window_corner_radius = CornerRadius::same(R_CARD);
         v.menu_corner_radius = CornerRadius::same(R_CARD);
         // Selected tabs and text sit on slate: the baton stays for running work.
-        v.selection.bg_fill = Color32::from_rgb(0x3a, 0x46, 0x60);
-        v.selection.stroke = Stroke::new(1.0, TEXT);
-        v.hyperlink_color = BATON;
-        v.warn_fg_color = BATON;
-        v.error_fg_color = BRICK;
-        v.text_cursor.stroke = Stroke::new(2.0, BATON);
+        v.selection.bg_fill = palette().selection;
+        v.selection.stroke = Stroke::new(1.0, TEXT());
+        v.hyperlink_color = BATON();
+        v.warn_fg_color = BATON();
+        v.error_fg_color = BRICK();
+        v.text_cursor.stroke = Stroke::new(2.0, BATON());
 
         let w = &mut v.widgets;
         let cr = CornerRadius::same(R_CONTROL);
-        w.noninteractive.bg_fill = SURFACE;
-        w.noninteractive.weak_bg_fill = SURFACE;
-        w.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
-        w.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+        w.noninteractive.bg_fill = SURFACE();
+        w.noninteractive.weak_bg_fill = SURFACE();
+        w.noninteractive.bg_stroke = Stroke::new(1.0, LINE());
+        w.noninteractive.fg_stroke = Stroke::new(1.0, TEXT());
         w.noninteractive.corner_radius = cr;
-        w.inactive.bg_fill = RAISED;
-        w.inactive.weak_bg_fill = RAISED;
+        w.inactive.bg_fill = RAISED();
+        w.inactive.weak_bg_fill = RAISED();
         w.inactive.bg_stroke = Stroke::NONE;
-        w.inactive.fg_stroke = Stroke::new(1.0, TEXT_2);
+        w.inactive.fg_stroke = Stroke::new(1.0, TEXT_2());
         w.inactive.corner_radius = cr;
-        w.hovered.bg_fill = SELECTED;
-        w.hovered.weak_bg_fill = SELECTED;
-        w.hovered.bg_stroke = Stroke::new(1.0, LINE_FIELD);
-        w.hovered.fg_stroke = Stroke::new(1.0, TEXT);
+        w.hovered.bg_fill = SELECTED();
+        w.hovered.weak_bg_fill = SELECTED();
+        w.hovered.bg_stroke = Stroke::new(1.0, LINE_FIELD());
+        w.hovered.fg_stroke = Stroke::new(1.0, TEXT());
         w.hovered.corner_radius = cr;
         w.hovered.expansion = 0.0;
-        w.active.bg_fill = Color32::from_rgb(0x2c, 0x31, 0x3b);
-        w.active.weak_bg_fill = Color32::from_rgb(0x2c, 0x31, 0x3b);
-        w.active.bg_stroke = Stroke::new(1.0, BATON);
-        w.active.fg_stroke = Stroke::new(1.0, TEXT);
+        w.active.bg_fill = LINE();
+        w.active.weak_bg_fill = LINE();
+        w.active.bg_stroke = Stroke::new(1.0, BATON());
+        w.active.fg_stroke = Stroke::new(1.0, TEXT());
         w.active.corner_radius = cr;
         w.active.expansion = 0.0;
         w.open = w.active;
@@ -146,8 +310,8 @@ pub fn install(ctx: &egui::Context) {
 
 /// A primary (amber) button: the one accent action of a view.
 pub fn primary_button(text: &str) -> egui::Button<'static> {
-    egui::Button::new(egui::RichText::new(text).color(CANVAS).font(title(14.0)))
-        .fill(BATON)
+    egui::Button::new(egui::RichText::new(text).color(CANVAS()).font(title(14.0)))
+        .fill(BATON())
         .corner_radius(R_CONTROL)
 }
 
@@ -157,11 +321,11 @@ pub fn paint_stack(painter: &egui::Painter, center: egui::Pos2, w: f32) {
     for i in 0..3 {
         let o = (2 - i) as f32 * 7.0;
         let r = egui::Rect::from_center_size(center + egui::vec2(o, -o), egui::vec2(w, h));
-        painter.rect_filled(r, R_CARD, SURFACE);
+        painter.rect_filled(r, R_CARD, SURFACE());
         let stroke = if i == 2 {
-            Stroke::new(1.5, LINE_FIELD)
+            Stroke::new(1.5, LINE_FIELD())
         } else {
-            Stroke::new(1.0, LINE)
+            Stroke::new(1.0, LINE())
         };
         painter.rect_stroke(r, R_CARD, stroke, egui::StrokeKind::Inside);
     }
@@ -174,7 +338,7 @@ pub fn empty_state(ui: &mut egui::Ui, line: &str) {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(96.0, 72.0), egui::Sense::hover());
         paint_stack(ui.painter(), rect.center(), 64.0);
         ui.add_space(8.0);
-        ui.label(egui::RichText::new(line).color(MUTED));
+        ui.label(egui::RichText::new(line).color(MUTED()));
         ui.add_space(24.0);
     });
 }
@@ -185,14 +349,14 @@ pub fn paint_baton(ui: &mut egui::Ui, size: f32) {
     let c = rect.center();
     let d = egui::vec2(30f32.to_radians().cos(), -30f32.to_radians().sin()) * size * 0.34;
     ui.painter()
-        .line_segment([c - d, c + d], Stroke::new(size * 0.2, BATON));
+        .line_segment([c - d, c + d], Stroke::new(size * 0.2, BATON()));
 }
 
 /// Agent state: a dot and a word inside an outlined pill, so the state never
 /// depends on color alone.
 pub fn status_pill(ui: &mut egui::Ui, text: &str, dot: Color32) {
     egui::Frame::new()
-        .stroke(Stroke::new(1.0, LINE_FIELD))
+        .stroke(Stroke::new(1.0, LINE_FIELD()))
         .corner_radius(R_CONTROL)
         .inner_margin(Margin::symmetric(10, 4))
         .show(ui, |ui| {
@@ -201,12 +365,12 @@ pub fn status_pill(ui: &mut egui::Ui, text: &str, dot: Color32) {
                 // so the dot still leads.
                 let rtl = ui.layout().prefer_right_to_left();
                 if rtl {
-                    ui.label(egui::RichText::new(text).small().color(TEXT_2));
+                    ui.label(egui::RichText::new(text).small().color(TEXT_2()));
                 }
                 let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
                 ui.painter().circle_filled(r.center(), 4.0, dot);
                 if !rtl {
-                    ui.label(egui::RichText::new(text).small().color(TEXT_2));
+                    ui.label(egui::RichText::new(text).small().color(TEXT_2()));
                 }
             });
         });
@@ -227,7 +391,7 @@ pub fn window_icon(size: u32) -> egui::IconData {
             let r = n * 0.078;
             let du = (u.abs() - (half - r)).max(0.0);
             let inside = du * du + v * v <= r * r;
-            let [cr, cg, cb, _] = if inside { BATON } else { CANVAS }.to_array();
+            let [cr, cg, cb, _] = if inside { BATON() } else { CANVAS() }.to_array();
             rgba.extend([cr, cg, cb, 255]);
         }
     }

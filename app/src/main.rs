@@ -12,9 +12,9 @@ mod theme;
 mod ui_tests;
 
 use eframe::egui;
-use session::{Incoming, SessionEvent};
 use relay_core::engine::{Action, Engine};
 use relay_store::Store;
+use session::{Incoming, SessionEvent};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -27,6 +27,8 @@ const LAST_SESSION: &str = "last_session";
 const OPEN_SESSIONS: &str = "open_sessions";
 /// "1" when sessions that were running at exit relaunch on start.
 pub(crate) const REOPEN: &str = "reopen_sessions";
+/// "light" or "dark".
+pub(crate) const THEME: &str = "theme";
 const HOOK_FLAG_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A session whose terminal is running.
@@ -246,7 +248,12 @@ impl App {
             return;
         }
         let last = self.selected;
-        let ids = self.store.setting(OPEN_SESSIONS).ok().flatten().unwrap_or_default();
+        let ids = self
+            .store
+            .setting(OPEN_SESSIONS)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         for id in ids.split(',').filter_map(|v| v.parse::<i64>().ok()) {
             if matches!(self.store.session(id), Ok(Some(_))) {
                 self.open_session(ctx, id);
@@ -370,15 +377,19 @@ impl App {
         ui.horizontal(|ui| {
             ui.set_height(40.0);
             theme::paint_baton(ui, 22.0);
-            ui.label(RichText::new("Relay").font(theme::title(15.0)).color(TEXT));
+            ui.label(
+                RichText::new("Relay")
+                    .font(theme::title(15.0))
+                    .color(TEXT()),
+            );
             ui.add_space(12.0);
             let Some(sid) = self.selected else { return };
             if let Some((p, f, s)) = self.breadcrumb(sid) {
-                ui.label(RichText::new(p).color(TEXT_2));
-                ui.label(RichText::new("/").color(MUTED));
-                ui.label(RichText::new(f).monospace().color(TEXT_2));
-                ui.label(RichText::new("/").color(MUTED));
-                ui.label(RichText::new(s).color(TEXT));
+                ui.label(RichText::new(p).color(TEXT_2()));
+                ui.label(RichText::new("/").color(MUTED()));
+                ui.label(RichText::new(f).monospace().color(TEXT_2()));
+                ui.label(RichText::new("/").color(MUTED()));
+                ui.label(RichText::new(s).color(TEXT()));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let live = self.is_live(sid);
@@ -386,9 +397,9 @@ impl App {
                 let busy = board.is_busy();
                 let legs = board.goals().iter().map(|g| g.status).collect::<Vec<_>>();
                 let (text, color) = match (live, busy) {
-                    (false, _) => ("Stopped", theme::LINE_FIELD),
-                    (true, true) => ("Agent working", theme::BATON),
-                    (true, false) => ("Idle", theme::DONE),
+                    (false, _) => ("Stopped", theme::LINE_FIELD()),
+                    (true, true) => ("Agent working", theme::BATON()),
+                    (true, false) => ("Idle", theme::DONE()),
                 };
                 theme::status_pill(ui, text, color);
                 ui.add_space(8.0);
@@ -400,11 +411,11 @@ impl App {
     fn error_banner(&mut self, ui: &mut egui::Ui) {
         let Some(e) = self.error.clone() else { return };
         egui::Frame::new()
-            .fill(theme::RAISED)
+            .fill(theme::RAISED())
             .inner_margin(egui::Margin::symmetric(12, 6))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(format!("Error: {e}")).color(theme::BRICK));
+                    ui.label(egui::RichText::new(format!("Error: {e}")).color(theme::BRICK()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("Dismiss").clicked() {
                             self.error = None;
@@ -478,19 +489,22 @@ impl App {
                     .breadcrumb(id)
                     .map(|(_, f, s)| format!("{f} · {s}"))
                     .unwrap_or_default();
-                let short: String = name.split(" · ").last().unwrap_or("").chars().take(2).collect();
+                let short: String = name
+                    .split(" · ")
+                    .last()
+                    .unwrap_or("")
+                    .chars()
+                    .take(2)
+                    .collect();
                 let selected = self.selected == Some(id);
                 let r = ui
-                    .add(
-                        egui::Button::selectable(selected, short)
-                            .min_size(egui::vec2(36.0, 36.0)),
-                    )
+                    .add(egui::Button::selectable(selected, short).min_size(egui::vec2(36.0, 36.0)))
                     .on_hover_text(format!("{name} (Ctrl+{})", n + 1));
                 if selected {
                     let rr = r.rect;
                     ui.painter().line_segment(
                         [rr.left_top(), rr.left_bottom()],
-                        egui::Stroke::new(3.0, theme::BATON),
+                        egui::Stroke::new(3.0, theme::BATON()),
                     );
                 }
                 if r.clicked() {
@@ -520,9 +534,9 @@ impl App {
                     .unwrap_or_default();
                 let selected = self.selected == Some(id);
                 let text = egui::RichText::new(name).color(if selected {
-                    theme::TEXT
+                    theme::TEXT()
                 } else {
-                    theme::TEXT_2
+                    theme::TEXT_2()
                 });
                 let r = ui.add(egui::Button::selectable(selected, text));
                 if selected {
@@ -532,7 +546,7 @@ impl App {
                             egui::pos2(rr.left(), rr.bottom()),
                             egui::pos2(rr.right(), rr.bottom()),
                         ],
-                        egui::Stroke::new(2.0, theme::BATON),
+                        egui::Stroke::new(2.0, theme::BATON()),
                     );
                 }
                 if r.clicked() {
@@ -585,7 +599,7 @@ impl eframe::App for App {
         self.shortcuts(ui);
         self.drain_events();
         let bar = egui::Frame::new()
-            .fill(theme::CANVAS)
+            .fill(theme::CANVAS())
             .inner_margin(egui::Margin::symmetric(12, 2));
         egui::Panel::top("top")
             .frame(bar)
@@ -596,7 +610,7 @@ impl eframe::App for App {
                 .show(ui, |ui| self.error_banner(ui));
         }
         let side = egui::Frame::new()
-            .fill(theme::SURFACE)
+            .fill(theme::SURFACE())
             .inner_margin(egui::Margin::symmetric(10, 4));
         // Side panels scale with the window so the terminal keeps most of it.
         let w = ui.available_width();
@@ -627,13 +641,13 @@ impl eframe::App for App {
                 .show(ui, |ui| board::show(self, ui));
         }
         egui::CentralPanel::no_frame()
-            .frame(egui::Frame::new().fill(theme::CANVAS))
+            .frame(egui::Frame::new().fill(theme::CANVAS()))
             .show(ui, |ui| {
                 if !self.live.is_empty() {
                     egui::Panel::top("tabs")
                         .frame(
                             egui::Frame::new()
-                                .fill(theme::CANVAS)
+                                .fill(theme::CANVAS())
                                 .inner_margin(egui::Margin::symmetric(0, 4)),
                         )
                         .show(ui, |ui| self.tabs(ui));
@@ -641,7 +655,7 @@ impl eframe::App for App {
                 egui::CentralPanel::no_frame()
                     .frame(
                         egui::Frame::new()
-                            .fill(theme::SUNKEN)
+                            .fill(theme::SUNKEN())
                             .inner_margin(egui::Margin::same(8)),
                     )
                     .show(ui, |ui| self.center(ui));
@@ -667,9 +681,9 @@ fn leg_progress(ui: &mut egui::Ui, legs: &[relay_core::engine::GoalStatus]) {
     // Laid out right to left, so the last leg is drawn first.
     for st in legs.iter().rev() {
         let color = match st {
-            GoalStatus::Done => theme::DONE,
-            GoalStatus::Doing => theme::BATON,
-            GoalStatus::Queued => theme::LINE_FIELD,
+            GoalStatus::Done => theme::DONE(),
+            GoalStatus::Doing => theme::BATON(),
+            GoalStatus::Queued => theme::LINE_FIELD(),
         };
         let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 6.0), egui::Sense::hover());
         ui.painter().rect_filled(r, 3.0, color);
@@ -680,7 +694,7 @@ fn leg_progress(ui: &mut egui::Ui, legs: &[relay_core::engine::GoalStatus]) {
     ui.label(
         egui::RichText::new(format!("Leg {current} of {}", legs.len()))
             .small()
-            .color(theme::MUTED),
+            .color(theme::MUTED()),
     );
 }
 
@@ -709,6 +723,9 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             theme::install(&cc.egui_ctx);
+            if store.setting(THEME).ok().flatten().as_deref() == Some("light") {
+                theme::set_light(&cc.egui_ctx, true);
+            }
             let mut app = App::new(store);
             app.reopen(&cc.egui_ctx);
             Ok(Box::new(app))
