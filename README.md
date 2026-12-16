@@ -1,70 +1,109 @@
-# relay
+# Relay
 
 A desktop ADE (Agentic Development Environment) written entirely in Rust, UI
 included, built around **goal stacking**: you queue goals for a Claude Code
-session and relay feeds them one at a time with `/goal`, moving each card through
-a Queue / Doing / Done board.
+session and Relay hands them over one leg at a time with `/goal`, like runners
+passing a baton.
 
 ## Why
 
 When several requests are stacked inside Claude Code, some stay pending or get
-forgotten. relay keeps the queue outside Claude, knows which terminal each goal
+forgotten. Relay keeps the queue outside Claude, knows which terminal each goal
 belongs to, sends the next goal only when the previous one is met, and sends
 `/goal clear` after the last one so the session never waits forever.
 
 ## Features
 
-- **Projects > paths > sessions**, saved in SQLite (`$XDG_DATA_HOME/relay/relay.db`).
-  Projects can be reordered. Nothing launches at startup: a session starts when
-  you click it (`claude --resume <id>` when it has history).
-- **Real terminals** (alacritty_terminal + egui), Claude sessions or plain shells.
-- **Goal board** per session:
-  - Enter stacks a goal; *Run queue* sends queued goals one after another.
-  - Reorder queued cards, delete with a two-click confirmation, or *Send now*.
-  - Done cards show Claude's closing message and the `/goal` evaluator's reason.
-- **Send now** (Ctrl+Enter) for complements: if a Bash tool is running it is sent
-  to the background first (Ctrl+B), then the turn is interrupted (Esc) and the
-  message is typed. The current goal keeps running.
+- **Projects > folders > sessions**, saved in SQLite
+  (`$XDG_DATA_HOME/relay/relay.db`). "New project" asks for a folder and a
+  name and creates a first Claude session. Nothing launches at startup unless
+  "Reopen sessions on start" is on: a session starts when you click it.
+- **Stack from Claude's own prompt.** A bundled `UserPromptSubmit` hook moves
+  anything typed while Claude is busy, or any line starting with `>>`, into
+  Relay's queue. Slash commands always pass. Stacking turns *Auto-pass* on.
+- **The relay track** per session: numbered legs, running → next → queued →
+  finished. Drag to reorder, double-click to edit, *Pass now* to run a leg at
+  once, *Run again* on a finished one, two-step delete. Finished legs show how
+  long they took and Claude's closing message.
+- **Pass now** interrupts politely: a running Bash tool is sent to the
+  background (Ctrl+B), the turn is interrupted (Esc), then the leg is sent.
+- **A real terminal** (alacritty_terminal in egui): Nerd Font icons for prompt
+  themes such as Oh My Posh, powerline separators drawn as exact shapes, bold,
+  italic, underline and strikeout, a palette tuned to the theme, mouse
+  selection and copy, Ctrl+click links and `file:line` paths, find in
+  scrollback.
+- **Desktop notifications** when a leg finishes while Relay is in the
+  background.
+
+## Keys
+
+| Keys | Action |
+|---|---|
+| Ctrl+1 … Ctrl+9 | Switch between running sessions |
+| Ctrl+Shift+Enter | Pass the next leg now |
+| Ctrl+Shift+B / Ctrl+Shift+G | Fold the sidebar / the relay panel |
+| Ctrl+= / Ctrl+- / Ctrl+0 | Terminal zoom (remembered per session) |
+| Ctrl+Shift+F | Find in the terminal's scrollback |
+| Ctrl+click | Open the link or path under the pointer |
+| Ctrl+C | Copy the selection; without one, interrupt the program |
 
 ## How completion is detected
 
-No second agent and no hooks are needed. relay launches Claude with a known
-`--session-id` and tails its transcript
-(`~/.claude/projects/*/<id>.jsonl`):
+No second agent is needed. Relay launches Claude with a known `--session-id`
+and tails its transcript (`~/.claude/projects/*/<id>.jsonl`):
 
-- `goal_status` attachment with `met: true` and a matching condition: the goal is done.
-- `stop_hook_summary`: the turn ended, the next goal may be sent.
+- `goal_status` attachment with `met: true` and a matching condition: the leg is done.
+- `stop_hook_summary`: the turn ended, the next leg may be sent.
 - `[Request interrupted by user]`: the agent is idle again.
 
 The `Stop` hook is not enough on its own: it fires per turn, and the `/goal`
 evaluator writes its verdict about two seconds after it.
 
-Only goals that relay sent move cards; a `/goal` typed by hand in the terminal is
-left alone. After a restart, *Run queue* is off and a goal that was running goes
-back to the head of the queue.
+A `/goal` typed by hand while Claude is busy is applied by Claude at once and
+replaces the running goal; the hook never sees it. To queue, type the text
+without `/goal`.
 
-## Plugin
+## Install
 
-`plugin/stacking` is a Claude Code plugin with the `goal-stacking` skill, which
-tells Claude how to close a goal so its card gets a useful summary.
-
-## Build
+Arch Linux, from a checkout:
 
 ```sh
-cargo run --release -p relay
-cargo test
+cd packaging && makepkg -si
 ```
 
-Linux (Wayland or X11). Uses `fc-match` when present to add symbol fonts.
+Elsewhere, build it and copy `packaging/relay.desktop` and
+`packaging/relay.svg` to your applications and icons folders:
+
+```sh
+cargo build --release -p relay   # target/release/relay
+```
+
+Pushing a `v*` tag runs `.github/workflows/release.yml`, which tests, builds
+and attaches a Linux tarball to a GitHub release.
+
+Optional: a Nerd Font (for prompt icons), `libnotify` (notifications) and
+`xdg-utils` (links).
+
+## Develop
+
+```sh
+cargo run -p relay
+cargo test
+cargo test -- --ignored   # renders screenshots to target/, real-Claude tests
+```
+
+Linux (Wayland or X11). `fc-match` finds symbol and Nerd Fonts when present.
 
 ## Design
 
-The visual language (warm workbench, one amber accent, goals as a pile of
-index cards) is documented in [DESIGN.md](DESIGN.md); tokens live in
-`app/src/theme.rs`. Fonts are bundled Noto (SIL OFL 1.1, `app/assets/fonts`).
+The visual language (a relay track at night: graphite, one vermilion baton) is
+documented in [DESIGN.md](DESIGN.md); tokens live in `app/src/theme.rs`. Fonts
+are bundled Noto (SIL OFL 1.1, `app/assets/fonts`).
 
 ## Layout
 
-- `crates/relay-core`: transcript parser and goal queue engine (pure, tested).
+- `crates/relay-core`: transcript parser and leg queue engine (pure, tested).
 - `crates/relay-store`: SQLite persistence.
-- `app`: the egui app (terminal widget, sidebar, board).
+- `app`: the egui app (terminal widget, sidebar, relay track, hook).
+- `plugin/stacking`: the Claude Code plugin bundled into the binary.
+- `packaging`: desktop entry, icon and PKGBUILD.

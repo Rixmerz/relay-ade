@@ -1,0 +1,28 @@
+# Builds Relay from a local checkout: run `makepkg -si` inside packaging/.
+pkgname=relay-ade
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Desktop ADE that queues goals for Claude Code and runs them one at a time"
+arch=('x86_64' 'aarch64')
+url="https://github.com/Rixmerz/relay-ade"
+license=('MIT')
+depends=('fontconfig' 'libxkbcommon' 'wayland')
+optdepends=('ttf-jetbrains-mono-nerd: icons for prompt themes such as Oh My Posh'
+            'libnotify: desktop notifications when a leg finishes'
+            'xdg-utils: open links from the terminal')
+makedepends=('cargo')
+# makepkg's LTO flags break the bundled SQLite at link time.
+options=('!lto')
+
+build() {
+  cd "$startdir/.."
+  cargo build --release --locked -p relay
+}
+
+package() {
+  cd "$startdir/.."
+  install -Dm755 target/release/relay "$pkgdir/usr/bin/relay"
+  install -Dm644 packaging/relay.desktop "$pkgdir/usr/share/applications/relay.desktop"
+  install -Dm644 packaging/relay.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/relay.svg"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

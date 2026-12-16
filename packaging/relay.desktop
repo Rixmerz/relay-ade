@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Relay
+GenericName=Agentic development environment
+Comment=Queue goals for Claude Code and run them one leg at a time
+Exec=relay
+Icon=relay
+Terminal=false
+Categories=Development;IDE;
+StartupWMClass=relay

@@ -1,0 +1,31 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: System libraries
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libgtk-3-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test
+        run: cargo test --locked
+      - name: Build
+        run: cargo build --release --locked -p relay
+      - name: Package
+        run: |
+          dir=relay-${GITHUB_REF_NAME}-x86_64-linux
+          mkdir "$dir"
+          cp target/release/relay packaging/relay.desktop packaging/relay.svg LICENSE README.md "$dir"/
+          tar czf "$dir.tar.gz" "$dir"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" relay-*.tar.gz --generate-notes

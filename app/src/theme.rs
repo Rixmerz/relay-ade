@@ -211,3 +211,29 @@ pub fn status_pill(ui: &mut egui::Ui, text: &str, dot: Color32) {
             });
         });
 }
+
+/// The window icon, drawn in code so no image file ships: the baton on a
+/// graphite tile, as in packaging/relay.svg.
+pub fn window_icon(size: u32) -> egui::IconData {
+    let n = size as f32;
+    let (sin, cos) = (30f32.to_radians().sin(), 30f32.to_radians().cos());
+    let mut rgba = Vec::with_capacity((size * size * 4) as usize);
+    for y in 0..size {
+        for x in 0..size {
+            // Rotate into the baton's frame: a capsule along the x axis.
+            let (dx, dy) = (x as f32 + 0.5 - n / 2.0, y as f32 + 0.5 - n / 2.0);
+            let (u, v) = (dx * cos - dy * sin, dx * sin + dy * cos);
+            let half = n * 0.34;
+            let r = n * 0.078;
+            let du = (u.abs() - (half - r)).max(0.0);
+            let inside = du * du + v * v <= r * r;
+            let [cr, cg, cb, _] = if inside { BATON } else { CANVAS }.to_array();
+            rgba.extend([cr, cg, cb, 255]);
+        }
+    }
+    egui::IconData {
+        rgba,
+        width: size,
+        height: size,
+    }
+}

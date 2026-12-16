@@ -699,7 +699,9 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1400.0, 860.0])
-            .with_title("relay"),
+            .with_title("Relay")
+            .with_app_id("relay")
+            .with_icon(std::sync::Arc::new(theme::window_icon(64))),
         ..Default::default()
     };
     eframe::run_native(
