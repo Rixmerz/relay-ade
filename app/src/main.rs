@@ -236,7 +236,14 @@ impl App {
                     if let Some(l) = self.live.get(&session_id) {
                         l.terminal.writer().write(&[0x15]);
                     }
-                    self.board(session_id).add_goal(&text)
+                    // Stacking from Claude's prompt means "run this next":
+                    // the baton passes on its own, no switch to remember.
+                    let board = self.board(session_id);
+                    let mut actions = board.add_goal(&text);
+                    if !board.autorun {
+                        actions.extend(board.set_autorun(true));
+                    }
+                    actions
                 }
             };
             self.apply(session_id, actions);

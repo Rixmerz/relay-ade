@@ -128,12 +128,16 @@ fn a_line_written_by_the_hook_becomes_a_card() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while queue(&mut h, sid).is_empty() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(50));
-        h.run();
+        // The stacked goal starts running, and its spinner never settles.
+        h.step();
     }
     stop.store(true, Ordering::Relaxed);
     let _ = std::fs::remove_file(&inbox);
     assert_eq!(queue(&mut h, sid), ["write the README"]);
+    h.step();
     h.get_by_label("write the README");
+    // A goal stacked from Claude's prompt turns auto-pass on by itself.
+    assert!(h.state_mut().board(sid).autorun);
 }
 
 #[test]
