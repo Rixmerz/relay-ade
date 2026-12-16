@@ -309,7 +309,7 @@ impl Terminal {
                                     .small()
                                     .color(crate::theme::MUTED()),
                             );
-                            close = ui.small_button("✕").on_hover_text("Close (Esc)").clicked()
+                            close = ui.small_button("×").on_hover_text("Close (Esc)").clicked()
                                 || ui.input(|i| i.key_pressed(Key::Escape));
                         });
                     });

@@ -274,7 +274,8 @@ fn run_gate(cmd: &str, via_hk_verify: bool, dir: &Path, limit: Duration) -> (Opt
             Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(300)),
             _ => {
                 let _ = Command::new("kill")
-                    .args(["-KILL", &format!("-{}", child.id())])
+                    // `--` so the negative pid (the group) is not read as an option.
+                    .args(["-s", "KILL", "--", &format!("-{}", child.id())])
                     .status();
                 let _ = child.kill();
                 let _ = child.wait();
@@ -549,7 +550,7 @@ fn station(ui: &mut egui::Ui, st: &mut ViewState, s: &Station, act: &mut Option<
             }
             for l in s.legs {
                 let (mark, color) = match l.goal.status {
-                    GoalStatus::Done => ("✓", TEXT_2()),
+                    GoalStatus::Done => ("✔", TEXT_2()),
                     GoalStatus::Doing => ("▶", TEXT()),
                     GoalStatus::Queued => ("·", TEXT()),
                 };

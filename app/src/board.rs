@@ -770,7 +770,7 @@ fn checkpoint_card(
         ui.add_space(RAIL);
         let r = ui
             .label(
-                RichText::new("⏸ Stop here for review")
+                RichText::new("‖ Stop here for review")
                     .small()
                     .color(BATON_TEXT()),
             )
@@ -926,7 +926,7 @@ fn plain(s: &str) -> String {
 fn done_card(ui: &mut egui::Ui, g: &Goal, action: &mut Option<CardAction>) {
     if g.checkpoint {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("⏸ Stopped for review").small().color(MUTED()));
+            ui.label(RichText::new("‖ Stopped for review").small().color(MUTED()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("✕").on_hover_text("Remove").clicked() {
                     *action = Some(CardAction::Delete(g.id));

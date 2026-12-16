@@ -702,8 +702,39 @@ impl App {
                 }
                 ui.add_space(8.0);
                 leg_progress(ui, &legs);
+                ui.add_space(16.0);
+                self.view_switch(ui);
             });
         });
+    }
+
+    /// Terminal, Milestones or All sessions: the views of the center, always
+    /// in sight so none hides behind a shortcut. Laid out right to left.
+    fn view_switch(&mut self, ui: &mut egui::Ui) {
+        let current = if self.milestones_view.open {
+            1
+        } else if self.overview {
+            2
+        } else {
+            0
+        };
+        let views = [
+            (2, "All sessions", "Ctrl+Shift+O"),
+            (1, "Milestones", "Ctrl+Shift+M"),
+            (0, "Terminal", ""),
+        ];
+        for (id, label, key) in views {
+            let r = ui.selectable_label(current == id, label);
+            let r = if key.is_empty() {
+                r
+            } else {
+                r.on_hover_text(key)
+            };
+            if r.clicked() {
+                self.milestones_view.open = id == 1;
+                self.overview = id == 2;
+            }
+        }
     }
 
     fn error_banner(&mut self, ui: &mut egui::Ui) {
@@ -1098,7 +1129,7 @@ fn main() -> eframe::Result {
             .with_inner_size([1400.0, 860.0])
             .with_title("Relay")
             .with_app_id("relay")
-            .with_icon(std::sync::Arc::new(theme::window_icon(64))),
+            .with_icon(std::sync::Arc::new(theme::window_icon())),
         ..Default::default()
     };
     eframe::run_native(

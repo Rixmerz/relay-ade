@@ -844,7 +844,7 @@ fn a_checkpoint_in_the_queue_is_shown_and_removable() {
     let (mut app, sid) = app_with_goals(&["a"]);
     app.board(sid).add_checkpoint();
     let mut h = harness(app);
-    h.get_by_label("⏸ Stop here for review");
+    h.get_by_label("‖ Stop here for review");
     h.get_by_label("✕").click();
     h.run();
     assert_eq!(queue(&mut h, sid), ["a"]);
