@@ -206,6 +206,12 @@ impl Store {
         Ok(self.conn.last_insert_rowid())
     }
 
+    pub fn rename_project(&self, id: i64, name: &str) -> Result<()> {
+        self.conn
+            .execute("UPDATE projects SET name=?1 WHERE id=?2", params![name, id])?;
+        Ok(())
+    }
+
     pub fn projects(&self) -> Result<Vec<Project>> {
         let mut st = self
             .conn
