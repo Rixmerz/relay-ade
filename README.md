@@ -12,6 +12,56 @@ forgotten. Relay keeps the queue outside Claude, knows which terminal each goal
 belongs to, sends the next goal only when the previous one is met, and sends
 `/goal clear` after the last one so the session never waits forever.
 
+## The method: goal stacking with gates
+
+Relay is the visible part of a method for working with a coding agent without
+babysitting it. It rests on six rules.
+
+1. **Stack, don't interrupt.** A new idea while the agent works goes to the
+   queue, not into the running turn. Type it in Claude's prompt (it stacks on
+   its own while Claude is busy) or start the line with `>>`.
+2. **One leg, one verifiable goal.** Each leg is sent as `/goal <condition>`,
+   so Claude's own evaluator decides when it is met. Write legs as outcomes
+   you could check ("the login redirect returns to the page you came from"),
+   not as activities ("work on login").
+3. **Milestones follow the kind of project.** Legs are grouped into the usual
+   path for the folder: Spec → Core → Tests → Release for Rust, Sections →
+   Responsive → Performance → Publish for a Shopify theme, Outline → Draft →
+   Review → Export for a document, and so on. The path is a starting point;
+   rename, add or delete steps.
+4. **Gates check, they never block.** When a milestone's legs are all done,
+   its check runs in the background while the queue keeps moving. A failure
+   adds one fix leg at the end; after two it stops and asks you. A check that
+   cannot run is reported, not retried forever.
+5. **"Done" is defined outside the agent.** The agent does not grade its own
+   work: the project's tests and the rule files do.
+6. **The human decides at chosen points.** Review stops halt the queue where
+   you want to look; "Needs you" marks a session waiting on a permission or a
+   decision. Everything else runs on its own.
+
+### The triad
+
+The method works best with three pieces, each usable on its own:
+
+| Piece | Role |
+|---|---|
+| **Relay** (this repository) | Organises: projects, sessions, the queue of legs, milestones, gates. |
+| [**hook-n-hooks**](https://github.com/Rixmerz/hook-n-hooks) (`hk`) | Verifies: Relay runs gates through `hk run` (compact output, full log kept) or `hk verify`; inside each turn its Stop hook already runs the tests of the changed files. |
+| [**good-practices-rules**](https://github.com/Rixmerz/good-practices-rules) | Defines done: rule files Claude loads by file type, from named linters. Relay shows which ones apply to the project, and fix legs point to them. |
+
+Without `hk`, gates run the command directly; without the rule files, the
+milestones view lists them as not installed. Relay never changes either.
+
+### A working session
+
+1. Create a project for the folder and open its first session.
+2. Open Milestones (Ctrl+Shift+M) and take the suggested path.
+3. Type the legs of the first milestone under it, as checkable outcomes.
+4. Turn on *Auto-pass* and go do something else. Stack more legs as they
+   occur to you; a review stop marks where you want to look.
+5. Come back when a notification says a milestone passed, failed twice, or a
+   session needs you.
+
 ## Features
 
 - **Projects > folders > sessions**, saved in SQLite
@@ -53,8 +103,8 @@ belongs to, sends the next goal only when the previous one is met, and sends
   the project's usual command (`cargo test --workspace`, `npm test`,
   `pytest -q`, `go test ./...`, `deno test -A`), or `hk verify` when there is
   none; each milestone can name its own. The queue keeps going meanwhile. A
-  failure adds one fix leg at the end of the queue with the failing output;
-  after 2 fixes it stops adding them and marks the milestone "Needs you". A
+  failure adds one fix leg at the end of the queue (the failing output stays
+  on the milestone); after 2 fixes it stops adding them and marks the milestone "Needs you". A
   check that cannot run (missing tool, 10 min timeout) marks it "Not checked".
 - **Split view**: a second terminal beside the first ("Open beside").
 - **Per-session settings**: model, permission mode and extra `claude` flags.
@@ -147,3 +197,13 @@ are bundled Noto (SIL OFL 1.1, `app/assets/fonts`).
 - `app`: the egui app (terminal widget, sidebar, relay track, hook).
 - `plugin/stacking`: the Claude Code plugin bundled into the binary.
 - `packaging`: desktop entry, icon and PKGBUILD.
+
+## License
+
+Relay is released under the [MIT License](LICENSE), and so is the method
+described above: use it, adapt it, build on it.
+
+The binary bundles third-party code under its own permissive licenses:
+Rust crates under MIT, Apache-2.0, BSD, Zlib, Unicode, BSL-1.0 and MPL-2.0
+(`cargo metadata` lists each), and the Noto fonts under the SIL Open Font
+License 1.1 (`app/assets/fonts`).
