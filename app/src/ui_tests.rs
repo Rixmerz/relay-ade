@@ -589,3 +589,53 @@ fn new_project_dialog_creates_project_folder_and_session() {
     assert_eq!(routes[0].path, dir.to_string_lossy());
     assert_eq!(h.state().store.sessions(routes[0].id).unwrap().len(), 1);
 }
+
+/// Renders the whole window, wide and narrow, with two running shells and a
+/// relay of legs, for a look at the full layout without a real window.
+#[test]
+#[ignore = "starts the login shell and writes screenshots to target/; run by hand"]
+fn render_full_window() {
+    use relay_core::engine::{Engine, Goal, GoalStatus};
+    let db = std::env::temp_dir().join(format!("relay-render-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&db);
+    let (s1, s2) = {
+        let store = Store::open(&db).unwrap();
+        let p = store.add_project("relay").unwrap();
+        let r = store.add_route(p, &std::env::temp_dir().to_string_lossy()).unwrap();
+        let s1 = store.add_session(r, "shell", None).unwrap();
+        let s2 = store.add_session(r, "logs", None).unwrap();
+        let p2 = store.add_project("rust-anything").unwrap();
+        let r2 = store.add_route(p2, "/usr").unwrap();
+        store.add_session(r2, "claude 1", Some("x")).unwrap();
+        (s1, s2)
+    };
+    let goal = |id, text: &str, status| Goal {
+        id,
+        text: text.into(),
+        status,
+        summary: None,
+        reason: None,
+    };
+    for (w, ht, file) in [(1440.0, 900.0, "window-wide"), (900.0, 640.0, "window-narrow")] {
+        let path = db.clone();
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(w, ht))
+            .with_context_setup(crate::theme::install)
+            .build_eframe(move |_| App::new(Store::open(&path).unwrap()));
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        *app.board(s1) = Engine::new(vec![
+            goal(1, "Rename stax to Relay", GoalStatus::Done),
+            goal(2, "Add drag and drop to reorder queued cards", GoalStatus::Queued),
+            goal(3, "Run cargo clippy and fix every warning", GoalStatus::Queued),
+        ]);
+        app.open_session(&ctx, s2);
+        app.open_session(&ctx, s1);
+        let _ = app.board(s1).send_goal_now(2);
+        h.run_steps(3);
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        h.run_steps(3);
+        h.render().expect("render").save(format!("../target/{file}.png")).unwrap();
+    }
+    let _ = std::fs::remove_file(&db);
+}

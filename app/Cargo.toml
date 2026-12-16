@@ -17,4 +17,4 @@ dirs = "6"
 serde_json.workspace = true
 
 [dev-dependencies]
-egui_kittest = { version = "0.38", features = ["wgpu", "snapshot"] }
+egui_kittest = { version = "0.38", features = ["wgpu", "snapshot", "eframe"] }

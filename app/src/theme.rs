@@ -108,8 +108,9 @@ pub fn install(ctx: &egui::Context) {
         v.window_stroke = Stroke::new(1.0, LINE);
         v.window_corner_radius = CornerRadius::same(R_CARD);
         v.menu_corner_radius = CornerRadius::same(R_CARD);
-        v.selection.bg_fill = BATON.gamma_multiply(0.28);
-        v.selection.stroke = Stroke::new(1.0, BATON);
+        // Selected tabs and text sit on slate: the baton stays for running work.
+        v.selection.bg_fill = Color32::from_rgb(0x3a, 0x46, 0x60);
+        v.selection.stroke = Stroke::new(1.0, TEXT);
         v.hyperlink_color = BATON;
         v.warn_fg_color = BATON;
         v.error_fg_color = BRICK;
