@@ -4,6 +4,8 @@ mod board;
 mod fonts;
 mod hook;
 mod notify;
+mod overview;
+mod palette;
 mod session;
 mod sidebar;
 mod term;
@@ -120,6 +122,11 @@ pub struct App {
     needs_you: HashMap<i64, String>,
     /// Sessions held by a usage limit, and when to pick the work up again.
     limit_until: HashMap<i64, std::time::Instant>,
+    pub(crate) palette: palette::PaletteState,
+    /// The center shows every session at a glance instead of a terminal.
+    pub(crate) overview: bool,
+    /// A second terminal shown beside the selected one.
+    pub(crate) split: Option<i64>,
 }
 
 /// Path of the running binary for the hook to call. After a rebuild while relay
@@ -139,6 +146,14 @@ pub(crate) fn open_path(target: &str) {
     if let Err(e) = std::process::Command::new("xdg-open").arg(target).spawn() {
         log::warn!("cannot open {target}: {e}");
     }
+}
+
+/// A folder's last component, or the whole path when it has none.
+pub(crate) fn folder_of(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.to_string())
 }
 
 /// Below this window width the sidebar folds into a rail.
@@ -192,6 +207,9 @@ impl App {
             flag_pending: false,
             needs_you: HashMap::new(),
             limit_until: HashMap::new(),
+            palette: Default::default(),
+            overview: false,
+            split: None,
         }
     }
 
@@ -212,6 +230,20 @@ impl App {
             self.boards.insert(session_id, Engine::new(goals));
         }
         self.boards.entry(session_id).or_default()
+    }
+
+    /// Every session, as (id, "project / folder / session"), in sidebar order.
+    pub(crate) fn all_sessions(&self) -> Vec<(i64, String)> {
+        let mut out = Vec::new();
+        for p in self.store.projects().unwrap_or_default() {
+            for r in self.store.routes(p.id).unwrap_or_default() {
+                let folder = folder_of(&r.path);
+                for s in self.store.sessions(r.id).unwrap_or_default() {
+                    out.push((s.id, format!("{} / {folder} / {}", p.name, s.name)));
+                }
+            }
+        }
+        out
     }
 
     pub(crate) fn state(&mut self, session_id: i64) -> SessionState {
@@ -281,6 +313,7 @@ impl App {
                 "--session-id"
             };
             let mut args = vec![flag.to_string(), uuid.clone()];
+            args.extend(sidebar::ClaudeOptions::load(&self.store, session_id).args());
             match hook::bundled_plugin() {
                 Ok(dir) => args.extend(["--plugin-dir".into(), dir.to_string_lossy().into_owned()]),
                 Err(e) => log::warn!("stacking plugin not loaded, `>>` will not stack: {e}"),
@@ -572,11 +605,7 @@ impl App {
             .ok()?
             .into_iter()
             .find(|p| p.id == r.project_id)?;
-        let folder = std::path::Path::new(&r.path)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or(r.path);
-        Some((p.name, folder, s.name))
+        Some((p.name, folder_of(&r.path), s.name))
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
@@ -670,6 +699,13 @@ impl App {
         }
         if ui.input_mut(|i| i.consume_key(cmd_shift, egui::Key::G)) {
             self.hide_board = !self.hide_board;
+        }
+        // Ctrl+K would take the terminal's "delete to end of line".
+        if ui.input_mut(|i| i.consume_key(cmd_shift, egui::Key::P)) {
+            palette::open(self);
+        }
+        if ui.input_mut(|i| i.consume_key(cmd_shift, egui::Key::O)) {
+            self.overview = !self.overview;
         }
         let pass = ui.input_mut(|i| i.consume_key(cmd_shift, egui::Key::Enter));
         if let Some(sid) = self.selected.filter(|s| pass && self.is_live(*s)) {
@@ -783,6 +819,56 @@ impl App {
     }
 
     fn center(&mut self, ui: &mut egui::Ui) {
+        if self.overview {
+            overview::show(self, ui);
+            return;
+        }
+        let split = self
+            .split
+            .filter(|s| Some(*s) != self.selected && self.is_live(*s));
+        self.split = split;
+        let Some(other) = split else {
+            self.terminal_pane(ui);
+            return;
+        };
+        let gap = 8.0;
+        let w = (ui.available_width() - gap) / 2.0;
+        let h = ui.available_height();
+        ui.horizontal(|ui| {
+            ui.allocate_ui(egui::vec2(w, h), |ui| self.terminal_pane(ui));
+            let (line, _) = ui.allocate_exact_size(egui::vec2(gap, h), egui::Sense::hover());
+            ui.painter().vline(
+                line.center().x,
+                line.y_range(),
+                egui::Stroke::new(1.0, theme::LINE()),
+            );
+            ui.allocate_ui(egui::vec2(w, h), |ui| {
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        let name = self
+                            .breadcrumb(other)
+                            .map(|(_, f, s)| format!("{f} · {s}"))
+                            .unwrap_or_default();
+                        ui.label(egui::RichText::new(name).small().color(theme::TEXT_2()));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("✕")
+                                .on_hover_text("Close split view")
+                                .clicked()
+                            {
+                                self.split = None;
+                            }
+                        });
+                    });
+                    if let Some(l) = self.live.get_mut(&other) {
+                        l.terminal.show(ui);
+                    }
+                });
+            });
+        });
+    }
+
+    fn terminal_pane(&mut self, ui: &mut egui::Ui) {
         let Some(sid) = self.selected else {
             theme::empty_state(
                 ui,
@@ -872,7 +958,7 @@ impl eframe::App for App {
         egui::CentralPanel::no_frame()
             .frame(egui::Frame::new().fill(theme::CANVAS()))
             .show(ui, |ui| {
-                if !self.live.is_empty() {
+                if !self.live.is_empty() && !self.overview {
                     egui::Panel::top("tabs")
                         .frame(
                             egui::Frame::new()
@@ -889,6 +975,7 @@ impl eframe::App for App {
                     )
                     .show(ui, |ui| self.center(ui));
             });
+        palette::show(self, ui.ctx());
         if self.flag_pending {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(500));

@@ -21,10 +21,34 @@ belongs to, sends the next goal only when the previous one is met, and sends
 - **Stack from Claude's own prompt.** A bundled `UserPromptSubmit` hook moves
   anything typed while Claude is busy, or any line starting with `>>`, into
   Relay's queue. Slash commands always pass. Stacking turns *Auto-pass* on.
+  A pasted list (`- item`, `1. item`) stacks one leg per item; prose stays
+  one leg.
 - **The relay track** per session: numbered legs, running → next → queued →
   finished. Drag to reorder, double-click to edit, *Pass now* to run a leg at
   once, *Run again* on a finished one, two-step delete. Finished legs show how
-  long they took and Claude's closing message.
+  long they took, the tokens they spent, the files they changed and Claude's
+  closing message. Deleting shows an *Undo* toast.
+- **What is happening now.** The running leg shows the tool Claude uses and
+  its file, the `/goal` evaluator's latest "not yet" reason, its tokens and
+  the context size. *Stop* puts it back in the queue.
+- **Needs you.** A Notification hook marks a session with a "!" badge (and a
+  desktop notification) when Claude asks for permission or a decision.
+  Sidebar rows, tabs and the rail show each session's state and
+  finished/total legs.
+- **Review stops** halt auto-pass at a chosen point. A per-session **leg
+  time limit** stops a leg that runs too long. A **usage limit** holds the
+  queue and resumes it at the reset time Claude names (or after 30 min).
+- **Command palette** (Ctrl+Shift+P): go to any session, add legs, queue a
+  saved template, add a review stop, split the view, switch theme, and
+  search every leg ever run.
+- **All sessions** (Ctrl+Shift+O): one card per session, the ones that need
+  you first.
+- **Split view**: a second terminal beside the first ("Open beside").
+- **Per-session settings**: model, permission mode and extra `claude` flags.
+- **Worktrees**: "New session in a worktree" checks out a new branch in a
+  sibling folder, so parallel sessions never edit the same files.
+- Legs move between sessions ("Move to session"); finished legs copy as
+  Markdown; files dropped on the window type their paths into the terminal.
 - **Pass now** interrupts politely: a running Bash tool is sent to the
   background (Ctrl+B), the turn is interrupted (Esc), then the leg is sent.
 - **A real terminal** (alacritty_terminal in egui): Nerd Font icons for prompt
@@ -40,6 +64,8 @@ belongs to, sends the next goal only when the previous one is met, and sends
 | Keys | Action |
 |---|---|
 | Ctrl+1 … Ctrl+9 | Switch between running sessions |
+| Ctrl+Shift+P | Command palette |
+| Ctrl+Shift+O | All sessions overview |
 | Ctrl+Shift+Enter | Pass the next leg now |
 | Ctrl+Shift+B / Ctrl+Shift+G | Fold the sidebar / the relay panel |
 | Ctrl+= / Ctrl+- / Ctrl+0 | Terminal zoom (remembered per session) |

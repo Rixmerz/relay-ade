@@ -20,6 +20,10 @@ pub enum Target {
 #[derive(Default)]
 pub struct SidebarState {
     pub(crate) new_project: Option<NewProject>,
+    /// The "Session settings" dialog: the session and its draft options.
+    pub(crate) settings: Option<(i64, ClaudeOptions)>,
+    /// The "New session in a worktree" dialog.
+    pub(crate) worktree: Option<Worktree>,
     pub armed: Option<(Target, Instant)>,
 }
 
@@ -31,6 +35,138 @@ pub(crate) struct NewProject {
     /// The name was typed by hand, so picking a folder no longer replaces it.
     named: bool,
     focus: bool,
+}
+
+/// How a Claude session is launched, kept per session. Changes apply the
+/// next time the session starts.
+#[derive(Default, Clone, PartialEq, Debug)]
+pub struct ClaudeOptions {
+    /// `--model`, such as `opus` or `sonnet`; empty keeps Claude's default.
+    pub model: String,
+    /// `--permission-mode`; empty keeps Claude's default.
+    pub mode: String,
+    /// Any other flags, split on whitespace.
+    pub extra: String,
+}
+
+/// Permission modes offered in the dialog, with what each one means.
+const MODES: [(&str, &str); 4] = [
+    ("", "Default: ask before risky tools"),
+    ("acceptEdits", "Accept file edits without asking"),
+    ("plan", "Plan only, change nothing"),
+    ("auto", "Let Claude decide what needs asking"),
+];
+
+fn options_key(session_id: i64) -> String {
+    format!("claude_options:{session_id}")
+}
+
+impl ClaudeOptions {
+    pub fn load(store: &relay_store::Store, session_id: i64) -> Self {
+        let v: serde_json::Value = store
+            .setting(&options_key(session_id))
+            .ok()
+            .flatten()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        let get = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+        Self {
+            model: get("model"),
+            mode: get("mode"),
+            extra: get("extra"),
+        }
+    }
+
+    fn save(&self, store: &relay_store::Store, session_id: i64) -> relay_store::Result<()> {
+        let v = serde_json::json!({"model": self.model, "mode": self.mode, "extra": self.extra});
+        store.set_setting(&options_key(session_id), &v.to_string())
+    }
+
+    /// The flags these options add to `claude`.
+    pub fn args(&self) -> Vec<String> {
+        let mut a = Vec::new();
+        if !self.model.trim().is_empty() {
+            a.extend(["--model".to_string(), self.model.trim().to_string()]);
+        }
+        if !self.mode.trim().is_empty() {
+            a.extend([
+                "--permission-mode".to_string(),
+                self.mode.trim().to_string(),
+            ]);
+        }
+        a.extend(self.extra.split_whitespace().map(str::to_string));
+        a
+    }
+}
+
+/// The "New session in a worktree" dialog: a branch checked out in its own
+/// folder next to the repository, so parallel sessions never edit the same
+/// files.
+pub(crate) struct Worktree {
+    project_id: i64,
+    repo: String,
+    branch: String,
+    focus: bool,
+}
+
+#[cfg(test)]
+impl Worktree {
+    pub(crate) fn for_test(repo: &str, branch: &str) -> Self {
+        Self {
+            project_id: 1,
+            repo: repo.into(),
+            branch: branch.into(),
+            focus: false,
+        }
+    }
+}
+
+/// Turns a branch name into a folder-name suffix.
+pub fn branch_slug(branch: &str) -> String {
+    branch
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string()
+}
+
+/// Where the worktree for `branch` of `repo` goes: a sibling folder named
+/// "<repo>-<branch>".
+pub fn worktree_path(repo: &str, branch: &str) -> std::path::PathBuf {
+    let repo = std::path::Path::new(repo);
+    let name = format!(
+        "{}-{}",
+        repo.file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default(),
+        branch_slug(branch)
+    );
+    repo.parent().unwrap_or(repo).join(name)
+}
+
+/// Runs `git worktree add -b <branch> <path>` in `repo`; git's own message on
+/// failure.
+fn add_worktree(repo: &str, branch: &str, path: &std::path::Path) -> Result<(), String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["worktree", "add", "-b", branch.trim()])
+        .arg(path)
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
 }
 
 /// Arms a delete (first step); the row then shows [`confirm_delete`].
@@ -85,15 +221,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             more_button(ui, |ui| {
                 let key = crate::REOPEN;
                 let mut on = app.store.setting(key).ok().flatten().as_deref() == Some("1");
-                let toggle = ui
-                    .checkbox(&mut on, "Reopen sessions on start")
-                    .on_hover_text("Relaunch the sessions that were running when Relay closed");
+                let toggle =
+                    theme::with_marks(ui, |ui| ui.checkbox(&mut on, "Reopen sessions on start"))
+                        .on_hover_text("Relaunch the sessions that were running when Relay closed");
                 if toggle.changed() {
                     let r = app.store.set_setting(key, if on { "1" } else { "0" });
                     app.report(r);
                 }
                 let mut light = theme::is_light();
-                if ui.checkbox(&mut light, "Light theme").changed() {
+                if theme::with_marks(ui, |ui| ui.checkbox(&mut light, "Light theme")).changed() {
                     theme::set_light(ui.ctx(), light);
                     let r = app
                         .store
@@ -107,6 +243,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         });
     });
     new_project_field(app, ui);
+    settings_dialog(app, ui);
+    worktree_dialog(app, ui);
     ui.add_space(4.0);
     let projects = app.store.projects().unwrap_or_default();
     if projects.is_empty() {
@@ -229,6 +367,138 @@ fn new_project_field(app: &mut App, ui: &mut egui::Ui) {
         create_project(app, ui.ctx(), form.name.trim(), &expand_home(&form.folder));
     } else if cancel {
         app.ui_state.new_project = None;
+    }
+}
+
+/// "Session settings": model, permission mode and extra flags for `claude`.
+fn settings_dialog(app: &mut App, ui: &mut egui::Ui) {
+    let Some((sid, opts)) = app.ui_state.settings.as_mut() else {
+        return;
+    };
+    let sid = *sid;
+    let (mut save, mut cancel) = (false, false);
+    let modal = egui::Modal::new(ui.scope_id().with("session-settings")).show(ui.ctx(), |ui| {
+        ui.set_width(420.0);
+        ui.label(
+            RichText::new("Session settings")
+                .font(theme::title(16.0))
+                .color(TEXT()),
+        );
+        ui.label(
+            RichText::new("Used the next time this session starts.")
+                .small()
+                .color(TEXT_2()),
+        );
+        ui.add_space(10.0);
+        let l = ui.label(RichText::new("Model").color(TEXT_2()));
+        ui.add(
+            egui::TextEdit::singleline(&mut opts.model)
+                .hint_text("Claude's default (e.g. opus, sonnet)")
+                .desired_width(f32::INFINITY),
+        )
+        .labelled_by(l.id);
+        ui.add_space(8.0);
+        ui.label(RichText::new("Permissions").color(TEXT_2()));
+        for (mode, what) in MODES {
+            theme::with_marks(ui, |ui| {
+                ui.radio_value(&mut opts.mode, mode.to_string(), what)
+            });
+        }
+        ui.add_space(8.0);
+        let l = ui.label(RichText::new("Extra flags").color(TEXT_2()));
+        ui.add(
+            egui::TextEdit::singleline(&mut opts.extra)
+                .hint_text("--add-dir ../shared")
+                .font(egui::TextStyle::Monospace)
+                .desired_width(f32::INFINITY),
+        )
+        .labelled_by(l.id);
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            save = ui.add(theme::primary_button("Save")).clicked();
+            cancel = ui.button("Cancel").clicked();
+        });
+    });
+    if save {
+        if let Some((_, opts)) = app.ui_state.settings.take() {
+            let r = opts.save(&app.store, sid);
+            app.report(r);
+        }
+    } else if cancel || modal.should_close() {
+        app.ui_state.settings = None;
+    }
+}
+
+/// "New session in a worktree": asks for a branch, creates the worktree,
+/// adds it as a folder of the project with a Claude session, and opens it.
+fn worktree_dialog(app: &mut App, ui: &mut egui::Ui) {
+    let Some(form) = app.ui_state.worktree.as_mut() else {
+        return;
+    };
+    let (mut create, mut cancel) = (false, false);
+    let path = worktree_path(&form.repo, &form.branch);
+    let modal = egui::Modal::new(ui.scope_id().with("worktree")).show(ui.ctx(), |ui| {
+        ui.set_width(440.0);
+        ui.label(
+            RichText::new("New session in a worktree")
+                .font(theme::title(16.0))
+                .color(TEXT()),
+        );
+        ui.add_space(10.0);
+        let l = ui.label(RichText::new("New branch").color(TEXT_2()));
+        let field = ui
+            .add(
+                egui::TextEdit::singleline(&mut form.branch)
+                    .hint_text("feature/login")
+                    .desired_width(f32::INFINITY),
+            )
+            .labelled_by(l.id);
+        if std::mem::take(&mut form.focus) {
+            field.request_focus();
+        }
+        let ok = !branch_slug(&form.branch).is_empty() && !path.exists();
+        let note = if branch_slug(&form.branch).is_empty() {
+            "Name the branch this session works on.".to_string()
+        } else if path.exists() {
+            format!("{} already exists.", path.display())
+        } else {
+            format!("Checked out in {}", path.display())
+        };
+        ui.add_space(4.0);
+        ui.label(RichText::new(note).small().color(MUTED()));
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            create = ui
+                .add_enabled(ok, theme::primary_button("Create"))
+                .clicked()
+                || (ok && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+            cancel = ui.button("Cancel").clicked();
+        });
+    });
+    if cancel || modal.should_close() {
+        app.ui_state.worktree = None;
+        return;
+    }
+    if !create {
+        return;
+    }
+    let Some(form) = app.ui_state.worktree.take() else {
+        return;
+    };
+    if let Err(e) = add_worktree(&form.repo, &form.branch, &path) {
+        app.report::<()>(Err(e));
+        return;
+    }
+    let session = app
+        .store
+        .add_route(form.project_id, &path.to_string_lossy())
+        .and_then(|r| {
+            let uuid = uuid::Uuid::new_v4().to_string();
+            app.store
+                .add_session(r, &format!("claude · {}", form.branch.trim()), Some(&uuid))
+        });
+    if let Some(sid) = app.report(session) {
+        app.open_session(ui.ctx(), sid);
     }
 }
 
@@ -357,6 +627,19 @@ fn route_row(app: &mut App, ui: &mut egui::Ui, r: &relay_store::Route) {
                     let res = app.store.add_session(r.id, "shell", None);
                     app.report(res);
                 }
+                let is_repo = std::path::Path::new(&r.path).join(".git").exists();
+                let wt = ui
+                    .add_enabled(is_repo, egui::Button::new("New session in a worktree…"))
+                    .on_hover_text("A new branch in its own folder, so parallel sessions never edit the same files")
+                    .on_disabled_hover_text("This folder is not the root of a git repository");
+                if wt.clicked() {
+                    app.ui_state.worktree = Some(Worktree {
+                        project_id: r.project_id,
+                        repo: r.path.clone(),
+                        branch: String::new(),
+                        focus: true,
+                    });
+                }
                 ui.separator();
                 if ui
                     .button(RichText::new("Remove folder").color(BRICK()))
@@ -424,6 +707,25 @@ fn session_row(app: &mut App, ui: &mut egui::Ui, s: &relay_store::Session) {
         app.open_session(ui.ctx(), s.id);
     }
     resp.context_menu(|ui| {
+        if s.claude_id.is_some() && ui.button("Session settings…").clicked() {
+            app.ui_state.settings = Some((s.id, ClaudeOptions::load(&app.store, s.id)));
+        }
+        let beside = app
+            .selected
+            .is_some_and(|sel| sel != s.id && app.is_live(sel));
+        if beside
+            && ui
+                .button("Open beside")
+                .on_hover_text("Two terminals side by side")
+                .clicked()
+        {
+            if !live {
+                let back = app.selected;
+                app.open_session(ui.ctx(), s.id);
+                app.selected = back;
+            }
+            app.split = Some(s.id);
+        }
         if ui
             .add_enabled(live, egui::Button::new("Stop terminal"))
             .clicked()
@@ -492,5 +794,77 @@ pub fn paint_state(painter: &egui::Painter, c: egui::Pos2, state: crate::Session
                 theme::CANVAS(),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worktrees_go_next_to_the_repo_with_a_safe_name() {
+        assert_eq!(branch_slug(" feature/log in "), "feature-log-in");
+        assert_eq!(
+            worktree_path("/code/app", "feature/login"),
+            std::path::PathBuf::from("/code/app-feature-login")
+        );
+    }
+
+    #[test]
+    fn options_become_claude_flags() {
+        let o = ClaudeOptions {
+            model: "opus".into(),
+            mode: "plan".into(),
+            extra: " --add-dir  ../x ".into(),
+        };
+        assert_eq!(
+            o.args(),
+            [
+                "--model",
+                "opus",
+                "--permission-mode",
+                "plan",
+                "--add-dir",
+                "../x"
+            ]
+        );
+        assert!(ClaudeOptions::default().args().is_empty());
+        let store = relay_store::Store::in_memory().unwrap();
+        o.save(&store, 7).unwrap();
+        assert_eq!(ClaudeOptions::load(&store, 7), o);
+    }
+
+    #[test]
+    fn a_worktree_is_created_on_a_new_branch() {
+        let dir = std::env::temp_dir().join(format!("relay-wt-{}", std::process::id()));
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        git(&["init", "-q"]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "x",
+        ]);
+        let path = worktree_path(&repo.to_string_lossy(), "feat/a");
+        add_worktree(&repo.to_string_lossy(), "feat/a", &path).unwrap();
+        assert!(path.join(".git").exists());
+        // The same branch again fails with git's own message.
+        let again = add_worktree(&repo.to_string_lossy(), "feat/a", &dir.join("other"));
+        assert!(again.unwrap_err().contains("feat/a"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

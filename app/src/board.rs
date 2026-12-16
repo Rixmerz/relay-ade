@@ -98,6 +98,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             ui,
             "No legs yet. Type in Claude's prompt while it works, or start a line with >>",
         );
+        ui.vertical_centered(|ui| {
+            if ui.button("Add legs…").clicked() {
+                app.palette.add_legs = Some(String::new());
+            }
+        });
         return;
     }
 
@@ -213,12 +218,11 @@ fn header(app: &mut App, ui: &mut egui::Ui, sid: i64, live: bool, autorun: bool,
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             more_button(ui, |ui| header_menu(app, ui, sid, goals));
             let mut on = autorun;
-            let toggle = ui
-                .add_enabled(live, egui::Checkbox::new(&mut on, "Auto-pass"))
-                .on_hover_text(
-                    "Pass the baton to the next leg when one finishes. Off after a restart.",
-                )
-                .on_disabled_hover_text("Open the session to run its queue");
+            let toggle = theme::with_marks(ui, |ui| {
+                ui.add_enabled(live, egui::Checkbox::new(&mut on, "Auto-pass"))
+            })
+            .on_hover_text("Pass the baton to the next leg when one finishes. Off after a restart.")
+            .on_disabled_hover_text("Open the session to run its queue");
             if toggle.changed() {
                 let actions = app.board(sid).set_autorun(on);
                 app.apply(sid, actions);
@@ -228,6 +232,13 @@ fn header(app: &mut App, ui: &mut egui::Ui, sid: i64, live: bool, autorun: bool,
 }
 
 fn header_menu(app: &mut App, ui: &mut egui::Ui, sid: i64, goals: &[Goal]) {
+    if ui
+        .button("Add legs…")
+        .on_hover_text("Type or paste legs, or queue a saved template")
+        .clicked()
+    {
+        app.palette.add_legs = Some(String::new());
+    }
     if ui
         .button("Add review stop")
         .on_hover_text("Auto-pass halts here so you can check the work so far")
@@ -261,7 +272,7 @@ fn header_menu(app: &mut App, ui: &mut egui::Ui, sid: i64, goals: &[Goal]) {
         } else {
             format!("{m} min")
         };
-        if ui.radio(current == m, label).clicked() {
+        if theme::with_marks(ui, |ui| ui.radio(current == m, label)).clicked() {
             let r = app.store.set_setting(&key, &m.to_string());
             app.report(r);
         }

@@ -309,6 +309,17 @@ fn apply_style(ctx: &egui::Context) {
 }
 
 /// A primary (amber) button: the one accent action of a view.
+/// Runs `add` with inactive widgets outlined in the field color. Checkboxes
+/// and radio buttons have no other edge on raised panels; buttons keep their
+/// borderless look because only this scope changes.
+pub fn with_marks<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.scope(|ui| {
+        ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, LINE_FIELD());
+        add(ui)
+    })
+    .inner
+}
+
 pub fn primary_button(text: &str) -> egui::Button<'static> {
     egui::Button::new(egui::RichText::new(text).color(CANVAS()).font(title(14.0)))
         .fill(BATON())

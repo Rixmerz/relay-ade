@@ -694,6 +694,7 @@ fn render_full_window() {
         (1440.0, 900.0, "window-wide"),
         (900.0, 640.0, "window-narrow"),
         (1440.0, 900.0, "window-light"),
+        (1440.0, 900.0, "window-split"),
     ] {
         let path = db.clone();
         let mut h = Harness::builder()
@@ -718,6 +719,9 @@ fn render_full_window() {
         ]);
         app.open_session(&ctx, s2);
         app.open_session(&ctx, s1);
+        if file == "window-split" {
+            app.split = Some(s2);
+        }
         let _ = app.board(s1).send_goal_now(2);
         h.run_steps(3);
         std::thread::sleep(std::time::Duration::from_millis(1500));
@@ -843,4 +847,129 @@ fn a_checkpoint_in_the_queue_is_shown_and_removable() {
     h.get_by_label("✕").click();
     h.run();
     assert_eq!(queue(&mut h, sid), ["a"]);
+}
+
+fn window(app: App, size: egui::Vec2) -> Harness<'static, App> {
+    let mut h = Harness::builder()
+        .with_size(size)
+        .with_context_setup(crate::theme::install)
+        .build_ui_state(
+            |ui, app: &mut App| {
+                board::show(app, ui);
+                crate::palette::show(app, ui.ctx());
+            },
+            app,
+        );
+    h.run();
+    h
+}
+
+#[test]
+fn the_palette_finds_past_legs_and_runs_templates() {
+    let (mut app, sid) = app_with_goals(&[]);
+    app.store
+        .set_setting(crate::palette::TEMPLATES, "run the tests and fix them")
+        .unwrap();
+    crate::palette::open(&mut app);
+    let mut h = window(app, egui::vec2(700.0, 700.0));
+    h.get_by_role(egui::accesskit::Role::TextInput)
+        .type_text("tests");
+    h.run();
+    h.get_by_label("Template: run the tests and fix them")
+        .click();
+    h.run();
+    assert_eq!(queue(&mut h, sid), ["run the tests and fix them"]);
+    assert!(!h.state().palette.open);
+    // The leg is now history the palette can find.
+    let goals = h.state_mut().board(sid).goals().to_vec();
+    h.state_mut().store.save_goals(sid, &goals).unwrap();
+    crate::palette::open(h.state_mut());
+    h.run();
+    h.get_by_role(egui::accesskit::Role::TextInput)
+        .type_text("fix them");
+    h.run();
+    // The queued card on the board, and the palette's search result.
+    assert_eq!(h.get_all_by_label("run the tests and fix them").count(), 2);
+}
+
+#[test]
+fn add_legs_turns_a_pasted_list_into_legs() {
+    let (mut app, sid) = app_with_goals(&[]);
+    app.palette.add_legs = Some("- write docs\n- cut release".into());
+    let mut h = window(app, egui::vec2(700.0, 700.0));
+    h.get_by_label("Adds 2 legs.");
+    h.get_by_label("Add to queue").click();
+    h.run();
+    assert_eq!(queue(&mut h, sid), ["write docs", "cut release"]);
+    assert!(h.state().palette.add_legs.is_none());
+}
+
+#[test]
+#[ignore = "writes screenshots to target/; run by hand"]
+fn render_palette_and_overview() {
+    let (mut app, sid) = app_with_goals(&["Run cargo clippy and fix every warning"]);
+    app.store
+        .set_setting(
+            crate::palette::TEMPLATES,
+            "Commit and push\nRun the tests and fix them",
+        )
+        .unwrap();
+    crate::palette::open(&mut app);
+    let mut h = window(app, egui::vec2(900.0, 640.0));
+    h.run();
+    h.render()
+        .expect("render")
+        .save("../target/palette.png")
+        .unwrap();
+
+    let (mut app, _) = app_with_goals(&[]);
+    app.palette.add_legs = Some("- Write the README section\n- Cut a release build".into());
+    let mut h = window(app, egui::vec2(900.0, 640.0));
+    h.run();
+    h.render()
+        .expect("render")
+        .save("../target/add-legs.png")
+        .unwrap();
+
+    let (mut app, _) = app_with_goals(&["a", "b"]);
+    let r = app.store.add_route(1, "/tmp/other").unwrap();
+    let other = app.store.add_session(r, "claude 2", Some("x")).unwrap();
+    let _ = app.board(other).add_goal("Fix the login redirect");
+    app.needs_you
+        .insert(other, "Claude needs your permission to use Bash".into());
+    let _ = sid;
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1000.0, 400.0))
+        .with_context_setup(crate::theme::install)
+        .build_ui_state(|ui, app: &mut App| crate::overview::show(app, ui), app);
+    h.run();
+    h.render()
+        .expect("render")
+        .save("../target/overview.png")
+        .unwrap();
+}
+
+#[test]
+#[ignore = "writes screenshots to target/; run by hand"]
+fn render_session_dialogs() {
+    for (file, which) in [("settings", 0), ("worktree", 1)] {
+        let (mut app, sid) = app_with_goals(&[]);
+        if which == 0 {
+            app.ui_state.settings = Some((sid, crate::sidebar::ClaudeOptions::default()));
+        } else {
+            app.ui_state.worktree = Some(crate::sidebar::Worktree::for_test(
+                "/code/app",
+                "feature/login",
+            ));
+        }
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(700.0, 560.0))
+            .with_context_setup(crate::theme::install)
+            .build_ui_state(|ui, app: &mut App| crate::sidebar::show(app, ui), app);
+        h.run();
+        h.render()
+            .expect("render")
+            .save(format!("../target/{file}.png"))
+            .unwrap();
+    }
 }
