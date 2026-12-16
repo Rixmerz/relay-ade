@@ -23,6 +23,6 @@ package() {
   cd "$startdir/.."
   install -Dm755 target/release/relay "$pkgdir/usr/bin/relay"
   install -Dm644 packaging/relay.desktop "$pkgdir/usr/share/applications/relay.desktop"
-  install -Dm644 packaging/relay.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/relay.svg"
+  install -Dm644 packaging/relay-ade.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/relay-ade.svg"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

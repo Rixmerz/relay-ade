@@ -162,7 +162,7 @@ cd packaging && makepkg -si
 ```
 
 Elsewhere, build it and copy `packaging/relay.desktop` and
-`packaging/relay.svg` to your applications and icons folders:
+`packaging/relay-ade.svg` to your applications and icons folders:
 
 ```sh
 cargo build --release -p relay   # target/release/relay

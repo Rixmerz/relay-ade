@@ -23,7 +23,7 @@ jobs:
         run: |
           dir=relay-${GITHUB_REF_NAME}-x86_64-linux
           mkdir "$dir"
-          cp target/release/relay packaging/relay.desktop packaging/relay.svg LICENSE README.md "$dir"/
+          cp target/release/relay packaging/relay.desktop packaging/relay-ade.svg LICENSE README.md "$dir"/
           tar czf "$dir.tar.gz" "$dir"
       - name: Publish
         env:

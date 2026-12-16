@@ -397,8 +397,8 @@ pub fn status_pill(ui: &mut egui::Ui, text: &str, dot: Color32) -> egui::Respons
         .response
 }
 
-/// The window icon: packaging/relay.svg rendered to raw 64x64 RGBA with
-/// `rsvg-convert -w 64 packaging/relay.svg | magick png:- -depth 8 rgba:app/assets/icon-64.rgba`.
+/// The window icon: packaging/relay-ade.svg rendered to raw 64x64 RGBA with
+/// `rsvg-convert -w 64 packaging/relay-ade.svg | magick png:- -depth 8 rgba:app/assets/icon-64.rgba`.
 pub fn window_icon() -> egui::IconData {
     egui::IconData {
         rgba: include_bytes!("../assets/icon-64.rgba").to_vec(),
