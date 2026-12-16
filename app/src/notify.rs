@@ -27,17 +27,24 @@ pub fn finished(before: &[Goal], after: &[Goal]) -> Option<(String, String)> {
     Some((title, last.text.clone()))
 }
 
+/// Set in a test instance so it never notifies the desktop.
+pub const QUIET_ENV: &str = "RELAY_QUIET";
+
 pub fn send(title: &str, body: &str) {
     // Tests drive the real UI paths that notify; they must not reach the
     // desktop of whoever runs them.
-    if cfg!(test) {
+    if cfg!(test) || std::env::var_os(QUIET_ENV).is_some() {
         return;
     }
     let r = std::process::Command::new("notify-send")
-        .args(["--app-name=Relay", "--icon=relay", title, body])
+        .args(["--app-name=Relay", "--icon=relay-ade", title, body])
         .spawn();
-    if let Err(e) = r {
-        log::debug!("no desktop notification: {e}");
+    match r {
+        // Wait on a thread, or each notification leaves a zombie process.
+        Ok(mut child) => {
+            std::thread::spawn(move || child.wait());
+        }
+        Err(e) => log::debug!("no desktop notification: {e}"),
     }
 }
 

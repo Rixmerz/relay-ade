@@ -350,6 +350,34 @@ impl Terminal {
         }
     }
 
+    /// The visible screen as text, one line per row, trailing blanks trimmed.
+    pub fn screen_text(&self) -> String {
+        screen_of(&self.term)
+    }
+
+    /// Reads the screen from another thread (the input queue checks Claude's
+    /// input box before typing).
+    pub fn screen_reader(&self) -> impl Fn() -> String + Send + 'static {
+        let term = self.term.clone();
+        move || screen_of(&term)
+    }
+}
+
+fn screen_of(term: &Arc<FairMutex<Term<Listener>>>) -> String {
+    let term = term.lock();
+    let grid = term.grid();
+    let offset = grid.display_offset() as i32;
+    (0..grid.screen_lines() as i32)
+        .map(|l| {
+            let row = &grid[Line(l - offset)];
+            let line: String = (0..grid.columns()).map(|c| row[Column(c)].c).collect();
+            line.trim_end().to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+impl Terminal {
     /// Ctrl+click: opens the OSC 8 link, URL or existing file path under the pointer.
     fn open_link_at(&self, pos: Pos2, rect: Rect, cell: Vec2) {
         let (point, _) = self.point_at(pos, rect, cell);

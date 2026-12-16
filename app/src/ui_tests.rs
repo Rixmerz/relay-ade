@@ -1004,17 +1004,12 @@ fn render_palette_and_overview() {
 #[test]
 #[ignore = "writes screenshots to target/; run by hand"]
 fn render_session_dialogs() {
-    for (file, which) in [("settings", 0), ("worktree", 1), ("resume", 2)] {
+    for (file, which) in [("settings", 0), ("resume", 2)] {
         let (mut app, sid) = app_with_goals(&[]);
         if which == 2 {
             app.ui_state.resume = Some(crate::resume::sample(sid));
-        } else if which == 0 {
-            app.ui_state.settings = Some((sid, crate::sidebar::ClaudeOptions::default()));
         } else {
-            app.ui_state.worktree = Some(crate::sidebar::Worktree::for_test(
-                "/code/app",
-                "feature/login",
-            ));
+            app.ui_state.settings = Some((sid, crate::sidebar::ClaudeOptions::default()));
         }
         let mut h = Harness::builder()
             .with_size(egui::vec2(700.0, 560.0))
@@ -1278,14 +1273,46 @@ fn a_stacked_prompt_offers_send_now() {
     // The prompt joins the running turn; the running leg keeps its goal.
     let doing = h.state_mut().board(sid).doing().map(|g| g.text.clone());
     assert_eq!(doing.as_deref(), Some("running leg"));
-    let sent = h.state_mut().board(sid).goals()[1].clone();
-    assert_eq!(
-        (sent.text.as_str(), sent.status, sent.stacked),
-        (
-            "also fix the footer",
-            relay_core::engine::GoalStatus::Done,
-            true
-        )
-    );
+    // Done only once the transcript shows Claude took the prompt.
+    use relay_core::engine::GoalStatus::{Done, Queued};
+    let status = |h: &mut Harness<'_, App>| {
+        let g = h.state_mut().board(sid).goals()[1].clone();
+        (g.text, g.status, g.stacked)
+    };
+    assert_eq!(status(&mut h), ("also fix the footer".into(), Queued, true));
+    let prompt = relay_core::transcript::TranscriptEvent::UserPrompt("also fix the footer".into());
+    h.state()
+        .tx
+        .send(session::SessionEvent {
+            session_id: sid,
+            event: session::Incoming::Transcript(prompt),
+        })
+        .unwrap();
+    h.run_steps(2);
+    assert_eq!(status(&mut h), ("also fix the footer".into(), Done, true));
     assert!(h.query_by_label("Added to the queue").is_none());
+}
+
+#[test]
+fn a_project_is_renamed_in_place_and_esc_keeps_the_old_name() {
+    let (app, _) = app_with_goals(&[]);
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(320.0, 600.0))
+        .with_context_setup(crate::theme::install)
+        .build_ui_state(|ui, app: &mut App| crate::sidebar::show(app, ui), app);
+    h.run();
+    let pid = h.state().store.projects().unwrap()[0].id;
+    h.state_mut().ui_state.renaming = Some((pid, "Landing".into()));
+    h.run();
+    // The editor takes the row in place of the name.
+    assert!(h.query_by_label("Double-click to rename").is_none());
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert_eq!(h.state().store.projects().unwrap()[0].name, "Landing");
+    h.state_mut().ui_state.renaming = Some((pid, "Nope".into()));
+    h.run();
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert_eq!(h.state().store.projects().unwrap()[0].name, "Landing");
+    assert!(h.state().ui_state.renaming.is_none());
 }

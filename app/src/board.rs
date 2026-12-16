@@ -50,6 +50,9 @@ pub struct BoardState {
     pub stacked: Option<(i64, i64, Instant)>,
 }
 
+/// Why Pass now and Send now are off while Claude waits in the terminal.
+const WAITING_HINT: &str = "Claude is waiting for your answer in the terminal; answer it first";
+
 /// How long the "Added to the queue" toast stays.
 const STACKED_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -85,8 +88,10 @@ fn stacked_toast(app: &mut App, ui: &mut egui::Ui, sid: i64) {
             ui.label(RichText::new("Added to the queue").small().color(TEXT_2()));
             ui.label(RichText::new(short).color(TEXT()));
             ui.horizontal(|ui| {
+                let waiting = app.dialog_open(sid);
                 now = ui
-                    .add(theme::primary_button("Send now"))
+                    .add_enabled(!waiting, theme::primary_button("Send now"))
+                    .on_disabled_hover_text(WAITING_HINT)
                     .on_hover_text("Send it to Claude now; the running leg keeps going")
                     .clicked();
                 keep = ui.button("Keep queued").clicked();
@@ -102,7 +107,7 @@ fn stacked_toast(app: &mut App, ui: &mut egui::Ui, sid: i64) {
     }
 }
 
-enum CardAction {
+pub(crate) enum CardAction {
     Move(i64, usize),
     SendNow(i64),
     Delete(i64),
@@ -113,6 +118,70 @@ enum CardAction {
     MoveTo(i64, i64),
     /// Put a leg in a milestone of the project, or take it out.
     SetMilestone(i64, Option<i64>),
+}
+
+/// Carries out a card action. The board and `relay ctl` both come here, so a
+/// scripted test drives the same code a click does.
+pub(crate) fn run_action(app: &mut App, sid: i64, a: CardAction) {
+    // Keys typed now would land in Claude's open dialog (and could answer it)
+    // instead of reaching Claude as a prompt.
+    if matches!(a, CardAction::SendNow(_)) && app.dialog_open(sid) {
+        app.error = Some(WAITING_HINT.into());
+        return;
+    }
+    let b = app.board(sid);
+    let actions = match a {
+        CardAction::Move(id, to) => {
+            b.reorder(id, to);
+            Vec::new()
+        }
+        CardAction::Delete(id) => {
+            let index = b.goals().iter().position(|g| g.id == id);
+            let goal = index.map(|i| b.goals()[i].clone());
+            b.delete(id);
+            let milestone = app.store.leg_milestone(sid, id).ok().flatten();
+            let r = app.store.assign_leg(sid, id, None);
+            app.report(r);
+            if let (Some(goal), Some(index)) = (goal, index) {
+                app.board_state.undo = Some(Undo {
+                    session_id: sid,
+                    goal,
+                    index,
+                    at: Instant::now(),
+                    milestone,
+                });
+            }
+            Vec::new()
+        }
+        CardAction::Halt => b.halt(),
+        CardAction::MoveTo(id, to) => {
+            if let Some(goal) = b.take_goal(id) {
+                let ms = app.store.leg_milestone(sid, id).ok().flatten();
+                let _ = app.store.assign_leg(sid, id, None);
+                app.persist(sid);
+                let actions = app.board(to).push_goal(goal);
+                let new_id = app.board(to).goals().last().map(|g| g.id);
+                if let (Some(m), Some(n)) = (ms, new_id) {
+                    let r = app.store.assign_leg(to, n, Some(m));
+                    app.report(r);
+                }
+                app.apply(to, actions);
+            }
+            Vec::new()
+        }
+        CardAction::SetMilestone(id, m) => {
+            let r = app.store.assign_leg(sid, id, m);
+            app.report(r);
+            Vec::new()
+        }
+        CardAction::SendNow(id) => b.send_goal_now(id),
+        CardAction::Edit(id, text) => {
+            b.edit(id, &text);
+            Vec::new()
+        }
+        CardAction::Retry(id) => b.retry(id),
+    };
+    app.apply(sid, actions);
 }
 
 /// What the running card shows besides the goal itself.
@@ -137,6 +206,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         return;
     };
     let live = app.is_live(sid);
+    let waiting = app.needs_you.contains_key(&sid);
     let (goals, busy, autorun, activity, pending, context) = {
         let b = app.board(sid);
         (
@@ -223,6 +293,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     leg: first_queued + i - stops,
                     after_running: !running.is_empty(),
                     live,
+                    waiting,
                     others: &others,
                     milestones: &ms_list,
                     milestone: leg_ms
@@ -244,59 +315,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         });
 
     if let Some(a) = action {
-        let b = app.board(sid);
-        let actions = match a {
-            CardAction::Move(id, to) => {
-                b.reorder(id, to);
-                Vec::new()
-            }
-            CardAction::Delete(id) => {
-                let index = b.goals().iter().position(|g| g.id == id);
-                let goal = index.map(|i| b.goals()[i].clone());
-                b.delete(id);
-                let milestone = app.store.leg_milestone(sid, id).ok().flatten();
-                let r = app.store.assign_leg(sid, id, None);
-                app.report(r);
-                if let (Some(goal), Some(index)) = (goal, index) {
-                    app.board_state.undo = Some(Undo {
-                        session_id: sid,
-                        goal,
-                        index,
-                        at: Instant::now(),
-                        milestone,
-                    });
-                }
-                Vec::new()
-            }
-            CardAction::Halt => b.halt(),
-            CardAction::MoveTo(id, to) => {
-                if let Some(goal) = b.take_goal(id) {
-                    let ms = app.store.leg_milestone(sid, id).ok().flatten();
-                    let _ = app.store.assign_leg(sid, id, None);
-                    app.persist(sid);
-                    let actions = app.board(to).push_goal(goal);
-                    let new_id = app.board(to).goals().last().map(|g| g.id);
-                    if let (Some(m), Some(n)) = (ms, new_id) {
-                        let r = app.store.assign_leg(to, n, Some(m));
-                        app.report(r);
-                    }
-                    app.apply(to, actions);
-                }
-                Vec::new()
-            }
-            CardAction::SetMilestone(id, m) => {
-                let r = app.store.assign_leg(sid, id, m);
-                app.report(r);
-                Vec::new()
-            }
-            CardAction::SendNow(id) => b.send_goal_now(id),
-            CardAction::Edit(id, text) => {
-                b.edit(id, &text);
-                Vec::new()
-            }
-            CardAction::Retry(id) => b.retry(id),
-        };
-        app.apply(sid, actions);
+        run_action(app, sid, a);
     }
 }
 
@@ -674,6 +693,8 @@ struct QueueCtx<'a> {
     /// A leg is running, so the first queued one is "Next".
     after_running: bool,
     live: bool,
+    /// Claude waits for an answer in the terminal; typed keys would go there.
+    waiting: bool,
     /// Sessions this leg can move to.
     others: &'a [(i64, String)],
     /// The project's milestones, and the one this leg is in.
@@ -737,11 +758,15 @@ fn queued_card(
         }
         ui.horizontal(|ui| {
             let send = ui
-                .add_enabled(q.live, egui::Button::new("Pass now").small())
+                .add_enabled(q.live && !q.waiting, egui::Button::new("Pass now").small())
                 .on_hover_text(
                     "Send it to Claude now as a plain prompt; the running leg keeps going",
                 )
-                .on_disabled_hover_text("Open the session first");
+                .on_disabled_hover_text(if q.waiting {
+                    WAITING_HINT
+                } else {
+                    "Open the session first"
+                });
             if send.clicked() {
                 *action = Some(CardAction::SendNow(g.id));
             }

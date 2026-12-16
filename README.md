@@ -108,8 +108,6 @@ milestones view lists them as not installed. Relay never changes either.
   check that cannot run (missing tool, 10 min timeout) marks it "Not checked".
 - **Split view**: a second terminal beside the first ("Open beside").
 - **Per-session settings**: model, permission mode and extra `claude` flags.
-- **Worktrees**: "New session in a worktree" checks out a new branch in a
-  sibling folder, so parallel sessions never edit the same files.
 - Legs move between sessions ("Move to session"); finished legs copy as
   Markdown; files dropped on the window type their paths into the terminal.
 - **Pass now** interrupts politely: a running Bash tool is sent to the
@@ -185,6 +183,35 @@ cargo test -- --ignored   # renders screenshots to target/, real-Claude tests
 ```
 
 Linux (Wayland or X11). `fc-match` finds symbol and Nerd Fonts when present.
+
+### Driving a running Relay: `relay ctl`
+
+Relay listens on a local socket (`$XDG_RUNTIME_DIR/relay/control.sock`, owner
+only) so an agent or a script can test it the way a person uses it: read the
+state, add and pass legs, type into a terminal, read its screen, and follow a
+trace of every event in and action out. Requests run the same code a click
+does.
+
+```sh
+relay ctl help
+relay ctl state
+relay ctl add session=1 text="Fix the footer links"
+relay ctl card session=1 action=pass id=3
+relay ctl screen session=1
+relay ctl log after=0
+```
+
+Test against an instance of your own, never your real sessions:
+
+```sh
+export RELAY_DATA_DIR=/tmp/relay-test/data RELAY_RUNTIME_DIR=/tmp/relay-test/run RELAY_QUIET=1
+relay &
+relay ctl --socket /tmp/relay-test/run/control.sock add_project name=t dir=/tmp/relay-test/proj
+```
+
+A change to how Relay types into a terminal (sending legs, Pass now, clearing
+the input box, the hook) must be checked live this way against a real Claude:
+unit tests cannot see Claude's input box, its dialogs or its transcript timing.
 
 ## Design
 

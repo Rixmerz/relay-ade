@@ -41,11 +41,24 @@ pub struct SessionEvent {
 
 /// Per-session file `relay hook` appends stacked goals to.
 pub fn inbox_path(session_id: i64) -> PathBuf {
-    let dir = dirs::runtime_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("relay");
+    runtime_dir().join(format!("inbox-{session_id}"))
+}
+
+/// Overrides Relay's runtime folder (inboxes, flags, control socket), so a
+/// test instance's session 1 never shares files with the user's session 1.
+pub const RUNTIME_DIR_ENV: &str = "RELAY_RUNTIME_DIR";
+
+pub fn runtime_dir() -> PathBuf {
+    let dir = std::env::var_os(RUNTIME_DIR_ENV).map_or_else(
+        || {
+            dirs::runtime_dir()
+                .unwrap_or_else(std::env::temp_dir)
+                .join("relay")
+        },
+        PathBuf::from,
+    );
     let _ = std::fs::create_dir_all(&dir);
-    dir.join(format!("inbox-{session_id}"))
+    dir
 }
 
 /// Reads complete new lines of `path` past `offset`, keeping a partial line.
@@ -130,29 +143,132 @@ pub fn spawn_tailer(
     });
 }
 
-/// Runs engine actions in order on a background thread (they contain waits).
-pub fn run_actions(writer: PtyWriter, actions: Vec<Action>) {
-    if actions.is_empty() {
-        return;
-    }
-    thread::spawn(move || {
-        for a in actions {
-            match a {
-                Action::Send(text) if text.contains('\n') => {
-                    // Bracketed paste keeps newlines from submitting early.
-                    writer.write(format!("\x1b[200~{text}\x1b[201~").as_bytes());
-                    thread::sleep(ENTER_DELAY);
-                    writer.write(b"\r");
+/// One input job for a terminal: engine actions (with their waits) or raw
+/// bytes such as Ctrl+U.
+enum Job {
+    Actions(Vec<Action>),
+    /// Empty Claude's input box.
+    Clear,
+    Raw(Vec<u8>),
+}
+
+/// Writes to one terminal strictly in order on its own thread. Separate
+/// threads per write let a Ctrl+U land inside a `/goal` being typed (between
+/// its text and its Enter), wiping it and leaving the leg running forever.
+pub struct InputQueue(std::sync::mpsc::Sender<Job>);
+
+impl InputQueue {
+    /// `screen` reads the terminal's visible text, to see Claude's input box.
+    pub fn new(writer: PtyWriter, screen: impl Fn() -> String + Send + 'static) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        // Ends when the queue (its session) is dropped.
+        thread::spawn(move || {
+            for job in rx {
+                match job {
+                    Job::Actions(actions) => run_now(&writer, &screen, actions),
+                    Job::Clear => clear_box(&writer, &screen),
+                    Job::Raw(bytes) => writer.write(&bytes),
                 }
-                Action::Send(text) => {
-                    writer.write(text.as_bytes());
-                    thread::sleep(ENTER_DELAY);
-                    writer.write(b"\r");
-                }
-                Action::Key(Key::CtrlB) => writer.write(&[0x02]),
-                Action::Key(Key::Esc) => writer.write(&[0x1b]),
-                Action::WaitMs(ms) => thread::sleep(Duration::from_millis(ms)),
             }
+        });
+        Self(tx)
+    }
+
+    pub fn actions(&self, actions: Vec<Action>) {
+        if !actions.is_empty() {
+            let _ = self.0.send(Job::Actions(actions));
         }
-    });
+    }
+
+    pub fn clear(&self) {
+        let _ = self.0.send(Job::Clear);
+    }
+
+    pub fn raw(&self, bytes: &[u8]) {
+        let _ = self.0.send(Job::Raw(bytes.to_vec()));
+    }
+}
+
+/// Ctrl+U: empties the line in Claude's input box.
+const CLEAR_LINE: u8 = 0x15;
+
+/// Most Ctrl+U presses spent emptying the input box.
+const CLEAR_MAX: usize = 40;
+/// Between presses: a burst of control keys reads as a paste, and Claude
+/// Code then keeps them as text ("Removed 40 invisible characters").
+const CLEAR_GAP: Duration = Duration::from_millis(25);
+
+/// Empties Claude's input box one visual line at a time (each Ctrl+U clears
+/// one line of a wrapped prompt), stopping once the screen shows it empty.
+fn clear_box(writer: &PtyWriter, screen: &impl Fn() -> String) {
+    for _ in 0..CLEAR_MAX {
+        if input_box(&screen()).is_none_or(|t| t.is_empty()) {
+            return;
+        }
+        writer.write(&[CLEAR_LINE]);
+        thread::sleep(CLEAR_GAP);
+    }
+}
+
+fn run_now(writer: &PtyWriter, screen: &impl Fn() -> String, actions: Vec<Action>) {
+    for a in actions {
+        // Leftover text in the input box would be glued to the prompt:
+        // "y e/goal ..." no longer starts with `/`, so the hook stacks it and
+        // the leg never runs. Claude Code keeps cleared text for Ctrl+Y.
+        if matches!(a, Action::Send(_)) {
+            clear_box(writer, screen);
+        }
+        match a {
+            Action::Send(text) if text.contains('\n') => {
+                // Bracketed paste keeps newlines from submitting early.
+                writer.write(format!("\x1b[200~{text}\x1b[201~").as_bytes());
+                thread::sleep(ENTER_DELAY);
+                writer.write(b"\r");
+            }
+            Action::Send(text) => {
+                writer.write(text.as_bytes());
+                thread::sleep(ENTER_DELAY);
+                writer.write(b"\r");
+            }
+            Action::Key(Key::CtrlB) => writer.write(&[0x02]),
+            Action::Key(Key::Esc) => writer.write(&[0x1b]),
+            Action::WaitMs(ms) => thread::sleep(Duration::from_millis(ms)),
+        }
+    }
+}
+
+/// The text in Claude's input box on a screen dump: the lines between the
+/// last two horizontal rules, the first starting with the `❯` prompt. `None`
+/// when no input box shows (a dialog is open).
+pub fn input_box(screen: &str) -> Option<String> {
+    let lines: Vec<&str> = screen.lines().collect();
+    let rules: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.starts_with("\u{2500}\u{2500}\u{2500}"))
+        .map(|(i, _)| i)
+        .collect();
+    let [.., top, bottom] = rules[..] else {
+        return None;
+    };
+    let body = &lines[top + 1..bottom];
+    let first = body.first()?.strip_prefix("\u{276f}")?;
+    let rest = body[1..].iter().map(|l| l.trim());
+    let text: Vec<&str> = std::iter::once(first.trim()).chain(rest).collect();
+    Some(text.join(" ").trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::input_box;
+
+    #[test]
+    fn reads_the_input_box_and_sees_a_dialog_as_none() {
+        let idle = "done\n\u{2500}\u{2500}\u{2500}\u{2500}\n\u{276f} /goal fix the\n  footer\n\u{2500}\u{2500}\u{2500}\u{2500}\n  mode";
+        assert_eq!(input_box(idle).as_deref(), Some("/goal fix the footer"));
+        let empty = "\u{2500}\u{2500}\u{2500}\n\u{276f}\n\u{2500}\u{2500}\u{2500}\n";
+        assert_eq!(input_box(empty).as_deref(), Some(""));
+        let dialog = "\u{2500}\u{2500}\u{2500}\n Bash command\n Do you want to proceed?\n \u{276f} 1. Yes\n esc to cancel";
+        assert_eq!(input_box(dialog), None);
+    }
 }

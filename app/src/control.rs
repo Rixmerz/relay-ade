@@ -1,0 +1,419 @@
+//! `relay ctl`: a local socket an agent (or a script) uses to drive a running
+//! Relay the way a person would, and to read back what happened. Requests run
+//! on the UI thread through the same functions the widgets call, so a scripted
+//! test exercises the real code paths, not a copy of them.
+//!
+//! Protocol: one JSON object per line in, one JSON object per line out. The
+//! socket lives in Relay's runtime folder with owner-only permissions.
+
+use crate::board::{self, CardAction};
+use crate::session::{self, Incoming};
+use crate::{App, hook};
+use relay_core::engine::{Action, Key};
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
+
+/// How long a client waits for the UI thread to answer.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Trace entries kept for `log`.
+const TRACE_CAP: usize = 4000;
+
+pub fn socket_path() -> PathBuf {
+    session::runtime_dir().join("control.sock")
+}
+
+/// A request waiting for the UI thread, with where to send the answer.
+pub struct Request {
+    cmd: Value,
+    reply: Sender<Value>,
+}
+
+/// What Relay did, in order: events in, actions out, ctl requests. `log`
+/// returns the entries after a sequence number, so a test can wait for one.
+#[derive(Default)]
+pub struct Trace {
+    next: u64,
+    entries: VecDeque<(u64, i64, String)>,
+}
+
+impl Trace {
+    pub fn push(&mut self, session: i64, what: String) {
+        log::debug!("[{session}] {what}");
+        self.next += 1;
+        self.entries.push_back((self.next, session, what));
+        if self.entries.len() > TRACE_CAP {
+            self.entries.pop_front();
+        }
+    }
+
+    fn after(&self, seq: u64) -> Vec<Value> {
+        self.entries
+            .iter()
+            .filter(|(n, _, _)| *n > seq)
+            .map(|(n, s, w)| json!({"seq": n, "session": s, "what": w}))
+            .collect()
+    }
+}
+
+/// Listens on the socket; each request is handed to the UI thread, which is
+/// woken to answer it. Returns the receiving end the UI drains.
+pub fn serve(ctx: eframe::egui::Context) -> Option<Receiver<Request>> {
+    let path = socket_path();
+    // Another Relay answering here owns the socket: leave it alone.
+    if UnixStream::connect(&path).is_ok() {
+        log::warn!("relay ctl: {} is in use, control is off", path.display());
+        return None;
+    }
+    let _ = std::fs::remove_file(&path);
+    let listener = match UnixListener::bind(&path) {
+        Ok(l) => l,
+        Err(e) => {
+            log::warn!("relay ctl: cannot listen on {}: {e}", path.display());
+            return None;
+        }
+    };
+    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let tx = tx.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || client_loop(stream, &tx, &ctx));
+        }
+    });
+    Some(rx)
+}
+
+fn client_loop(stream: UnixStream, tx: &Sender<Request>, ctx: &eframe::egui::Context) {
+    let Ok(mut out) = stream.try_clone() else {
+        return;
+    };
+    for line in BufReader::new(stream).lines() {
+        let Ok(line) = line else { return };
+        let answer = match serde_json::from_str::<Value>(&line) {
+            Ok(cmd) => {
+                let (reply, wait) = channel();
+                if tx.send(Request { cmd, reply }).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
+                wait.recv_timeout(REPLY_TIMEOUT)
+                    .unwrap_or_else(|_| json!({"error": "the UI did not answer in time"}))
+            }
+            Err(e) => json!({"error": format!("not JSON: {e}")}),
+        };
+        if writeln!(out, "{answer}").is_err() {
+            return;
+        }
+    }
+}
+
+/// Answers every request waiting for the UI thread.
+pub fn drain(app: &mut App) {
+    let Some(rx) = app.control.take() else { return };
+    while let Ok(req) = rx.try_recv() {
+        let verb = req.cmd["cmd"].as_str().unwrap_or_default().to_string();
+        let sid = req.cmd["session"].as_i64().unwrap_or(0);
+        app.trace.push(sid, format!("ctl {}", req.cmd));
+        let answer = handle(app, &verb, &req.cmd).unwrap_or_else(|e| json!({"error": e}));
+        let _ = req.reply.send(answer);
+    }
+    app.control = Some(rx);
+}
+
+type Answer = Result<Value, String>;
+
+fn handle(app: &mut App, verb: &str, c: &Value) -> Answer {
+    match verb {
+        "state" => Ok(state(app)),
+        "log" => Ok(json!({"entries": app.trace.after(c["after"].as_u64().unwrap_or(0))})),
+        "add_project" => add_project(app, c),
+        "open" | "select" => {
+            let sid = session_arg(app, c)?;
+            if verb == "open" {
+                let ctx = app.egui_ctx.clone().ok_or("the window has not drawn yet")?;
+                app.open_session(&ctx, sid);
+            }
+            app.selected = Some(sid);
+            Ok(json!({"ok": true}))
+        }
+        "add" => {
+            let sid = session_arg(app, c)?;
+            let text = str_arg(c, "text")?;
+            let actions = app.board(sid).add_goal(text);
+            app.apply(sid, actions);
+            Ok(json!({"id": app.board(sid).goals().last().map(|g| g.id)}))
+        }
+        "stack" => {
+            // Exactly what the hook does: a line in the session's inbox.
+            let sid = session_arg(app, c)?;
+            let line = format!("{}\n", str_arg(c, "text")?.replace('\n', " "));
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(session::inbox_path(sid))
+                .map_err(|e| e.to_string())?;
+            f.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
+            Ok(json!({"ok": true}))
+        }
+        "card" => card(app, c),
+        "autorun" => {
+            let sid = session_arg(app, c)?;
+            let on = c["on"].as_bool().ok_or("missing \"on\"")?;
+            let actions = app.board(sid).set_autorun(on);
+            app.apply(sid, actions);
+            Ok(json!({"autorun": on}))
+        }
+        "type" | "key" => terminal_input(app, verb, c),
+        "screen" => {
+            let sid = session_arg(app, c)?;
+            let live = app.live.get(&sid).ok_or("the session is not open")?;
+            Ok(json!({"text": live.terminal.screen_text()}))
+        }
+        "" => Err("missing \"cmd\"".into()),
+        other => Err(format!("unknown cmd {other:?}; see `relay ctl help`")),
+    }
+}
+
+fn session_arg(app: &App, c: &Value) -> Result<i64, String> {
+    c["session"]
+        .as_i64()
+        .or(app.selected)
+        .ok_or_else(|| "missing \"session\"".into())
+}
+
+fn str_arg<'a>(c: &'a Value, key: &str) -> Result<&'a str, String> {
+    c[key].as_str().ok_or_else(|| format!("missing \"{key}\""))
+}
+
+fn add_project(app: &mut App, c: &Value) -> Answer {
+    let name = str_arg(c, "name")?;
+    let dir = str_arg(c, "dir")?;
+    let p = app.store.add_project(name).map_err(|e| e.to_string())?;
+    let r = app.store.add_route(p, dir).map_err(|e| e.to_string())?;
+    let s = app
+        .store
+        .add_session(r, "claude 1", Some(&uuid::Uuid::new_v4().to_string()))
+        .map_err(|e| e.to_string())?;
+    Ok(json!({"project": p, "route": r, "session": s}))
+}
+
+fn card(app: &mut App, c: &Value) -> Answer {
+    let sid = session_arg(app, c)?;
+    let id = c["id"].as_i64();
+    let need = || id.ok_or_else(|| "missing \"id\"".to_string());
+    let action = match str_arg(c, "action")? {
+        "pass" => CardAction::SendNow(need()?),
+        "delete" => CardAction::Delete(need()?),
+        "retry" => CardAction::Retry(need()?),
+        "halt" => CardAction::Halt,
+        "move" => {
+            let to = c["to"].as_u64().ok_or("missing \"to\"")? as usize;
+            CardAction::Move(need()?, to)
+        }
+        "edit" => CardAction::Edit(need()?, str_arg(c, "text")?.to_string()),
+        other => return Err(format!("unknown card action {other:?}")),
+    };
+    let refused = matches!(action, CardAction::SendNow(_)) && app.dialog_open(sid);
+    board::run_action(app, sid, action);
+    if refused {
+        return Err(app.error.clone().unwrap_or_default());
+    }
+    Ok(json!({"ok": true}))
+}
+
+fn terminal_input(app: &mut App, verb: &str, c: &Value) -> Answer {
+    let sid = session_arg(app, c)?;
+    let live = app.live.get(&sid).ok_or("the session is not open")?;
+    let actions = if verb == "type" {
+        let text = str_arg(c, "text")?;
+        if c["enter"].as_bool().unwrap_or(true) {
+            vec![Action::Send(text.to_string())]
+        } else {
+            live.input.raw(text.as_bytes());
+            Vec::new()
+        }
+    } else {
+        match str_arg(c, "key")? {
+            "esc" => vec![Action::Key(Key::Esc)],
+            "enter" => {
+                live.input.raw(b"\r");
+                Vec::new()
+            }
+            "ctrl-c" => {
+                live.input.raw(&[0x03]);
+                Vec::new()
+            }
+            "ctrl-u" => {
+                live.input.raw(&[0x15]);
+                Vec::new()
+            }
+            other => return Err(format!("unknown key {other:?}")),
+        }
+    };
+    // Typed like a person: no Relay mark, so the hook judges it as the user's.
+    live.input.actions(actions);
+    Ok(json!({"ok": true}))
+}
+
+fn state(app: &mut App) -> Value {
+    let mut sessions = Vec::new();
+    let projects = app.store.projects().unwrap_or_default();
+    for p in projects {
+        for r in app.store.routes(p.id).unwrap_or_default() {
+            for s in app.store.sessions(r.id).unwrap_or_default() {
+                sessions.push(session_state(app, &p.name, &r.path, &s));
+            }
+        }
+    }
+    json!({
+        "selected": app.selected,
+        "window_focused": app.window_focused,
+        "error": app.error,
+        "sessions": sessions,
+    })
+}
+
+fn session_state(
+    app: &mut App,
+    project: &str,
+    path: &str,
+    s: &relay_store::Session,
+) -> Value {
+    let live = app.is_live(s.id);
+    let needs_you = app.needs_you.get(&s.id).cloned();
+    let inbox = session::inbox_path(s.id);
+    let flags = json!({
+        "busy": hook::busy_flag(&inbox).exists(),
+        "sent_marker": std::fs::read_to_string(hook::sent_marker(&inbox)).ok(),
+    });
+    let b = app.board(s.id);
+    let goals: Vec<Value> = b
+        .goals()
+        .iter()
+        .map(|g| {
+            json!({
+                "id": g.id, "text": g.text, "status": format!("{:?}", g.status),
+                "stacked": g.stacked, "checkpoint": g.checkpoint,
+                "reason": g.reason, "summary": g.summary,
+            })
+        })
+        .collect();
+    json!({
+        "id": s.id, "name": s.name, "project": project, "path": path,
+        "claude_id": s.claude_id, "live": live, "needs_you": needs_you,
+        "busy": b.is_busy(), "autorun": b.autorun,
+        "plain": b.plain_leg().map(|(t, seen)| json!({"text": t, "seen": seen})),
+        "activity": b.activity().map(|(n, d)| json!({"tool": n, "detail": d})),
+        "rate_limited": b.rate_limited(),
+        "hook_files": flags, "goals": goals,
+    })
+}
+
+/// One line for the trace about an event a session sent the UI.
+pub fn describe(ev: &Incoming) -> String {
+    match ev {
+        Incoming::Transcript(t) => format!("event {t:?}"),
+        Incoming::Stacked(t) => format!("stacked {t:?}"),
+        Incoming::NeedsYou(m) => format!("needs you {m:?}"),
+        Incoming::Gate {
+            milestone, code, ..
+        } => format!("gate milestone={milestone} code={code:?}"),
+    }
+}
+
+const HELP: &str = r#"relay ctl: drive a running Relay and read what it did.
+
+  relay ctl [--socket PATH] <cmd> [key=value ...]
+  relay ctl [--socket PATH] --json '<request>'
+
+Commands (session defaults to the selected one):
+  state                                 sessions, legs, flags, activity
+  log after=N                           trace entries after sequence N
+  add_project name=N dir=PATH           a project with one Claude session
+  open session=N | select session=N
+  add session=N text=T                  a leg added in Relay
+  stack session=N text=T                a leg as the hook writes it
+  card session=N action=pass|delete|retry|halt|move|edit id=N [to=N] [text=T]
+  autorun session=N on=true|false
+  type session=N text=T [enter=false]   typed into the terminal like a person
+  key session=N key=esc|enter|ctrl-c|ctrl-u
+  screen session=N                      the terminal's visible text
+
+Run a test instance apart from your own with RELAY_DATA_DIR and
+RELAY_RUNTIME_DIR, and point --socket at its runtime folder."#;
+
+/// The `relay ctl` client. Returns the process exit code.
+pub fn client(args: &[String]) -> i32 {
+    let mut socket = socket_path();
+    let mut rest = args;
+    if let [flag, path, tail @ ..] = rest
+        && flag == "--socket"
+    {
+        socket = PathBuf::from(path);
+        rest = tail;
+    }
+    let request = match rest {
+        [] => {
+            println!("{HELP}");
+            return 0;
+        }
+        [h, ..] if h == "help" || h == "--help" || h == "-h" => {
+            println!("{HELP}");
+            return 0;
+        }
+        [flag, raw] if flag == "--json" => match serde_json::from_str::<Value>(raw) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("relay ctl: not JSON: {e}");
+                return 2;
+            }
+        },
+        [cmd, pairs @ ..] => {
+            let mut req = serde_json::Map::new();
+            req.insert("cmd".into(), json!(cmd));
+            for p in pairs {
+                let Some((k, v)) = p.split_once('=') else {
+                    eprintln!("relay ctl: expected key=value, got {p:?}");
+                    return 2;
+                };
+                // Numbers and booleans as such; anything else is text.
+                let val = serde_json::from_str::<Value>(v)
+                    .ok()
+                    .filter(|x| x.is_number() || x.is_boolean())
+                    .unwrap_or_else(|| json!(v));
+                req.insert(k.into(), val);
+            }
+            Value::Object(req)
+        }
+    };
+    let mut stream = match UnixStream::connect(&socket) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("relay ctl: no Relay at {}: {e}", socket.display());
+            return 1;
+        }
+    };
+    let _ = stream.set_read_timeout(Some(REPLY_TIMEOUT + Duration::from_secs(2)));
+    if writeln!(stream, "{request}").is_err() {
+        eprintln!("relay ctl: cannot send the request");
+        return 1;
+    }
+    let mut line = String::new();
+    if BufReader::new(stream).read_line(&mut line).is_err() || line.is_empty() {
+        eprintln!("relay ctl: no answer");
+        return 1;
+    }
+    let answer: Value = serde_json::from_str(&line).unwrap_or(json!({"raw": line}));
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&answer).unwrap_or(line)
+    );
+    i32::from(answer.get("error").is_some())
+}

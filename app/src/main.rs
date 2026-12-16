@@ -5,6 +5,7 @@ mod fonts;
 mod hook;
 mod intro;
 mod milestones;
+mod control;
 mod notify;
 mod overview;
 mod palette;
@@ -92,6 +93,8 @@ fn shell_quote(path: &str) -> String {
 /// A session whose terminal is running.
 struct Live {
     terminal: Terminal,
+    /// Every write to the terminal goes through here, in order.
+    input: session::InputQueue,
     stop_tailer: Arc<AtomicBool>,
 }
 
@@ -111,6 +114,9 @@ pub struct App {
     /// Whether the Relay window has keyboard focus; notifications only go out
     /// while it does not.
     window_focused: bool,
+    /// When `ui` last ran. A window on another workspace gets no frames, so
+    /// the ticker treats a long gap as "not looking" (notifications go out).
+    last_frame: std::time::Instant,
     /// Panels folded away with Ctrl+Shift+B (sidebar) and Ctrl+Shift+G (relay).
     hide_sidebar: bool,
     hide_board: bool,
@@ -135,6 +141,16 @@ pub struct App {
     /// For worker threads (gates) to wake the UI when they answer.
     pub(crate) egui_ctx: Option<egui::Context>,
     pub(crate) intro: intro::IntroState,
+    /// Requests from `relay ctl`, answered on the UI thread.
+    control: Option<std::sync::mpsc::Receiver<control::Request>>,
+    /// What Relay did, for `relay ctl log`.
+    pub(crate) trace: control::Trace,
+    /// Prompts typed into a terminal and not yet seen leaving its input box:
+    /// (text, when typed or last retried, Enter retries so far).
+    unsent: HashMap<i64, (String, std::time::Instant, u8)>,
+    /// Actions held while the terminal shows no input box (Claude starting,
+    /// or a dialog whose default answer an Enter would pick).
+    held: HashMap<i64, Vec<Action>>,
 }
 
 /// Path of the running binary for the hook to call. After a rebuild while relay
@@ -172,7 +188,17 @@ fn font_key(session_id: i64) -> String {
     format!("font_size:{session_id}")
 }
 
+/// Overrides where Relay keeps its database, for an isolated test instance.
+const DATA_DIR_ENV: &str = "RELAY_DATA_DIR";
+
 fn db_path() -> PathBuf {
+    // A test instance gets its own database so it never resumes or rewrites
+    // the user's sessions.
+    if let Some(dir) = std::env::var_os(DATA_DIR_ENV) {
+        let dir = PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        return dir.join("relay.db");
+    }
     let data = dirs::data_dir().unwrap_or_else(std::env::temp_dir);
     let dir = data.join("relay");
     let db = dir.join("relay.db");
@@ -210,6 +236,7 @@ impl App {
             rx,
             focus_terminal: false,
             window_focused: true,
+            last_frame: std::time::Instant::now(),
             hide_sidebar: false,
             hide_board: false,
             ui_state: Default::default(),
@@ -224,6 +251,10 @@ impl App {
             milestones_view: Default::default(),
             egui_ctx: None,
             intro: Default::default(),
+            control: None,
+            trace: control::Trace::default(),
+            unsent: HashMap::new(),
+            held: HashMap::new(),
         }
     }
 
@@ -397,6 +428,7 @@ impl App {
         self.live.insert(
             session_id,
             Live {
+                input: session::InputQueue::new(terminal.writer(), terminal.screen_reader()),
                 terminal,
                 stop_tailer: stop,
             },
@@ -462,8 +494,30 @@ impl App {
                 }
             }
         }
+        let typing = actions.iter().any(|a| matches!(a, Action::Send(_)));
+        let no_box = self
+            .live
+            .get(&session_id)
+            .is_some_and(|l| session::input_box(&l.terminal.screen_text()).is_none());
+        if typing && (no_box || self.held.contains_key(&session_id)) {
+            self.trace
+                .push(session_id, format!("held until the input box shows {actions:?}"));
+            self.held.entry(session_id).or_default().extend(actions);
+            self.persist(session_id);
+            return;
+        }
+        if !actions.is_empty() {
+            self.trace.push(session_id, format!("actions {actions:?}"));
+        }
+        if let Some(t) = actions.iter().rev().find_map(|a| match a {
+            Action::Send(t) => Some(t.clone()),
+            _ => None,
+        }) {
+            self.unsent
+                .insert(session_id, (t, std::time::Instant::now(), 0));
+        }
         if let Some(l) = self.live.get(&session_id) {
-            session::run_actions(l.terminal.writer(), actions);
+            l.input.actions(actions);
         }
         self.persist(session_id);
     }
@@ -476,6 +530,7 @@ impl App {
 
     fn drain_events(&mut self) {
         while let Ok(SessionEvent { session_id, event }) = self.rx.try_recv() {
+            self.trace.push(session_id, control::describe(&event));
             let actions = match event {
                 Incoming::Transcript(ev) => self.on_transcript(session_id, ev),
                 Incoming::Gate {
@@ -503,7 +558,7 @@ impl App {
                 Incoming::Stacked(text) => {
                     // Claude puts a blocked prompt back in its input box.
                     if let Some(l) = self.live.get(&session_id) {
-                        l.terminal.writer().write(&[0x15]);
+                        l.input.clear();
                     }
                     // Stacking from Claude's prompt means "run this next":
                     // the baton passes on its own, no switch to remember.
@@ -512,7 +567,6 @@ impl App {
                     if let Some(id) = board.goals().last().map(|g| g.id) {
                         board.mark_stacked(id);
                     }
-                    self.needs_you.remove(&session_id);
                     let board = self.board(session_id);
                     if !board.autorun {
                         actions.extend(board.set_autorun(true));
@@ -676,9 +730,7 @@ impl App {
             return;
         }
         if let Some(l) = self.selected.and_then(|s| self.live.get(&s)) {
-            l.terminal
-                .writer()
-                .write(format!("{} ", dropped.join(" ")).as_bytes());
+            l.input.raw(format!("{} ", dropped.join(" ")).as_bytes());
             self.focus_terminal = true;
         }
     }
@@ -1041,13 +1093,125 @@ impl App {
     }
 }
 
+/// How long a typed prompt may sit in the input box before Enter is pressed again.
+const UNSENT_CHECK: std::time::Duration = std::time::Duration::from_secs(3);
+const UNSENT_RETRIES: u8 = 3;
+
+/// How often the ticker advances the queue when no frame does it.
+const TICK: std::time::Duration = std::time::Duration::from_millis(200);
+/// A window that drew nothing for this long is not being looked at.
+const UNSEEN_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
+impl App {
+    /// The work that must go on while the window is hidden: a window on
+    /// another workspace gets no frames, and without this the queue, the
+    /// notifications and `relay ctl` all stopped until someone looked.
+    fn tick(&mut self) {
+        if self.last_frame.elapsed() > UNSEEN_AFTER {
+            self.window_focused = false;
+        }
+        control::drain(self);
+        self.drain_events();
+        if let Some(ctx) = self.egui_ctx.clone() {
+            self.timers(&ctx);
+        }
+        self.resend_stuck();
+        self.release_held();
+    }
+
+    /// Sends held actions once their terminal shows Claude's input box again.
+    fn release_held(&mut self) {
+        let ready: Vec<i64> = self
+            .held
+            .keys()
+            .copied()
+            .filter(|sid| match self.live.get(sid) {
+                Some(l) => session::input_box(&l.terminal.screen_text()).is_some(),
+                None => true,
+            })
+            .collect();
+        for sid in ready {
+            if let Some(actions) = self.held.remove(&sid)
+                && self.live.contains_key(&sid)
+            {
+                self.apply(sid, actions);
+            }
+        }
+    }
+
+    /// Presses Enter again on a prompt still sitting in Claude's input box.
+    /// A Claude that is still starting up drops the Enter, and the leg then
+    /// waits forever for a prompt that was never sent.
+    fn resend_stuck(&mut self) {
+        let due: Vec<i64> = self
+            .unsent
+            .iter()
+            .filter(|(_, (_, at, _))| at.elapsed() > UNSENT_CHECK)
+            .map(|(id, _)| *id)
+            .collect();
+        for sid in due {
+            let Some((text, _, tries)) = self.unsent.remove(&sid) else {
+                continue;
+            };
+            let Some(l) = self.live.get(&sid) else { continue };
+            let boxed = session::input_box(&l.terminal.screen_text()).unwrap_or_default();
+            let head: String = text.chars().take(24).collect();
+            if boxed.is_empty() || !boxed.starts_with(head.trim()) {
+                continue;
+            }
+            if tries >= UNSENT_RETRIES {
+                self.trace.push(sid, format!("unsent after {tries} retries: {head}"));
+                continue;
+            }
+            self.trace.push(sid, format!("Enter again for unsent prompt: {head}"));
+            l.input.raw(b"\r");
+            self.unsent
+                .insert(sid, (text, std::time::Instant::now(), tries + 1));
+        }
+    }
+
+    /// Claude shows a dialog (permission, question) instead of its input box:
+    /// typed keys would answer it.
+    pub(crate) fn dialog_open(&self, sid: i64) -> bool {
+        self.needs_you.contains_key(&sid)
+            || self
+                .live
+                .get(&sid)
+                .is_some_and(|l| session::input_box(&l.terminal.screen_text()).is_none())
+    }
+}
+
+/// Owns the app for eframe and shares it with the ticker thread.
+struct Shell(std::sync::Arc<std::sync::Mutex<App>>);
+
+impl eframe::App for Shell {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let mut app = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        eframe::App::ui(&mut *app, ui, frame);
+    }
+}
+
+fn start_ticker(app: std::sync::Weak<std::sync::Mutex<App>>) {
+    std::thread::spawn(move || {
+        while let Some(app) = app.upgrade() {
+            app.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .tick();
+            drop(app);
+            std::thread::sleep(TICK);
+        }
+    });
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if self.egui_ctx.is_none() {
             self.egui_ctx = Some(ui.ctx().clone());
         }
         self.window_focused = ui.input(|i| i.viewport().focused.unwrap_or(true));
+        self.last_frame = std::time::Instant::now();
         self.shortcuts(ui);
+        control::drain(self);
         self.drain_events();
         self.timers(ui.ctx());
         self.drop_files(ui);
@@ -1154,8 +1318,11 @@ fn leg_progress(ui: &mut egui::Ui, legs: &[relay_core::engine::GoalStatus]) {
 }
 
 fn main() -> eframe::Result {
-    if std::env::args().nth(1).as_deref() == Some("hook") {
-        std::process::exit(hook::run());
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("hook") => std::process::exit(hook::run()),
+        Some("ctl") => std::process::exit(control::client(&args[1..])),
+        _ => {}
     }
     env_logger::init();
     let store = match Store::open(&db_path()) {
@@ -1182,11 +1349,15 @@ fn main() -> eframe::Result {
                 theme::set_light(&cc.egui_ctx, true);
             }
             let mut app = App::new(store);
+            app.control = control::serve(cc.egui_ctx.clone());
+            app.egui_ctx = Some(cc.egui_ctx.clone());
             app.reopen(&cc.egui_ctx);
             if !matches!(app.store.setting(intro::SEEN), Ok(Some(_))) {
                 intro::open(&mut app);
             }
-            Ok(Box::new(app))
+            let app = std::sync::Arc::new(std::sync::Mutex::new(app));
+            start_ticker(std::sync::Arc::downgrade(&app));
+            Ok(Box::new(Shell(app)))
         }),
     )
 }

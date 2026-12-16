@@ -63,6 +63,14 @@ pub fn parse_line(line: &str) -> Vec<TranscriptEvent> {
                     reason: a["reason"].as_str().map(str::to_string),
                 });
             }
+            // A prompt typed while Claude worked and taken into the running
+            // turn is recorded here, not as a user line.
+            if a["type"] == "queued_command"
+                && a["commandMode"] == "prompt"
+                && let Some(p) = a["prompt"].as_str()
+            {
+                out.push(TranscriptEvent::UserPrompt(p.to_string()));
+            }
         }
         Some("system") => match v["subtype"].as_str() {
             Some("stop_hook_summary") => out.push(TranscriptEvent::TurnEnd),
@@ -326,5 +334,14 @@ mod tests {
         assert!(parse_line(f).is_empty());
         let side = r#"{"type":"assistant","isSidechain":true,"message":{"content":[{"type":"text","text":"x"}]}}"#;
         assert!(parse_line(side).is_empty());
+    }
+
+    #[test]
+    fn a_prompt_taken_mid_turn_reads_as_a_user_prompt() {
+        let line = r#"{"type":"attachment","isSidechain":false,"attachment":{"type":"queued_command","prompt":"Reply with ping","commandMode":"prompt","humanTurn":true}}"#;
+        assert_eq!(
+            parse_line(line),
+            vec![TranscriptEvent::UserPrompt("Reply with ping".into())]
+        );
     }
 }
