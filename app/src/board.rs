@@ -45,6 +45,61 @@ pub struct BoardState {
     /// Queued goal whose text is being edited, and the draft.
     pub editing: Option<(i64, String)>,
     pub undo: Option<Undo>,
+    /// A prompt the hook just moved to the queue: (session, leg, when).
+    /// The toast offers to send it now instead.
+    pub stacked: Option<(i64, i64, Instant)>,
+}
+
+/// How long the "Added to the queue" toast stays.
+const STACKED_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// "Added to the queue" with Send now / Keep queued, for a prompt typed
+/// while Claude worked. Keeping it queued is the default: the toast goes.
+fn stacked_toast(app: &mut App, ui: &mut egui::Ui, sid: i64) {
+    let Some((s, id, at)) = app.board_state.stacked else {
+        return;
+    };
+    let queued = app
+        .board(s)
+        .goals()
+        .iter()
+        .find(|g| g.id == id && g.status == GoalStatus::Queued)
+        .map(|g| g.text.clone());
+    let Some(text) = queued.filter(|_| at.elapsed() < STACKED_WINDOW) else {
+        app.board_state.stacked = None;
+        return;
+    };
+    if s != sid {
+        return;
+    }
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(500));
+    let (mut now, mut keep) = (false, false);
+    egui::Frame::new()
+        .fill(RAISED())
+        .stroke(egui::Stroke::new(1.0, theme::BATON()))
+        .corner_radius(theme::R_CONTROL)
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            let short: String = text.chars().take(60).collect();
+            ui.label(RichText::new("Added to the queue").small().color(TEXT_2()));
+            ui.label(RichText::new(short).color(TEXT()));
+            ui.horizontal(|ui| {
+                now = ui
+                    .add(theme::primary_button("Send now"))
+                    .on_hover_text("Interrupt the running leg and run this one")
+                    .clicked();
+                keep = ui.button("Keep queued").clicked();
+            });
+        });
+    ui.add_space(6.0);
+    if now {
+        app.board_state.stacked = None;
+        let actions = app.board(sid).send_goal_now(id);
+        app.apply(sid, actions);
+    } else if keep {
+        app.board_state.stacked = None;
+    }
 }
 
 enum CardAction {
@@ -109,6 +164,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     header(app, ui, sid, live, autorun, &goals);
     ui.add_space(4.0);
     undo_toast(app, ui, sid);
+    stacked_toast(app, ui, sid);
     if goals.is_empty() {
         theme::empty_state(
             ui,

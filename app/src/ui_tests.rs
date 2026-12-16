@@ -1198,3 +1198,34 @@ fn render_intro() {
             .unwrap();
     }
 }
+
+#[test]
+fn a_stacked_prompt_offers_send_now() {
+    let (mut app, sid) = app_with_goals(&["running leg"]);
+    let actions = app.board(sid).set_autorun(true);
+    app.apply(sid, actions);
+    app.tx
+        .send(session::SessionEvent {
+            session_id: sid,
+            event: session::Incoming::Stacked("also fix the footer".into()),
+        })
+        .unwrap();
+    // The running card's spinner keeps repainting, so step instead of run.
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(360.0, 800.0))
+        .with_context_setup(crate::theme::install)
+        .build_ui_state(
+            |ui, app: &mut App| {
+                app.drain_events();
+                board::show(app, ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    h.get_by_label("Added to the queue");
+    h.get_by_label("Send now").click();
+    h.run_steps(3);
+    let doing = h.state_mut().board(sid).doing().map(|g| g.text.clone());
+    assert_eq!(doing.as_deref(), Some("also fix the footer"));
+    assert!(h.query_by_label("Added to the queue").is_none());
+}

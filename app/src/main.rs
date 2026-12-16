@@ -501,6 +501,14 @@ impl App {
                     if !board.autorun {
                         actions.extend(board.set_autorun(true));
                     }
+                    let last = board.goals().last().cloned();
+                    let last = last.as_ref();
+                    if let Some(g) =
+                        last.filter(|g| g.status == relay_core::engine::GoalStatus::Queued)
+                    {
+                        self.board_state.stacked =
+                            Some((session_id, g.id, std::time::Instant::now()));
+                    }
                     actions
                 }
             };
