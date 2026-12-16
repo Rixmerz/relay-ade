@@ -471,6 +471,7 @@ fn render_track_states() {
         status,
         summary: summary.map(Into::into),
         reason: None,
+        ..Goal::default()
     };
     *app.board(sid) = Engine::new(vec![
         goal(1, "Rename stax to Relay", GoalStatus::Done, Some("Crates, env vars and data dir renamed; old database migrated.")),
@@ -615,6 +616,7 @@ fn render_full_window() {
         status,
         summary: None,
         reason: None,
+        ..Goal::default()
     };
     for (w, ht, file) in [(1440.0, 900.0, "window-wide"), (900.0, 640.0, "window-narrow")] {
         let path = db.clone();

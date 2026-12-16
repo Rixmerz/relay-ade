@@ -47,6 +47,7 @@ mod tests {
             status,
             summary: None,
             reason: None,
+            ..Goal::default()
         }
     }
 

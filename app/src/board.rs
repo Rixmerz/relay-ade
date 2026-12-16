@@ -8,7 +8,7 @@ use crate::theme::{
     TEXT_2,
 };
 use eframe::egui::{self, Color32, RichText};
-use relay_core::engine::{Goal, GoalStatus};
+use relay_core::engine::{Goal, GoalStatus, now_secs};
 use std::time::Instant;
 
 const SUMMARY_PREVIEW: usize = 180;
@@ -132,6 +132,25 @@ fn header(app: &mut App, ui: &mut egui::Ui, sid: i64, live: bool, autorun: bool)
     ui.horizontal(|ui| {
         ui.label(RichText::new("Relay").font(theme::title(15.0)).color(TEXT));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let transcript = app
+                .store
+                .session(sid)
+                .ok()
+                .flatten()
+                .and_then(|s| s.claude_id)
+                .and_then(|uuid| crate::session::find_transcript(&uuid));
+            more_button(ui, |ui| {
+                let open = ui
+                    .add_enabled(transcript.is_some(), egui::Button::new("Open transcript"))
+                    .on_hover_text("The session's full Claude log, every leg included")
+                    .on_disabled_hover_text("No transcript yet: the session has not run");
+                if open.clicked()
+                    && let Some(path) = &transcript
+                    && let Err(e) = std::process::Command::new("xdg-open").arg(path).spawn()
+                {
+                    log::warn!("cannot open transcript: {e}");
+                }
+            });
             let mut on = autorun;
             let toggle = ui
                 .add_enabled(live, egui::Checkbox::new(&mut on, "Auto-pass"))
@@ -245,10 +264,11 @@ fn running_card(ui: &mut egui::Ui, g: &Goal, busy: bool, number: usize) {
             if busy {
                 ui.spinner();
             }
-            let state = if busy {
-                "Running"
-            } else {
-                "Running · waiting for the turn to end"
+            let since = g.started_at.map(|t| elapsed(now_secs() - t));
+            let state = match (busy, since) {
+                (true, Some(d)) => format!("Running · {d}"),
+                (true, None) => "Running".to_string(),
+                (false, _) => "Running · waiting for the turn to end".to_string(),
             };
             ui.label(RichText::new(state).small().color(BATON_TEXT));
         });
@@ -524,7 +544,20 @@ fn done_card(ui: &mut egui::Ui, st: &mut BoardState, g: &Goal, action: &mut Opti
     ui.add_space(6.0);
 }
 
+/// A duration in words that fit a card: "40 s", "12 min", "2 h 5 min".
+fn elapsed(secs: i64) -> String {
+    let s = secs.max(0);
+    match s {
+        0..60 => format!("{s} s"),
+        60..3600 => format!("{} min", s / 60),
+        _ => format!("{} h {} min", s / 3600, (s % 3600) / 60),
+    }
+}
+
 fn summary(ui: &mut egui::Ui, g: &Goal) {
+    if let (Some(a), Some(b)) = (g.started_at, g.finished_at) {
+        ui.label(RichText::new(format!("Took {}", elapsed(b - a))).small().color(MUTED));
+    }
     if let Some(s) = &g.summary {
         let s = plain(s);
         let long = s.chars().count() > SUMMARY_PREVIEW;
@@ -540,5 +573,18 @@ fn summary(ui: &mut egui::Ui, g: &Goal) {
     if let Some(r) = &g.reason {
         ui.label(RichText::new(plain(r)).small().color(MUTED))
             .on_hover_text("Why the /goal evaluator marked it met");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::elapsed;
+
+    #[test]
+    fn durations_read_in_words() {
+        assert_eq!(elapsed(-3), "0 s");
+        assert_eq!(elapsed(59), "59 s");
+        assert_eq!(elapsed(60 * 12 + 5), "12 min");
+        assert_eq!(elapsed(3600 * 2 + 60 * 5), "2 h 5 min");
     }
 }

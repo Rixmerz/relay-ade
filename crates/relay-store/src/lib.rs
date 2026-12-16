@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS goals (
   session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   id INTEGER NOT NULL, position INTEGER NOT NULL, text TEXT NOT NULL,
   status TEXT NOT NULL, summary TEXT, reason TEXT,
+  started_at INTEGER, finished_at INTEGER,
   PRIMARY KEY (session_id, id));
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
@@ -69,6 +70,19 @@ fn status_from(s: &str) -> GoalStatus {
     }
 }
 
+/// Brings a database made by an older Relay up to the current schema.
+/// Columns are only ever added, so older builds can still read it.
+fn migrate(conn: &Connection) -> Result<()> {
+    let mut st = conn.prepare("SELECT name FROM pragma_table_info('goals')")?;
+    let cols: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<Result<_>>()?;
+    for col in ["started_at", "finished_at"] {
+        if !cols.iter().any(|c| c == col) {
+            conn.execute_batch(&format!("ALTER TABLE goals ADD COLUMN {col} INTEGER"))?;
+        }
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         Self::init(Connection::open(path)?)
@@ -81,6 +95,7 @@ impl Store {
     fn init(conn: Connection) -> Result<Self> {
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Self { conn })
     }
 
@@ -255,8 +270,9 @@ impl Store {
         tx.execute("DELETE FROM goals WHERE session_id=?1", [session_id])?;
         for (pos, g) in goals.iter().enumerate() {
             tx.execute(
-                "INSERT INTO goals(session_id, id, position, text, status, summary, reason)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO goals(session_id, id, position, text, status, summary, reason,
+                                   started_at, finished_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     session_id,
                     g.id,
@@ -264,7 +280,9 @@ impl Store {
                     g.text,
                     status_str(g.status),
                     g.summary,
-                    g.reason
+                    g.reason,
+                    g.started_at,
+                    g.finished_at
                 ],
             )?;
         }
@@ -273,7 +291,8 @@ impl Store {
 
     pub fn goals(&self, session_id: i64) -> Result<Vec<Goal>> {
         let mut st = self.conn.prepare(
-            "SELECT id, text, status, summary, reason FROM goals WHERE session_id=?1 ORDER BY position",
+            "SELECT id, text, status, summary, reason, started_at, finished_at
+             FROM goals WHERE session_id=?1 ORDER BY position",
         )?;
         st.query_map([session_id], |r| {
             let status: String = r.get(2)?;
@@ -283,6 +302,8 @@ impl Store {
                 status: status_from(&status),
                 summary: r.get(3)?,
                 reason: r.get(4)?,
+                started_at: r.get(5)?,
+                finished_at: r.get(6)?,
             })
         })?
         .collect()
@@ -292,6 +313,23 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_goal_tables_gain_the_time_columns() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE goals (session_id INTEGER NOT NULL, id INTEGER NOT NULL,
+             position INTEGER NOT NULL, text TEXT NOT NULL, status TEXT NOT NULL,
+             summary TEXT, reason TEXT, PRIMARY KEY (session_id, id));
+             INSERT INTO goals VALUES (1, 1, 0, 'old', 'done', NULL, NULL);",
+        )?;
+        let s = Store::init(conn)?;
+        let g = &s.goals(1)?[0];
+        assert_eq!((g.text.as_str(), g.started_at), ("old", None));
+        // Running it twice must not fail on columns that now exist.
+        migrate(&s.conn)?;
+        Ok(())
+    }
 
     #[test]
     fn tree_roundtrip_and_cascade() -> Result<()> {
@@ -312,6 +350,7 @@ mod tests {
             status: GoalStatus::Done,
             summary: Some("s".into()),
             reason: None,
+            ..Goal::default()
         };
         s.save_goals(sid, std::slice::from_ref(&g))?;
         assert_eq!(s.goals(sid)?, vec![g]);

@@ -5,14 +5,15 @@ use crate::transcript::TranscriptEvent;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum GoalStatus {
+    #[default]
     Queued,
     Doing,
     Done,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Goal {
     pub id: i64,
     pub text: String,
@@ -21,6 +22,19 @@ pub struct Goal {
     pub summary: Option<String>,
     /// The `/goal` evaluator's reason for marking it met.
     pub reason: Option<String>,
+    /// Unix seconds when the leg was last sent to Claude.
+    #[serde(default)]
+    pub started_at: Option<i64>,
+    /// Unix seconds when the leg was met.
+    #[serde(default)]
+    pub finished_at: Option<i64>,
+}
+
+/// Unix time in seconds, for leg timestamps.
+pub fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,8 +125,7 @@ impl Engine {
             id,
             text,
             status: GoalStatus::Queued,
-            summary: None,
-            reason: None,
+            ..Goal::default()
         });
         self.pump()
     }
@@ -229,6 +242,7 @@ impl Engine {
 
     fn start(&mut self, idx: usize) -> Action {
         self.goals[idx].status = GoalStatus::Doing;
+        self.goals[idx].started_at = Some(now_secs());
         self.busy = true;
         self.clear_pending = false;
         self.last_text = None;
@@ -298,6 +312,7 @@ impl Engine {
         g.status = GoalStatus::Done;
         g.summary = self.last_text.take();
         g.reason = reason;
+        g.finished_at = Some(now_secs());
         self.clear_pending = true;
     }
 
@@ -502,6 +517,7 @@ mod tests {
             status: GoalStatus::Doing,
             summary: None,
             reason: None,
+            ..Goal::default()
         };
         let mut e = Engine::new(vec![g]);
         assert_eq!(e.goals()[0].status, GoalStatus::Queued);
