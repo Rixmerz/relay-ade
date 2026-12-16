@@ -302,66 +302,68 @@ fn new_project_field(app: &mut App, ui: &mut egui::Ui) {
     };
     let mut create = false;
     let mut cancel = false;
-    let modal = egui::Modal::new(ui.scope_id().with("new-project")).show(ui.ctx(), |ui| {
-        ui.set_width(420.0);
-        ui.label(
-            RichText::new("New project")
-                .font(theme::title(16.0))
-                .color(TEXT()),
-        );
-        ui.add_space(12.0);
-        ui.label(RichText::new("Folder").color(TEXT_2()));
-        ui.horizontal(|ui| {
-            let path = ui.add(
-                egui::TextEdit::singleline(&mut form.folder)
-                    .hint_text("~/code/my-app")
-                    .desired_width(320.0),
+    let modal = egui::Modal::new(ui.scope_id().with("new-project"))
+        .frame(theme::dialog_frame())
+        .show(ui.ctx(), |ui| {
+            ui.set_width(420.0);
+            ui.label(
+                RichText::new("New project")
+                    .font(theme::title(16.0))
+                    .color(TEXT()),
             );
-            if std::mem::take(&mut form.focus) {
-                path.request_focus();
+            ui.add_space(12.0);
+            ui.label(RichText::new("Folder").color(TEXT_2()));
+            ui.horizontal(|ui| {
+                let path = ui.add(
+                    egui::TextEdit::singleline(&mut form.folder)
+                        .hint_text("~/code/my-app")
+                        .desired_width(320.0),
+                );
+                if std::mem::take(&mut form.focus) {
+                    path.request_focus();
+                }
+                if ui.button("Browse…").clicked()
+                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                {
+                    form.folder = dir.to_string_lossy().into_owned();
+                }
+            });
+            if !form.named {
+                form.name = folder_name(&form.folder);
             }
-            if ui.button("Browse…").clicked()
-                && let Some(dir) = rfd::FileDialog::new().pick_folder()
-            {
-                form.folder = dir.to_string_lossy().into_owned();
+            ui.add_space(8.0);
+            ui.label(RichText::new("Name").color(TEXT_2()));
+            let name = ui.add(
+                egui::TextEdit::singleline(&mut form.name)
+                    .hint_text("Taken from the folder")
+                    .desired_width(f32::INFINITY),
+            );
+            if name.changed() {
+                form.named = true;
             }
+            let dir = expand_home(&form.folder);
+            let valid_dir = dir.is_dir();
+            let problem = if form.folder.trim().is_empty() {
+                "Pick the folder Claude will work in."
+            } else if !valid_dir {
+                "That folder does not exist."
+            } else if form.name.trim().is_empty() {
+                "Give the project a name."
+            } else {
+                ""
+            };
+            ui.add_space(6.0);
+            ui.label(RichText::new(problem).small().color(MUTED()));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let ok = problem.is_empty();
+                create = ui
+                    .add_enabled(ok, theme::primary_button("Create project"))
+                    .clicked()
+                    || (ok && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                cancel = ui.button("Cancel").clicked();
+            });
         });
-        if !form.named {
-            form.name = folder_name(&form.folder);
-        }
-        ui.add_space(8.0);
-        ui.label(RichText::new("Name").color(TEXT_2()));
-        let name = ui.add(
-            egui::TextEdit::singleline(&mut form.name)
-                .hint_text("Taken from the folder")
-                .desired_width(f32::INFINITY),
-        );
-        if name.changed() {
-            form.named = true;
-        }
-        let dir = expand_home(&form.folder);
-        let valid_dir = dir.is_dir();
-        let problem = if form.folder.trim().is_empty() {
-            "Pick the folder Claude will work in."
-        } else if !valid_dir {
-            "That folder does not exist."
-        } else if form.name.trim().is_empty() {
-            "Give the project a name."
-        } else {
-            ""
-        };
-        ui.add_space(6.0);
-        ui.label(RichText::new(problem).small().color(MUTED()));
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            let ok = problem.is_empty();
-            create = ui
-                .add_enabled(ok, theme::primary_button("Create project"))
-                .clicked()
-                || (ok && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-            cancel = ui.button("Cancel").clicked();
-        });
-    });
     if modal.should_close() {
         cancel = true;
     }
@@ -380,48 +382,50 @@ fn settings_dialog(app: &mut App, ui: &mut egui::Ui) {
     };
     let sid = *sid;
     let (mut save, mut cancel) = (false, false);
-    let modal = egui::Modal::new(ui.scope_id().with("session-settings")).show(ui.ctx(), |ui| {
-        ui.set_width(420.0);
-        ui.label(
-            RichText::new("Session settings")
-                .font(theme::title(16.0))
-                .color(TEXT()),
-        );
-        ui.label(
-            RichText::new("Used the next time this session starts.")
-                .small()
-                .color(TEXT_2()),
-        );
-        ui.add_space(10.0);
-        let l = ui.label(RichText::new("Model").color(TEXT_2()));
-        ui.add(
-            egui::TextEdit::singleline(&mut opts.model)
-                .hint_text("Claude's default (e.g. opus, sonnet)")
-                .desired_width(f32::INFINITY),
-        )
-        .labelled_by(l.id);
-        ui.add_space(8.0);
-        ui.label(RichText::new("Permissions").color(TEXT_2()));
-        for (mode, what) in MODES {
-            theme::with_marks(ui, |ui| {
-                ui.radio_value(&mut opts.mode, mode.to_string(), what)
+    let modal = egui::Modal::new(ui.scope_id().with("session-settings"))
+        .frame(theme::dialog_frame())
+        .show(ui.ctx(), |ui| {
+            ui.set_width(420.0);
+            ui.label(
+                RichText::new("Session settings")
+                    .font(theme::title(16.0))
+                    .color(TEXT()),
+            );
+            ui.label(
+                RichText::new("Used the next time this session starts.")
+                    .small()
+                    .color(TEXT_2()),
+            );
+            ui.add_space(10.0);
+            let l = ui.label(RichText::new("Model").color(TEXT_2()));
+            ui.add(
+                egui::TextEdit::singleline(&mut opts.model)
+                    .hint_text("Claude's default (e.g. opus, sonnet)")
+                    .desired_width(f32::INFINITY),
+            )
+            .labelled_by(l.id);
+            ui.add_space(8.0);
+            ui.label(RichText::new("Permissions").color(TEXT_2()));
+            for (mode, what) in MODES {
+                theme::with_marks(ui, |ui| {
+                    ui.radio_value(&mut opts.mode, mode.to_string(), what)
+                });
+            }
+            ui.add_space(8.0);
+            let l = ui.label(RichText::new("Extra flags").color(TEXT_2()));
+            ui.add(
+                egui::TextEdit::singleline(&mut opts.extra)
+                    .hint_text("--add-dir ../shared")
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(f32::INFINITY),
+            )
+            .labelled_by(l.id);
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                save = ui.add(theme::primary_button("Save")).clicked();
+                cancel = ui.button("Cancel").clicked();
             });
-        }
-        ui.add_space(8.0);
-        let l = ui.label(RichText::new("Extra flags").color(TEXT_2()));
-        ui.add(
-            egui::TextEdit::singleline(&mut opts.extra)
-                .hint_text("--add-dir ../shared")
-                .font(egui::TextStyle::Monospace)
-                .desired_width(f32::INFINITY),
-        )
-        .labelled_by(l.id);
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            save = ui.add(theme::primary_button("Save")).clicked();
-            cancel = ui.button("Cancel").clicked();
         });
-    });
     if save {
         if let Some((_, opts)) = app.ui_state.settings.take() {
             let r = opts.save(&app.store, sid);
@@ -440,44 +444,46 @@ fn worktree_dialog(app: &mut App, ui: &mut egui::Ui) {
     };
     let (mut create, mut cancel) = (false, false);
     let path = worktree_path(&form.repo, &form.branch);
-    let modal = egui::Modal::new(ui.scope_id().with("worktree")).show(ui.ctx(), |ui| {
-        ui.set_width(440.0);
-        ui.label(
-            RichText::new("New session in a worktree")
-                .font(theme::title(16.0))
-                .color(TEXT()),
-        );
-        ui.add_space(10.0);
-        let l = ui.label(RichText::new("New branch").color(TEXT_2()));
-        let field = ui
-            .add(
-                egui::TextEdit::singleline(&mut form.branch)
-                    .hint_text("feature/login")
-                    .desired_width(f32::INFINITY),
-            )
-            .labelled_by(l.id);
-        if std::mem::take(&mut form.focus) {
-            field.request_focus();
-        }
-        let ok = !branch_slug(&form.branch).is_empty() && !path.exists();
-        let note = if branch_slug(&form.branch).is_empty() {
-            "Name the branch this session works on.".to_string()
-        } else if path.exists() {
-            format!("{} already exists.", path.display())
-        } else {
-            format!("Checked out in {}", path.display())
-        };
-        ui.add_space(4.0);
-        ui.label(RichText::new(note).small().color(MUTED()));
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            create = ui
-                .add_enabled(ok, theme::primary_button("Create"))
-                .clicked()
-                || (ok && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-            cancel = ui.button("Cancel").clicked();
+    let modal = egui::Modal::new(ui.scope_id().with("worktree"))
+        .frame(theme::dialog_frame())
+        .show(ui.ctx(), |ui| {
+            ui.set_width(440.0);
+            ui.label(
+                RichText::new("New session in a worktree")
+                    .font(theme::title(16.0))
+                    .color(TEXT()),
+            );
+            ui.add_space(10.0);
+            let l = ui.label(RichText::new("New branch").color(TEXT_2()));
+            let field = ui
+                .add(
+                    egui::TextEdit::singleline(&mut form.branch)
+                        .hint_text("feature/login")
+                        .desired_width(f32::INFINITY),
+                )
+                .labelled_by(l.id);
+            if std::mem::take(&mut form.focus) {
+                field.request_focus();
+            }
+            let ok = !branch_slug(&form.branch).is_empty() && !path.exists();
+            let note = if branch_slug(&form.branch).is_empty() {
+                "Name the branch this session works on.".to_string()
+            } else if path.exists() {
+                format!("{} already exists.", path.display())
+            } else {
+                format!("Checked out in {}", path.display())
+            };
+            ui.add_space(4.0);
+            ui.label(RichText::new(note).small().color(MUTED()));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                create = ui
+                    .add_enabled(ok, theme::primary_button("Create"))
+                    .clicked()
+                    || (ok && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                cancel = ui.button("Cancel").clicked();
+            });
         });
-    });
     if cancel || modal.should_close() {
         app.ui_state.worktree = None;
         return;

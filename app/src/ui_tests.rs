@@ -952,9 +952,11 @@ fn render_palette_and_overview() {
 #[test]
 #[ignore = "writes screenshots to target/; run by hand"]
 fn render_session_dialogs() {
-    for (file, which) in [("settings", 0), ("worktree", 1)] {
+    for (file, which) in [("settings", 0), ("worktree", 1), ("resume", 2)] {
         let (mut app, sid) = app_with_goals(&[]);
-        if which == 0 {
+        if which == 2 {
+            app.ui_state.resume = Some(crate::resume::sample(sid));
+        } else if which == 0 {
             app.ui_state.settings = Some((sid, crate::sidebar::ClaudeOptions::default()));
         } else {
             app.ui_state.worktree = Some(crate::sidebar::Worktree::for_test(

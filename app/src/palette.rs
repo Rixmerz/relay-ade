@@ -181,49 +181,51 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let mut chosen = enter
         .then(|| rows.get(st.selected).map(|r| r.command.clone()))
         .flatten();
-    let modal = egui::Modal::new(egui::Id::unique("command-palette")).show(ctx, |ui| {
-        ui.set_width(520.0);
-        let field = ui.add(
-            egui::TextEdit::singleline(&mut st.query)
-                .hint_text("Go to a session, run an action, or search past legs")
-                .desired_width(f32::INFINITY),
-        );
-        if std::mem::take(&mut st.focus) {
-            field.request_focus();
-        }
-        if field.changed() {
-            st.selected = 0;
-        }
-        ui.add_space(6.0);
-        if rows.is_empty() {
-            ui.label(RichText::new("Nothing matches.").color(MUTED()));
-        }
-        for (i, r) in rows.iter().enumerate() {
-            let on = i == st.selected;
-            let resp = ui
-                .horizontal(|ui| {
-                    let b = egui::Button::selectable(on, RichText::new(&r.label).color(TEXT()));
-                    let resp = ui.add(b);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(&r.hint).small().color(TEXT_2()));
-                    });
-                    resp
-                })
-                .inner;
-            if resp.clicked() {
-                chosen = Some(r.command.clone());
+    let modal = egui::Modal::new(egui::Id::unique("command-palette"))
+        .frame(theme::dialog_frame())
+        .show(ctx, |ui| {
+            ui.set_width(520.0);
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut st.query)
+                    .hint_text("Go to a session, run an action, or search past legs")
+                    .desired_width(f32::INFINITY),
+            );
+            if std::mem::take(&mut st.focus) {
+                field.request_focus();
             }
-            if on && (up || down) {
-                resp.scroll_to_me(None);
+            if field.changed() {
+                st.selected = 0;
             }
-        }
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new("↑ ↓ to move · Enter to run · Esc to close")
-                .small()
-                .color(MUTED()),
-        );
-    });
+            ui.add_space(6.0);
+            if rows.is_empty() {
+                ui.label(RichText::new("Nothing matches.").color(MUTED()));
+            }
+            for (i, r) in rows.iter().enumerate() {
+                let on = i == st.selected;
+                let resp = ui
+                    .horizontal(|ui| {
+                        let b = egui::Button::selectable(on, RichText::new(&r.label).color(TEXT()));
+                        let resp = ui.add(b);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new(&r.hint).small().color(TEXT_2()));
+                        });
+                        resp
+                    })
+                    .inner;
+                if resp.clicked() {
+                    chosen = Some(r.command.clone());
+                }
+                if on && (up || down) {
+                    resp.scroll_to_me(None);
+                }
+            }
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("↑ ↓ to move · Enter to run · Esc to close")
+                    .small()
+                    .color(MUTED()),
+            );
+        });
     if esc || modal.should_close() {
         app.palette.open = false;
     }
@@ -287,68 +289,70 @@ fn add_legs_dialog(app: &mut App, ctx: &egui::Context) {
     let mut list = templates(app);
     let legs = relay_core::engine::split_goals(&draft);
     let (mut add, mut save, mut close, mut queue, mut remove) = (false, false, false, None, None);
-    let modal = egui::Modal::new(egui::Id::unique("add-legs")).show(ctx, |ui| {
-        ui.set_width(480.0);
-        ui.label(
-            RichText::new("Add legs")
-                .font(theme::title(16.0))
-                .color(TEXT()),
-        );
-        ui.add_space(6.0);
-        let hint = ui.label(
-            RichText::new("One leg, or a list (- item, 1. item): one leg per item.")
-                .small()
-                .color(TEXT_2()),
-        );
-        let edit = ui
-            .add(
-                egui::TextEdit::multiline(&mut draft)
-                    .desired_rows(6)
-                    .desired_width(f32::INFINITY),
-            )
-            .labelled_by(hint.id);
-        if !edit.has_focus() && draft.is_empty() {
-            edit.request_focus();
-        }
-        ui.add_space(4.0);
-        let n = legs.len();
-        let what = match n {
-            0 => "Nothing to add yet.".to_string(),
-            1 => "Adds 1 leg.".to_string(),
-            n => format!("Adds {n} legs."),
-        };
-        ui.label(RichText::new(what).small().color(MUTED()));
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            add = ui
-                .add_enabled(n > 0, theme::primary_button("Add to queue"))
-                .clicked();
-            save = ui
-                .add_enabled(n > 0, egui::Button::new("Save as templates"))
-                .on_hover_text("Keep these legs to queue again from here or the palette")
-                .clicked();
-            close = ui.button("Close").clicked();
-        });
-        if !list.is_empty() {
-            ui.add_space(10.0);
-            ui.separator();
-            ui.label(RichText::new("Templates").color(TEXT_2()));
-            for (i, t) in list.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    if ui
-                        .small_button("✕")
-                        .on_hover_text("Remove template")
-                        .clicked()
-                    {
-                        remove = Some(i);
-                    }
-                    if ui.button(t).on_hover_text("Queue as a leg").clicked() {
-                        queue = Some(t.clone());
-                    }
-                });
+    let modal = egui::Modal::new(egui::Id::unique("add-legs"))
+        .frame(theme::dialog_frame())
+        .show(ctx, |ui| {
+            ui.set_width(480.0);
+            ui.label(
+                RichText::new("Add legs")
+                    .font(theme::title(16.0))
+                    .color(TEXT()),
+            );
+            ui.add_space(6.0);
+            let hint = ui.label(
+                RichText::new("One leg, or a list (- item, 1. item): one leg per item.")
+                    .small()
+                    .color(TEXT_2()),
+            );
+            let edit = ui
+                .add(
+                    egui::TextEdit::multiline(&mut draft)
+                        .desired_rows(6)
+                        .desired_width(f32::INFINITY),
+                )
+                .labelled_by(hint.id);
+            if !edit.has_focus() && draft.is_empty() {
+                edit.request_focus();
             }
-        }
-    });
+            ui.add_space(4.0);
+            let n = legs.len();
+            let what = match n {
+                0 => "Nothing to add yet.".to_string(),
+                1 => "Adds 1 leg.".to_string(),
+                n => format!("Adds {n} legs."),
+            };
+            ui.label(RichText::new(what).small().color(MUTED()));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                add = ui
+                    .add_enabled(n > 0, theme::primary_button("Add to queue"))
+                    .clicked();
+                save = ui
+                    .add_enabled(n > 0, egui::Button::new("Save as templates"))
+                    .on_hover_text("Keep these legs to queue again from here or the palette")
+                    .clicked();
+                close = ui.button("Close").clicked();
+            });
+            if !list.is_empty() {
+                ui.add_space(10.0);
+                ui.separator();
+                ui.label(RichText::new("Templates").color(TEXT_2()));
+                for (i, t) in list.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .small_button("✕")
+                            .on_hover_text("Remove template")
+                            .clicked()
+                        {
+                            remove = Some(i);
+                        }
+                        if ui.button(t).on_hover_text("Queue as a leg").clicked() {
+                            queue = Some(t.clone());
+                        }
+                    });
+                }
+            }
+        });
     if add {
         for leg in &legs {
             let actions = app.board(sid).add_goal(leg);

@@ -326,6 +326,15 @@ pub fn primary_button(text: &str) -> egui::Button<'static> {
         .corner_radius(R_CONTROL)
 }
 
+/// The frame every dialog uses: room around the content and a card edge.
+pub fn dialog_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(RAISED())
+        .stroke(egui::Stroke::new(1.0, LINE()))
+        .corner_radius(R_CARD)
+        .inner_margin(20)
+}
+
 /// Draws the stack glyph: three offset card outlines. Used in empty states.
 pub fn paint_stack(painter: &egui::Painter, center: egui::Pos2, w: f32) {
     let h = w * 0.62;
