@@ -47,6 +47,9 @@ pub struct App {
     /// Whether the Relay window has keyboard focus; notifications only go out
     /// while it does not.
     window_focused: bool,
+    /// Panels folded away with Ctrl+Shift+B (sidebar) and Ctrl+Shift+G (relay).
+    hide_sidebar: bool,
+    hide_board: bool,
     /// Focus the terminal on the next frame (after opening a session).
     focus_terminal: bool,
     pub(crate) ui_state: sidebar::SidebarState,
@@ -67,6 +70,9 @@ fn current_exe_path() -> Option<String> {
             .unwrap_or(exe),
     )
 }
+
+/// Below this window width the sidebar folds into a rail.
+const NARROW: f32 = 1000.0;
 
 /// Setting key for a session's terminal font size.
 fn font_key(session_id: i64) -> String {
@@ -108,6 +114,8 @@ impl App {
             rx,
             focus_terminal: false,
             window_focused: true,
+            hide_sidebar: false,
+            hide_board: false,
             ui_state: Default::default(),
             board_state: Default::default(),
             error: None,
@@ -373,6 +381,95 @@ impl App {
             });
     }
 
+    /// Running sessions in tab order: what Ctrl+1..9 and the rail switch between.
+    fn live_ids(&self) -> Vec<i64> {
+        let mut ids: Vec<i64> = self.live.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// App-wide keys, read before the terminal sees the frame's input.
+    fn shortcuts(&mut self, ui: &mut egui::Ui) {
+        const DIGITS: [egui::Key; 9] = [
+            egui::Key::Num1,
+            egui::Key::Num2,
+            egui::Key::Num3,
+            egui::Key::Num4,
+            egui::Key::Num5,
+            egui::Key::Num6,
+            egui::Key::Num7,
+            egui::Key::Num8,
+            egui::Key::Num9,
+        ];
+        let cmd = egui::Modifiers::COMMAND;
+        let cmd_shift = cmd | egui::Modifiers::SHIFT;
+        let picked = ui.input_mut(|i| DIGITS.iter().position(|k| i.consume_key(cmd, *k)));
+        if let Some(id) = picked.and_then(|n| self.live_ids().get(n).copied()) {
+            self.open_session(ui.ctx(), id);
+        }
+        if ui.input_mut(|i| i.consume_key(cmd_shift, egui::Key::B)) {
+            self.hide_sidebar = !self.hide_sidebar;
+        }
+        if ui.input_mut(|i| i.consume_key(cmd_shift, egui::Key::G)) {
+            self.hide_board = !self.hide_board;
+        }
+        let pass = ui.input_mut(|i| i.consume_key(cmd_shift, egui::Key::Enter));
+        if let Some(sid) = self.selected.filter(|s| pass && self.is_live(*s)) {
+            let next = self
+                .board(sid)
+                .goals()
+                .iter()
+                .find(|g| g.status == relay_core::engine::GoalStatus::Queued)
+                .map(|g| g.id);
+            if let Some(id) = next {
+                let actions = self.board(sid).send_goal_now(id);
+                self.apply(sid, actions);
+            }
+        }
+    }
+
+    /// The folded sidebar: one button per running session, and one to unfold.
+    fn rail(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(8.0);
+        let mut open = None;
+        ui.vertical_centered(|ui| {
+            let unfold = ui
+                .add(egui::Button::new("☰").min_size(egui::vec2(36.0, 32.0)))
+                .on_hover_text("Show the sidebar (Ctrl+Shift+B)");
+            if unfold.clicked() {
+                self.hide_sidebar = false;
+            }
+            ui.add_space(6.0);
+            for (n, id) in self.live_ids().into_iter().enumerate() {
+                let name = self
+                    .breadcrumb(id)
+                    .map(|(_, f, s)| format!("{f} · {s}"))
+                    .unwrap_or_default();
+                let short: String = name.split(" · ").last().unwrap_or("").chars().take(2).collect();
+                let selected = self.selected == Some(id);
+                let r = ui
+                    .add(
+                        egui::Button::selectable(selected, short)
+                            .min_size(egui::vec2(36.0, 36.0)),
+                    )
+                    .on_hover_text(format!("{name} (Ctrl+{})", n + 1));
+                if selected {
+                    let rr = r.rect;
+                    ui.painter().line_segment(
+                        [rr.left_top(), rr.left_bottom()],
+                        egui::Stroke::new(3.0, theme::BATON),
+                    );
+                }
+                if r.clicked() {
+                    open = Some(id);
+                }
+            }
+        });
+        if let Some(id) = open {
+            self.open_session(ui.ctx(), id);
+        }
+    }
+
     /// Tabs for every running terminal, so switching does not need the sidebar.
     fn tabs(&mut self, ui: &mut egui::Ui) {
         let mut ids: Vec<i64> = self.live.keys().copied().collect();
@@ -452,6 +549,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.window_focused = ui.input(|i| i.viewport().focused.unwrap_or(true));
+        self.shortcuts(ui);
         self.drain_events();
         let bar = egui::Frame::new()
             .fill(theme::CANVAS)
@@ -471,18 +569,30 @@ impl eframe::App for App {
         let w = ui.available_width();
         let side_max = (w * 0.24).max(180.0);
         let board_max = (w * 0.32).max(260.0);
-        egui::Panel::left("sidebar")
-            .frame(side)
-            .resizable(true)
-            .size_range(180.0..=side_max)
-            .default_size(230.0_f32.min(side_max))
-            .show(ui, |ui| sidebar::show(self, ui));
-        egui::Panel::right("board")
-            .frame(side)
-            .resizable(true)
-            .size_range(260.0..=board_max)
-            .default_size(320.0_f32.min(board_max))
-            .show(ui, |ui| board::show(self, ui));
+        // Narrow windows fold the sidebar into a rail of session buttons.
+        let rail = w < NARROW || self.hide_sidebar;
+        if rail {
+            egui::Panel::left("rail")
+                .frame(side)
+                .resizable(false)
+                .exact_size(56.0)
+                .show(ui, |ui| self.rail(ui));
+        } else {
+            egui::Panel::left("sidebar")
+                .frame(side)
+                .resizable(true)
+                .size_range(180.0..=side_max)
+                .default_size(230.0_f32.min(side_max))
+                .show(ui, |ui| sidebar::show(self, ui));
+        }
+        if !self.hide_board {
+            egui::Panel::right("board")
+                .frame(side)
+                .resizable(true)
+                .size_range(260.0..=board_max)
+                .default_size(320.0_f32.min(board_max))
+                .show(ui, |ui| board::show(self, ui));
+        }
         egui::CentralPanel::no_frame()
             .frame(egui::Frame::new().fill(theme::CANVAS))
             .show(ui, |ui| {
