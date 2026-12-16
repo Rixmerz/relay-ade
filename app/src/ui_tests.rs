@@ -639,3 +639,36 @@ fn render_full_window() {
     }
     let _ = std::fs::remove_file(&db);
 }
+
+#[test]
+fn double_clicking_a_queued_goal_edits_its_text() {
+    let (app, sid) = app_with_goals(&["first", "second"]);
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(360.0, 800.0))
+        .with_step_dt(0.05)
+        .with_context_setup(crate::theme::install)
+        .build_ui_state(|ui, app: &mut App| board::show(app, ui), app);
+    h.run();
+    let at = h.get_by_label("second").rect().center();
+    h.hover_at(at);
+    h.run();
+    for _ in 0..2 {
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        h.step();
+    }
+    h.run();
+    assert!(h.state().board_state.editing.is_some(), "double click did not open the editor");
+    h.key_press(egui::Key::End);
+    h.event(egui::Event::Text(" goal".into()));
+    h.run();
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert_eq!(queue(&mut h, sid), ["first", "second goal"]);
+}

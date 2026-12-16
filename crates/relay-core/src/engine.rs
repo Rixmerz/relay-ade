@@ -139,6 +139,36 @@ impl Engine {
         self.goals.insert(at, goal);
     }
 
+    /// Rewrites a queued goal's text. Running and finished goals keep theirs,
+    /// since Claude has already seen them.
+    pub fn edit(&mut self, id: i64, text: &str) {
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if text.is_empty() {
+            return;
+        }
+        if let Some(g) = self
+            .goals
+            .iter_mut()
+            .find(|g| g.id == id && g.status == GoalStatus::Queued)
+        {
+            g.text = text;
+        }
+    }
+
+    /// Queues a finished goal again as a new leg; the finished one stays as
+    /// history.
+    pub fn retry(&mut self, id: i64) -> Vec<Action> {
+        let Some(text) = self
+            .goals
+            .iter()
+            .find(|g| g.id == id && g.status == GoalStatus::Done)
+            .map(|g| g.text.clone())
+        else {
+            return Vec::new();
+        };
+        self.add_goal(&text)
+    }
+
     /// Deletes a goal that is not running. Confirmation is the UI's job.
     pub fn delete(&mut self, id: i64) {
         self.goals
@@ -325,6 +355,34 @@ mod tests {
             e.add_goal(g);
         }
         e
+    }
+
+    #[test]
+    fn edit_changes_only_queued_goals() {
+        let mut e = Engine::default();
+        e.add_goal("a");
+        e.add_goal("b");
+        let (a, b) = (e.goals[0].id, e.goals[1].id);
+        e.goals[0].status = GoalStatus::Done;
+        e.edit(b, "  b   better ");
+        e.edit(a, "rewritten");
+        e.edit(b, "   ");
+        assert_eq!(e.goals[0].text, "a");
+        assert_eq!(e.goals[1].text, "b better");
+    }
+
+    #[test]
+    fn retry_queues_a_finished_goal_again() {
+        let mut e = Engine::default();
+        e.add_goal("a");
+        let a = e.goals[0].id;
+        e.goals[0].status = GoalStatus::Done;
+        assert!(e.retry(a).is_empty(), "autorun is off, nothing is sent");
+        assert_eq!(e.goals.len(), 2);
+        assert_eq!(e.goals[1].text, "a");
+        assert_eq!(e.goals[1].status, GoalStatus::Queued);
+        assert!(e.retry(e.goals[1].id).is_empty());
+        assert_eq!(e.goals.len(), 2, "only finished goals can be retried");
     }
 
     #[test]

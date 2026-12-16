@@ -23,12 +23,16 @@ pub struct BoardState {
     pub dragging: Option<i64>,
     /// Where the card was grabbed, from its top-left corner.
     pub grab: egui::Vec2,
+    /// Queued goal whose text is being edited, and the draft.
+    pub editing: Option<(i64, String)>,
 }
 
 enum CardAction {
     Move(i64, usize),
     SendNow(i64),
     Delete(i64),
+    Edit(i64, String),
+    Retry(i64),
 }
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
@@ -114,6 +118,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 Vec::new()
             }
             CardAction::SendNow(id) => b.send_goal_now(id),
+            CardAction::Edit(id, text) => {
+                b.edit(id, &text);
+                Vec::new()
+            }
+            CardAction::Retry(id) => b.retry(id),
         };
         app.apply(sid, actions);
     }
@@ -288,7 +297,9 @@ fn queued_card(
             };
             ui.add(egui::Label::new(RichText::new(label).small().color(TEXT_2)).selectable(false));
         }
-        ui.add(egui::Label::new(RichText::new(&g.text).color(TEXT)).selectable(false));
+        if edit_text(ui, st, g, action) {
+            return;
+        }
         ui.horizontal(|ui| {
             if confirm_delete(ui, &mut st.armed, target) {
                 *action = Some(CardAction::Delete(g.id));
@@ -322,6 +333,9 @@ fn queued_card(
                     } else if down {
                         *action = Some(CardAction::Move(g.id, q.index + 1));
                     }
+                    if ui.button("Edit text").clicked() {
+                        st.editing = Some((g.id, g.text.clone()));
+                    }
                     ui.separator();
                     if ui
                         .button(RichText::new("Delete goal").color(BRICK))
@@ -341,7 +355,14 @@ fn queued_card(
             });
         });
     });
-    let handle = handle.on_hover_cursor(egui::CursorIcon::Grab);
+    let handle = handle
+        .on_hover_cursor(egui::CursorIcon::Grab);
+    // The card senses drag only (a click sense would delay drags), so read
+    // the double click from the pointer itself.
+    let double = ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
+    if double && handle.hovered() {
+        st.editing = Some((g.id, g.text.clone()));
+    }
     let rect = handle.rect;
     if handle.drag_started() {
         st.dragging = Some(g.id);
@@ -350,6 +371,49 @@ fn queued_card(
             .map_or(egui::Vec2::ZERO, |p| p - rect.min);
     }
     rect
+}
+
+/// A queued goal's text, or its editor once the card was double-clicked
+/// (Enter saves, Esc cancels). True while the editor is open, so the card
+/// hides its buttons.
+fn edit_text(
+    ui: &mut egui::Ui,
+    st: &mut BoardState,
+    g: &Goal,
+    action: &mut Option<CardAction>,
+) -> bool {
+    let Some((_, draft)) = st.editing.as_mut().filter(|(id, _)| *id == g.id) else {
+        // Selectable text would take the press and turn a drag into a selection.
+        ui.add(egui::Label::new(RichText::new(&g.text).color(TEXT)).selectable(false));
+        return false;
+    };
+    let hint = ui.label(
+        RichText::new("Editing · Enter saves, Esc cancels")
+            .small()
+            .color(MUTED),
+    );
+    let edit = ui.add(
+        egui::TextEdit::multiline(draft)
+            .desired_rows(2)
+            .desired_width(f32::INFINITY)
+            .return_key(Some(egui::KeyboardShortcut::new(
+                egui::Modifiers::SHIFT,
+                egui::Key::Enter,
+            ))),
+    );
+    let edit = edit.labelled_by(hint.id);
+    if !edit.has_focus() && !edit.lost_focus() {
+        edit.request_focus();
+    }
+    let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+    if esc {
+        st.editing = None;
+    } else if enter || edit.lost_focus() {
+        let text = draft.clone();
+        st.editing = None;
+        *action = Some(CardAction::Edit(g.id, text));
+    }
+    true
 }
 
 /// While a queued card is dragged, marks where it would land and moves it there
@@ -436,6 +500,14 @@ fn done_card(ui: &mut egui::Ui, st: &mut BoardState, g: &Goal, action: &mut Opti
                     }
                     if !is_armed(&st.armed, target) {
                         more_button(ui, |ui| {
+                            if ui
+                                .button("Run again")
+                                .on_hover_text("Queue this goal as a new leg")
+                                .clicked()
+                            {
+                                *action = Some(CardAction::Retry(g.id));
+                            }
+                            ui.separator();
                             if ui
                                 .button(RichText::new("Delete card").color(BRICK))
                                 .clicked()
