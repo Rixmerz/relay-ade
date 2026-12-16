@@ -6,21 +6,25 @@ use eframe::egui::{
 };
 use std::sync::Arc;
 
-pub const CANVAS: Color32 = Color32::from_rgb(0x1a, 0x18, 0x16);
-pub const SURFACE: Color32 = Color32::from_rgb(0x21, 0x1e, 0x1b);
-pub const RAISED: Color32 = Color32::from_rgb(0x2b, 0x28, 0x24);
-pub const SUNKEN: Color32 = Color32::from_rgb(0x16, 0x14, 0x12);
-pub const LINE: Color32 = Color32::from_rgb(0x3a, 0x35, 0x30);
-pub const LINE_FIELD: Color32 = Color32::from_rgb(0x75, 0x6c, 0x61);
-pub const TEXT: Color32 = Color32::from_rgb(0xed, 0xe6, 0xdc);
-pub const TEXT_2: Color32 = Color32::from_rgb(0xb8, 0xae, 0xa1);
-pub const MUTED: Color32 = Color32::from_rgb(0xa0, 0x96, 0x89);
-pub const AMBER: Color32 = Color32::from_rgb(0xe9, 0xa2, 0x3b);
-pub const SAGE: Color32 = Color32::from_rgb(0x93, 0xb8, 0x85);
-pub const BRICK: Color32 = Color32::from_rgb(0xe5, 0x7a, 0x68);
+// Graphite with one accent: the vermilion baton marks what is running or next.
+pub const CANVAS: Color32 = Color32::from_rgb(0x12, 0x14, 0x18);
+pub const SURFACE: Color32 = Color32::from_rgb(0x16, 0x19, 0x1e);
+pub const RAISED: Color32 = Color32::from_rgb(0x1c, 0x1f, 0x26);
+pub const SELECTED: Color32 = Color32::from_rgb(0x23, 0x27, 0x30);
+pub const SUNKEN: Color32 = Color32::from_rgb(0x0e, 0x10, 0x13);
+pub const LINE: Color32 = Color32::from_rgb(0x26, 0x2a, 0x32);
+pub const LINE_FIELD: Color32 = Color32::from_rgb(0x6b, 0x72, 0x80);
+pub const TEXT: Color32 = Color32::from_rgb(0xe7, 0xe9, 0xee);
+pub const TEXT_2: Color32 = Color32::from_rgb(0xc9, 0xcd, 0xd5);
+pub const MUTED: Color32 = Color32::from_rgb(0x9b, 0xa2, 0xae);
+pub const BATON: Color32 = Color32::from_rgb(0xff, 0x6a, 0x3d);
+/// Baton color for text: a step lighter so small labels keep their contrast.
+pub const BATON_TEXT: Color32 = Color32::from_rgb(0xff, 0x7a, 0x4d);
+pub const DONE: Color32 = Color32::from_rgb(0x4f, 0xb5, 0x7a);
+pub const BRICK: Color32 = Color32::from_rgb(0xf0, 0x7a, 0x6e);
 
-pub const R_CONTROL: u8 = 4;
-pub const R_CARD: u8 = 6;
+pub const R_CONTROL: u8 = 6;
+pub const R_CARD: u8 = 8;
 pub const SPINE: f32 = 3.0;
 
 /// Font family for titles (Noto Sans Medium).
@@ -103,12 +107,12 @@ pub fn install(ctx: &egui::Context) {
         v.window_stroke = Stroke::new(1.0, LINE);
         v.window_corner_radius = CornerRadius::same(R_CARD);
         v.menu_corner_radius = CornerRadius::same(R_CARD);
-        v.selection.bg_fill = AMBER.gamma_multiply(0.28);
-        v.selection.stroke = Stroke::new(1.0, AMBER);
-        v.hyperlink_color = AMBER;
-        v.warn_fg_color = AMBER;
+        v.selection.bg_fill = BATON.gamma_multiply(0.28);
+        v.selection.stroke = Stroke::new(1.0, BATON);
+        v.hyperlink_color = BATON;
+        v.warn_fg_color = BATON;
         v.error_fg_color = BRICK;
-        v.text_cursor.stroke = Stroke::new(2.0, AMBER);
+        v.text_cursor.stroke = Stroke::new(2.0, BATON);
 
         let w = &mut v.widgets;
         let cr = CornerRadius::same(R_CONTROL);
@@ -122,15 +126,15 @@ pub fn install(ctx: &egui::Context) {
         w.inactive.bg_stroke = Stroke::NONE;
         w.inactive.fg_stroke = Stroke::new(1.0, TEXT_2);
         w.inactive.corner_radius = cr;
-        w.hovered.bg_fill = Color32::from_rgb(0x36, 0x32, 0x2d);
-        w.hovered.weak_bg_fill = Color32::from_rgb(0x36, 0x32, 0x2d);
+        w.hovered.bg_fill = SELECTED;
+        w.hovered.weak_bg_fill = SELECTED;
         w.hovered.bg_stroke = Stroke::new(1.0, LINE_FIELD);
         w.hovered.fg_stroke = Stroke::new(1.0, TEXT);
         w.hovered.corner_radius = cr;
         w.hovered.expansion = 0.0;
-        w.active.bg_fill = Color32::from_rgb(0x40, 0x3b, 0x35);
-        w.active.weak_bg_fill = Color32::from_rgb(0x40, 0x3b, 0x35);
-        w.active.bg_stroke = Stroke::new(1.0, AMBER);
+        w.active.bg_fill = Color32::from_rgb(0x2c, 0x31, 0x3b);
+        w.active.weak_bg_fill = Color32::from_rgb(0x2c, 0x31, 0x3b);
+        w.active.bg_stroke = Stroke::new(1.0, BATON);
         w.active.fg_stroke = Stroke::new(1.0, TEXT);
         w.active.corner_radius = cr;
         w.active.expansion = 0.0;
@@ -141,7 +145,7 @@ pub fn install(ctx: &egui::Context) {
 /// A primary (amber) button: the one accent action of a view.
 pub fn primary_button(text: &str) -> egui::Button<'static> {
     egui::Button::new(egui::RichText::new(text).color(CANVAS).font(title(14.0)))
-        .fill(AMBER)
+        .fill(BATON)
         .corner_radius(R_CONTROL)
 }
 
@@ -171,4 +175,37 @@ pub fn empty_state(ui: &mut egui::Ui, line: &str) {
         ui.label(egui::RichText::new(line).color(MUTED));
         ui.add_space(24.0);
     });
+}
+
+/// The Relay mark: a baton tilted 30 degrees, in the accent color.
+pub fn paint_baton(ui: &mut egui::Ui, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    let c = rect.center();
+    let d = egui::vec2(30f32.to_radians().cos(), -30f32.to_radians().sin()) * size * 0.34;
+    ui.painter()
+        .line_segment([c - d, c + d], Stroke::new(size * 0.2, BATON));
+}
+
+/// Agent state: a dot and a word inside an outlined pill, so the state never
+/// depends on color alone.
+pub fn status_pill(ui: &mut egui::Ui, text: &str, dot: Color32) {
+    egui::Frame::new()
+        .stroke(Stroke::new(1.0, LINE_FIELD))
+        .corner_radius(R_CONTROL)
+        .inner_margin(Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                // In a right-to-left bar items run backwards: add the text first
+                // so the dot still leads.
+                let rtl = ui.layout().prefer_right_to_left();
+                if rtl {
+                    ui.label(egui::RichText::new(text).small().color(TEXT_2));
+                }
+                let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                ui.painter().circle_filled(r.center(), 4.0, dot);
+                if !rtl {
+                    ui.label(egui::RichText::new(text).small().color(TEXT_2));
+                }
+            });
+        });
 }

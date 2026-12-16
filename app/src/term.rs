@@ -18,11 +18,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 const FONT_SIZE: f32 = 14.0;
-const BG: Color32 = crate::theme::CANVAS;
+const BG: Color32 = crate::theme::SUNKEN;
 const FG: Color32 = crate::theme::TEXT;
 /// Selected text sits on a dark amber: the accent hue, deep enough that text
 /// keeps its contrast, and distinct from the gray Claude paints behind prompts.
-const SELECTION_BG: Color32 = Color32::from_rgb(0x6b, 0x4a, 0x1a);
+const SELECTION_BG: Color32 = Color32::from_rgb(0x3a, 0x46, 0x60);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Size {
@@ -339,7 +339,7 @@ fn paint_cursor(
     } = cursor.point;
     let pos = rect.min + Vec2::new(c as f32 * cell.x, (l + offset) as f32 * cell.y);
     let r = Rect::from_min_size(pos, cell);
-    let color = crate::theme::AMBER.gamma_multiply(0.7);
+    let color = crate::theme::BATON.gamma_multiply(0.7);
     if focused && cursor.shape == CursorShape::Block {
         painter.rect_filled(r, 0.0, color);
     } else {

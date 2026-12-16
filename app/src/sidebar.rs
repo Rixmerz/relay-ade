@@ -1,7 +1,7 @@
 //! Left panel: projects (ordered) > paths > sessions.
 
 use crate::App;
-use crate::theme::{self, AMBER, BRICK, LINE_FIELD, MUTED, RAISED, SAGE, TEXT, TEXT_2};
+use crate::theme::{self, BATON, BRICK, LINE_FIELD, MUTED, RAISED, DONE, TEXT, TEXT_2};
 use eframe::egui::{self, RichText, Sense, Stroke, vec2};
 use relay_core::engine::GoalStatus;
 use std::time::{Duration, Instant};
@@ -263,20 +263,20 @@ fn session_row(app: &mut App, ui: &mut egui::Ui, s: &relay_store::Session) {
     }
     if selected {
         let spine = egui::Rect::from_min_size(rect.min, vec2(theme::SPINE, rect.height()));
-        painter.rect_filled(spine, 1.0, AMBER);
+        painter.rect_filled(spine, 1.0, BATON);
     }
     if resp.has_focus() {
         painter.rect_stroke(
             rect,
             theme::R_CONTROL,
-            Stroke::new(2.0, AMBER),
+            Stroke::new(2.0, BATON),
             egui::StrokeKind::Inside,
         );
     }
     let cy = rect.center().y;
     let dot = egui::pos2(rect.left() + 18.0, cy);
     if live {
-        painter.circle_filled(dot, 3.5, SAGE);
+        painter.circle_filled(dot, 3.5, DONE);
     } else {
         painter.circle_stroke(dot, 3.5, Stroke::new(1.0, LINE_FIELD));
     }

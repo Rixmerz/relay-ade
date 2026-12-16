@@ -453,3 +453,45 @@ fn drag_plain<S>(h: &mut Harness<'_, S>, from: egui::Pos2, to: egui::Pos2) {
     });
     h.run();
 }
+
+/// Renders the relay track and the top bar with every leg state, for a look
+/// at the design without a window.
+#[test]
+#[ignore = "writes screenshots to target/; run by hand"]
+fn render_track_states() {
+    use relay_core::engine::{Engine, Goal, GoalStatus};
+    let (mut app, sid) = app_with_goals(&[]);
+    let goal = |id, text: &str, status, summary: Option<&str>| Goal {
+        id,
+        text: text.into(),
+        status,
+        summary: summary.map(Into::into),
+        reason: None,
+    };
+    *app.board(sid) = Engine::new(vec![
+        goal(1, "Rename stax to Relay", GoalStatus::Done, Some("Crates, env vars and data dir renamed; old database migrated.")),
+        goal(2, "Remove the composer", GoalStatus::Done, None),
+        goal(3, "Add drag and drop to reorder queued cards", GoalStatus::Doing, None),
+        goal(4, "Run cargo clippy and fix every warning in the app crate", GoalStatus::Queued, None),
+        goal(5, "Write the README section about the plugin hook", GoalStatus::Queued, None),
+        goal(6, "Cut a release build and smoke-test it", GoalStatus::Queued, None),
+    ]);
+    // A fresh engine puts a running goal back in the queue; start it again.
+    let _ = app.board(sid).send_goal_now(3);
+    // The running leg shows a spinner, which never settles: step a fixed count.
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(360.0, 800.0))
+        .with_context_setup(crate::theme::install)
+        .build_ui_state(|ui, app: &mut App| board::show(app, ui), app);
+    h.run_steps(5);
+    h.render().expect("render").save("../target/track.png").unwrap();
+
+    let (mut app, sid) = app_with_goals(&["a", "b"]);
+    let _ = app.board(sid);
+    let mut bar = Harness::builder()
+        .with_size(egui::vec2(1100.0, 48.0))
+        .with_context_setup(crate::theme::install)
+        .build_ui_state(|ui, app: &mut App| app.top_bar(ui), app);
+    bar.run();
+    bar.render().expect("render").save("../target/topbar.png").unwrap();
+}

@@ -1,17 +1,20 @@
-//! Right panel: the goal board of the selected session, read top to bottom as
-//! time: running, queue (drawn as a pile), done.
+//! Right panel: the relay track of the selected session. Goals are numbered
+//! legs read top to bottom: running, next (takes the baton), queued, finished.
 
 use crate::App;
 use crate::sidebar::{Target, arm, confirm_delete, is_armed, more_button};
-use crate::theme::{self, AMBER, BRICK, LINE_FIELD, MUTED, RAISED, SAGE, TEXT, TEXT_2};
+use crate::theme::{
+    self, BATON, BATON_TEXT, BRICK, DONE, LINE, LINE_FIELD, MUTED, RAISED, SELECTED, SURFACE, TEXT,
+    TEXT_2,
+};
 use eframe::egui::{self, Color32, RichText};
 use relay_core::engine::{Goal, GoalStatus};
 use std::time::Instant;
 
 const SUMMARY_PREVIEW: usize = 180;
-/// Inset per step of the queue pile, and how many steps it grows.
-const PILE_STEP: f32 = 6.0;
-const PILE_MAX: usize = 3;
+/// Width of the leg-number column left of each card.
+const RAIL: f32 = 36.0;
+const MARK_R: f32 = 12.0;
 
 #[derive(Default)]
 pub struct BoardState {
@@ -31,8 +34,8 @@ enum CardAction {
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(8.0);
     let Some(sid) = app.selected else {
-        ui.label(RichText::new("Goals").font(theme::title(14.0)).color(TEXT));
-        theme::empty_state(ui, "Open a session to see its goals");
+        ui.label(RichText::new("Relay").font(theme::title(15.0)).color(TEXT));
+        theme::empty_state(ui, "Open a session to see its legs");
         return;
     };
     let live = app.is_live(sid);
@@ -43,7 +46,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     header(app, ui, sid, live, autorun);
     ui.add_space(4.0);
     if goals.is_empty() {
-        theme::empty_state(ui, "Stack a goal below to start");
+        theme::empty_state(
+            ui,
+            "No legs yet. Type in Claude's prompt while it works, or start a line with >>",
+        );
         return;
     }
 
@@ -64,14 +70,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 .filter(|g| g.status == GoalStatus::Done)
                 .rev()
                 .collect();
-            if !running.is_empty() {
-                section(ui, "Running", running.len());
-                for g in running {
-                    running_card(ui, g, busy);
-                }
+            let first_leg = done.len() + 1;
+            for g in &running {
+                running_card(ui, g, busy, first_leg);
             }
-            section(ui, "Queue", queued.len());
+            let first_queued = first_leg + running.len();
             if queued.is_empty() {
+                ui.add_space(4.0);
                 ui.label(RichText::new("Nothing waiting.").color(MUTED));
             }
             let mut rects = Vec::with_capacity(queued.len());
@@ -79,13 +84,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 let ctx = QueueCtx {
                     index: i,
                     total: queued.len(),
+                    leg: first_queued + i,
+                    after_running: !running.is_empty(),
                     live,
                 };
                 rects.push(queued_card(ui, &mut app.board_state, g, ctx, &mut action));
             }
             drop_target(ui, &mut app.board_state, &queued, &rects, &mut action);
             if !done.is_empty() {
-                section(ui, "Done", done.len());
+                ui.add_space(14.0);
+                ui.separator();
+                section(ui, "Finished", done.len());
                 for g in done {
                     done_card(ui, &mut app.board_state, g, &mut action);
                 }
@@ -112,12 +121,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 
 fn header(app: &mut App, ui: &mut egui::Ui, sid: i64, live: bool, autorun: bool) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Goals").font(theme::title(14.0)).color(TEXT));
+        ui.label(RichText::new("Relay").font(theme::title(15.0)).color(TEXT));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let mut on = autorun;
             let toggle = ui
-                .add_enabled(live, egui::Checkbox::new(&mut on, "Auto-run"))
-                .on_hover_text("Send queued goals one after another. Off after a restart.")
+                .add_enabled(live, egui::Checkbox::new(&mut on, "Auto-pass"))
+                .on_hover_text("Pass the baton to the next leg when one finishes. Off after a restart.")
                 .on_disabled_hover_text("Open the session to run its queue");
             if toggle.changed() {
                 let actions = app.board(sid).set_autorun(on);
@@ -130,75 +139,111 @@ fn header(app: &mut App, ui: &mut egui::Ui, sid: i64, live: bool, autorun: bool)
 fn section(ui: &mut egui::Ui, name: &str, n: usize) {
     ui.add_space(12.0);
     ui.horizontal(|ui| {
-        ui.label(RichText::new(name).font(theme::title(13.0)).color(TEXT_2));
-        ui.label(RichText::new(n.to_string()).small().color(MUTED));
+        ui.label(RichText::new(format!("{name} · {n}")).small().color(MUTED));
     });
     ui.add_space(2.0);
 }
 
-/// A goal card: raised surface, 3 px state spine on the left, `inset` from the left.
+/// How a leg's number is drawn on the rail.
+#[derive(Clone, Copy)]
+enum Mark {
+    /// Filled baton disc: the running leg.
+    Running,
+    /// Baton ring: the leg that takes the baton next.
+    Next,
+    /// Grey ring: further down the queue.
+    Waiting,
+}
+
+/// Looks of one leg card: its rail mark, border and whether the rail line goes on.
+#[derive(Clone, Copy)]
+struct Leg {
+    number: usize,
+    mark: Mark,
+    border: Color32,
+    fill: Color32,
+    line_below: Option<Color32>,
+}
+
+/// A leg card: the numbered mark on the rail to its left, the card to its right.
 fn card(
     ui: &mut egui::Ui,
-    spine: Color32,
-    inset: f32,
+    leg: Leg,
     sense: egui::Sense,
     add: impl FnOnce(&mut egui::Ui),
 ) -> egui::Response {
-    let rect = ui.horizontal(|ui| {
-        ui.add_space(inset);
+    let row = ui.horizontal(|ui| {
+        let (rail, _) = ui.allocate_exact_size(egui::vec2(RAIL, 0.0), egui::Sense::hover());
         // A sensing scope registers its interaction before its children, so
         // buttons inside the card keep their clicks over the card's own sense.
         let builder = egui::UiBuilder::new().sense(sense);
         let resp = ui
             .scope_builder(builder, |ui| {
                 egui::Frame::new()
-                    .fill(RAISED)
+                    .fill(leg.fill)
+                    .stroke(egui::Stroke::new(1.0, leg.border))
                     .corner_radius(theme::R_CARD)
-                    .inner_margin(egui::Margin {
-                        left: 14,
-                        right: 10,
-                        top: 8,
-                        bottom: 8,
-                    })
+                    .inner_margin(egui::Margin::symmetric(12, 10))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.vertical(add);
                     });
             })
             .response;
-        let r = resp.rect;
-        let spine_rect =
-            egui::Rect::from_min_max(r.min, egui::pos2(r.left() + theme::SPINE, r.bottom()));
-        ui.painter().rect_filled(
-            spine_rect,
-            egui::CornerRadius {
-                nw: theme::R_CARD,
-                sw: theme::R_CARD,
-                ne: 0,
-                se: 0,
-            },
-            spine,
-        );
-        resp
+        (rail.left(), resp)
     });
-    ui.add_space(6.0);
-    rect.inner
+    let (x, resp) = row.inner;
+    paint_mark(ui, x, resp.rect, leg);
+    ui.add_space(10.0);
+    resp
 }
 
-fn running_card(ui: &mut egui::Ui, g: &Goal, busy: bool) {
-    card(ui, AMBER, 0.0, egui::Sense::hover(), |ui| {
+fn paint_mark(ui: &egui::Ui, left: f32, card: egui::Rect, leg: Leg) {
+    let c = egui::pos2(left + RAIL / 2.0 - 2.0, card.top() + MARK_R + 2.0);
+    let p = ui.painter();
+    if let Some(color) = leg.line_below {
+        let bottom = card.bottom() + 10.0;
+        p.line_segment(
+            [c + egui::vec2(0.0, MARK_R), egui::pos2(c.x, bottom)],
+            egui::Stroke::new(2.0, color),
+        );
+    }
+    let (fill, ring, text) = match leg.mark {
+        Mark::Running => (BATON, BATON, theme::CANVAS),
+        Mark::Next => (SURFACE, BATON, BATON_TEXT),
+        Mark::Waiting => (SURFACE, LINE_FIELD, MUTED),
+    };
+    p.circle(c, MARK_R, fill, egui::Stroke::new(1.5, ring));
+    p.text(
+        c,
+        egui::Align2::CENTER_CENTER,
+        leg.number.to_string(),
+        theme::title(12.0),
+        text,
+    );
+}
+
+fn running_card(ui: &mut egui::Ui, g: &Goal, busy: bool, number: usize) {
+    let leg = Leg {
+        number,
+        mark: Mark::Running,
+        border: BATON,
+        fill: SELECTED,
+        line_below: Some(BATON),
+    };
+    card(ui, leg, egui::Sense::hover(), |ui| {
         ui.horizontal(|ui| {
             if busy {
                 ui.spinner();
             }
             let state = if busy {
-                "● Working"
+                "Running"
             } else {
-                "● Waiting for the turn to end"
+                "Running · waiting for the turn to end"
             };
-            ui.label(RichText::new(state).small().color(AMBER));
+            ui.label(RichText::new(state).small().color(BATON_TEXT));
         });
-        ui.label(RichText::new(&g.text).color(TEXT));
+        ui.label(RichText::new(&g.text).font(theme::title(14.0)).color(TEXT));
     });
 }
 
@@ -206,6 +251,10 @@ fn running_card(ui: &mut egui::Ui, g: &Goal, busy: bool) {
 struct QueueCtx {
     index: usize,
     total: usize,
+    /// Leg number shown on the rail.
+    leg: usize,
+    /// A leg is running, so the first queued one is "Next".
+    after_running: bool,
     live: bool,
 }
 
@@ -216,16 +265,29 @@ fn queued_card(
     q: QueueCtx,
     action: &mut Option<CardAction>,
 ) -> egui::Rect {
-    let inset = q.index.min(PILE_MAX) as f32 * PILE_STEP;
+    let next = q.index == 0;
+    let leg = Leg {
+        number: q.leg,
+        mark: if next { Mark::Next } else { Mark::Waiting },
+        border: if next { LINE_FIELD } else { LINE },
+        fill: RAISED,
+        line_below: (q.index + 1 < q.total).then_some(LINE_FIELD),
+    };
     let target = Target::Goal(g.id);
     let dragged = st.dragging == Some(g.id);
-    let handle = card(ui, LINE_FIELD, inset, egui::Sense::drag(), |ui| {
+    let handle = card(ui, leg, egui::Sense::drag(), |ui| {
         if dragged {
             ui.multiply_opacity(0.4);
         }
-        let label = if q.index == 0 { "Next" } else { "Waiting" };
         // Selectable text would take the press and turn a drag into a selection.
-        ui.add(egui::Label::new(RichText::new(label).small().color(MUTED)).selectable(false));
+        if next {
+            let label = if q.after_running {
+                "Next · takes the baton"
+            } else {
+                "Next"
+            };
+            ui.add(egui::Label::new(RichText::new(label).small().color(TEXT_2)).selectable(false));
+        }
         ui.add(egui::Label::new(RichText::new(&g.text).color(TEXT)).selectable(false));
         ui.horizontal(|ui| {
             if confirm_delete(ui, &mut st.armed, target) {
@@ -236,8 +298,8 @@ fn queued_card(
                 return;
             }
             let send = ui
-                .add_enabled(q.live, egui::Button::new("Send now").small())
-                .on_hover_text("Interrupt the current turn and run this goal now")
+                .add_enabled(q.live, egui::Button::new("Pass now").small())
+                .on_hover_text("Interrupt the running leg and run this one now")
                 .on_disabled_hover_text("Open the session first");
             if send.clicked() {
                 *action = Some(CardAction::SendNow(g.id));
@@ -320,7 +382,7 @@ fn drop_target(
             None => rects.last().map_or(0.0, |r| r.bottom() + 3.0),
         };
         let x = rects.first().map_or(0.0..=0.0, |r| r.left()..=r.right());
-        ui.painter().hline(x, y, egui::Stroke::new(2.0, AMBER));
+        ui.painter().hline(x, y, egui::Stroke::new(2.0, BATON));
     }
     // The card itself follows the pointer, above everything else.
     let width = rects[from].width();
@@ -331,7 +393,7 @@ fn drop_target(
         .show(ui.ctx(), |ui| {
             egui::Frame::new()
                 .fill(RAISED)
-                .stroke(egui::Stroke::new(1.0, AMBER))
+                .stroke(egui::Stroke::new(1.0, BATON))
                 .corner_radius(theme::R_CARD)
                 .shadow(egui::Shadow {
                     offset: [0, 6],
@@ -342,7 +404,7 @@ fn drop_target(
                 .inner_margin(egui::Margin::symmetric(14, 8))
                 .show(ui, |ui| {
                     ui.set_width(width - 28.0);
-                    ui.label(RichText::new("Moving").small().color(AMBER));
+                    ui.label(RichText::new("Moving").small().color(BATON));
                     ui.label(RichText::new(&queued[from].text).color(TEXT));
                 });
         });
@@ -362,48 +424,49 @@ fn plain(s: &str) -> String {
 
 fn done_card(ui: &mut egui::Ui, st: &mut BoardState, g: &Goal, action: &mut Option<CardAction>) {
     let target = Target::Goal(g.id);
-    card(ui, SAGE, 0.0, egui::Sense::hover(), |ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("✔ Done").small().color(SAGE));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if confirm_delete(ui, &mut st.armed, target) {
-                    *action = Some(CardAction::Delete(g.id));
-                    return;
-                }
-                if !is_armed(&st.armed, target) {
-                    more_button(ui, |ui| {
-                        if ui
-                            .button(RichText::new("Delete card").color(BRICK))
-                            .clicked()
-                        {
-                            arm(&mut st.armed, target);
-                        }
-                    });
-                }
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("✔").color(DONE));
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&g.text).color(TEXT_2));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    if confirm_delete(ui, &mut st.armed, target) {
+                        *action = Some(CardAction::Delete(g.id));
+                        return;
+                    }
+                    if !is_armed(&st.armed, target) {
+                        more_button(ui, |ui| {
+                            if ui
+                                .button(RichText::new("Delete card").color(BRICK))
+                                .clicked()
+                            {
+                                arm(&mut st.armed, target);
+                            }
+                        });
+                    }
+                });
             });
+            summary(ui, g);
         });
-        ui.label(RichText::new(&g.text).font(theme::title(14.0)).color(TEXT));
-        if let Some(s) = &g.summary {
-            let s = plain(s);
-            let long = s.chars().count() > SUMMARY_PREVIEW;
-            let preview: String = s.chars().take(SUMMARY_PREVIEW).collect();
-            ui.label(
-                RichText::new(if long {
-                    format!("{preview}…")
-                } else {
-                    preview
-                })
-                .color(TEXT_2),
-            );
-            if long {
-                egui::CollapsingHeader::new(RichText::new("Full summary").small().color(MUTED))
-                    .id_salt(("summary", g.id))
-                    .show(ui, |ui| ui.label(RichText::new(&s).color(TEXT_2)));
-            }
-        }
-        if let Some(r) = &g.reason {
-            ui.label(RichText::new(plain(r)).small().color(MUTED))
-                .on_hover_text("Why the /goal evaluator marked it met");
-        }
     });
+    ui.add_space(6.0);
+}
+
+fn summary(ui: &mut egui::Ui, g: &Goal) {
+    if let Some(s) = &g.summary {
+        let s = plain(s);
+        let long = s.chars().count() > SUMMARY_PREVIEW;
+        let preview: String = s.chars().take(SUMMARY_PREVIEW).collect();
+        let shown = if long { format!("{preview}…") } else { preview };
+        ui.label(RichText::new(shown).small().color(MUTED));
+        if long {
+            egui::CollapsingHeader::new(RichText::new("Full summary").small().color(MUTED))
+                .id_salt(("summary", g.id))
+                .show(ui, |ui| ui.label(RichText::new(&s).color(TEXT_2)));
+        }
+    }
+    if let Some(r) = &g.reason {
+        ui.label(RichText::new(plain(r)).small().color(MUTED))
+            .on_hover_text("Why the /goal evaluator marked it met");
+    }
 }

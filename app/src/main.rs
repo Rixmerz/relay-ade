@@ -297,12 +297,9 @@ impl App {
         use egui::RichText;
         use theme::{MUTED, TEXT, TEXT_2};
         ui.horizontal(|ui| {
-            ui.set_height(32.0);
-            ui.label(
-                RichText::new("relay")
-                    .font(theme::title(15.0))
-                    .color(theme::AMBER),
-            );
+            ui.set_height(40.0);
+            theme::paint_baton(ui, 22.0);
+            ui.label(RichText::new("Relay").font(theme::title(15.0)).color(TEXT));
             ui.add_space(12.0);
             let Some(sid) = self.selected else { return };
             if let Some((p, f, s)) = self.breadcrumb(sid) {
@@ -314,13 +311,17 @@ impl App {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let live = self.is_live(sid);
-                let busy = self.board(sid).is_busy();
+                let board = self.board(sid);
+                let busy = board.is_busy();
+                let legs = board.goals().iter().map(|g| g.status).collect::<Vec<_>>();
                 let (text, color) = match (live, busy) {
-                    (false, _) => ("○ Stopped", MUTED),
-                    (true, true) => ("● Agent working", theme::AMBER),
-                    (true, false) => ("● Idle", theme::SAGE),
+                    (false, _) => ("Stopped", theme::LINE_FIELD),
+                    (true, true) => ("Agent working", theme::BATON),
+                    (true, false) => ("Idle", theme::DONE),
                 };
-                ui.label(RichText::new(text).small().color(color));
+                theme::status_pill(ui, text, color);
+                ui.add_space(8.0);
+                leg_progress(ui, &legs);
             });
         });
     }
@@ -371,7 +372,7 @@ impl App {
                             egui::pos2(rr.left(), rr.bottom()),
                             egui::pos2(rr.right(), rr.bottom()),
                         ],
-                        egui::Stroke::new(2.0, theme::AMBER),
+                        egui::Stroke::new(2.0, theme::BATON),
                     );
                 }
                 if r.clicked() {
@@ -460,7 +461,7 @@ impl eframe::App for App {
                 egui::CentralPanel::no_frame()
                     .frame(
                         egui::Frame::new()
-                            .fill(theme::CANVAS)
+                            .fill(theme::SUNKEN)
                             .inner_margin(egui::Margin::same(8)),
                     )
                     .show(ui, |ui| self.center(ui));
@@ -475,6 +476,32 @@ impl eframe::App for App {
                 .request_repaint_after(std::time::Duration::from_millis(250));
         }
     }
+}
+
+/// "Leg 3 of 6" and one segment per leg: finished, running, waiting.
+fn leg_progress(ui: &mut egui::Ui, legs: &[relay_core::engine::GoalStatus]) {
+    use relay_core::engine::GoalStatus;
+    if legs.is_empty() {
+        return;
+    }
+    // Laid out right to left, so the last leg is drawn first.
+    for st in legs.iter().rev() {
+        let color = match st {
+            GoalStatus::Done => theme::DONE,
+            GoalStatus::Doing => theme::BATON,
+            GoalStatus::Queued => theme::LINE_FIELD,
+        };
+        let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 6.0), egui::Sense::hover());
+        ui.painter().rect_filled(r, 3.0, color);
+    }
+    let finished = legs.iter().filter(|s| **s == GoalStatus::Done).count();
+    let current = (finished + 1).min(legs.len());
+    ui.add_space(4.0);
+    ui.label(
+        egui::RichText::new(format!("Leg {current} of {}", legs.len()))
+            .small()
+            .color(theme::MUTED),
+    );
 }
 
 fn main() -> eframe::Result {
