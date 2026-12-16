@@ -459,9 +459,7 @@ fn rename_field(app: &mut App, ui: &mut egui::Ui, project_id: i64) -> bool {
             .hint_text("Project name")
             .desired_width(f32::INFINITY),
     );
-    field.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Project name")
-    });
+    field.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Project name"));
     if !field.has_focus() && !field.lost_focus() {
         field.request_focus();
     }
@@ -586,13 +584,13 @@ fn session_row(app: &mut App, ui: &mut egui::Ui, s: &relay_store::Session) {
         egui::FontId::proportional(14.0),
         if selected { TEXT() } else { TEXT_2() },
     );
-    if !armed && total > 0 {
+    if let Some((text, color)) = row_status(state, finished, total).filter(|_| !armed) {
         painter.text(
             egui::pos2(rect.right() - 10.0, cy),
             egui::Align2::RIGHT_CENTER,
-            format!("{finished}/{total}"),
+            text,
             egui::FontId::monospace(12.0),
-            MUTED(),
+            color,
         );
     }
     let mut hover = state.label().to_string();
@@ -658,6 +656,30 @@ fn session_row(app: &mut App, ui: &mut egui::Ui, s: &relay_store::Session) {
 }
 
 /// Finished and total legs, review stops left out.
+/// The words at the right of a session row, so its state reads without
+/// opening it: what needs the user first, then work in progress, then a
+/// finished queue; otherwise the leg count.
+fn row_status(
+    state: crate::SessionState,
+    finished: usize,
+    total: usize,
+) -> Option<(String, egui::Color32)> {
+    use crate::SessionState as S;
+    let count = if total > 0 {
+        format!(" {finished}/{total}")
+    } else {
+        String::new()
+    };
+    match state {
+        S::NeedsYou => Some(("needs you".into(), BATON())),
+        S::Limited => Some(("limit".into(), MUTED())),
+        S::Working => Some((format!("working{count}"), TEXT_2())),
+        _ if total > 0 && finished == total => Some((format!("done{count}"), theme::DONE())),
+        _ if total > 0 => Some((count.trim_start().to_string(), MUTED())),
+        _ => None,
+    }
+}
+
 pub fn leg_counts(goals: &[relay_core::engine::Goal]) -> (usize, usize) {
     let legs = goals.iter().filter(|g| !g.checkpoint);
     let total = legs.clone().count();
@@ -702,6 +724,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rows_say_what_each_session_is_doing() {
+        use crate::SessionState as S;
+        let text = |s, f, t| row_status(s, f, t).map(|(w, _)| w);
+        assert_eq!(text(S::NeedsYou, 1, 3).as_deref(), Some("needs you"));
+        assert_eq!(text(S::Working, 1, 3).as_deref(), Some("working 1/3"));
+        assert_eq!(text(S::Working, 0, 0).as_deref(), Some("working"));
+        assert_eq!(text(S::Idle, 3, 3).as_deref(), Some("done 3/3"));
+        assert_eq!(text(S::Idle, 1, 3).as_deref(), Some("1/3"));
+        assert_eq!(text(S::Stopped, 0, 0), None);
+    }
+
+    #[test]
     fn options_become_claude_flags() {
         let o = ClaudeOptions {
             model: "opus".into(),
@@ -724,5 +758,4 @@ mod tests {
         o.save(&store, 7).unwrap();
         assert_eq!(ClaudeOptions::load(&store, 7), o);
     }
-
 }

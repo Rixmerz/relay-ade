@@ -16,6 +16,9 @@ rfd = "0.15"
 dirs = "6"
 serde_json = { workspace = true, features = ["preserve_order"] }
 jiff = "1"
+raw-window-handle = "0.6"
+wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system"] }
 
 [dev-dependencies]
 egui_kittest = { version = "0.38", features = ["wgpu", "snapshot", "eframe"] }

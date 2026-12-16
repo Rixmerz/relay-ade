@@ -92,6 +92,27 @@ pub struct Terminal {
     /// Font size in points; Ctrl+= / Ctrl+- / Ctrl+0 change it.
     pub font_size: f32,
     search: Option<Search>,
+    /// The link under the pointer, underlined while hovered.
+    hover_link: Option<Link>,
+    /// The open "what to do with this link" menu and where it opened.
+    link_menu: Option<(Pos2, Link)>,
+}
+
+/// A URL or an existing path on screen, and the cells it covers.
+#[derive(Clone, Debug, PartialEq)]
+struct Link {
+    target: String,
+    url: bool,
+    line: Line,
+    cols: std::ops::Range<usize>,
+}
+
+/// What the link menu can do.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LinkAction {
+    Open,
+    Reveal,
+    Copy,
 }
 
 /// The scrollback search bar: its query and the match on screen.
@@ -142,6 +163,8 @@ impl Terminal {
             cwd: launch.cwd,
             font_size: FONT_SIZE,
             search: None,
+            hover_link: None,
+            link_menu: None,
         })
     }
 
@@ -174,13 +197,7 @@ impl Terminal {
         if resp.clicked() || resp.drag_started() {
             resp.request_focus();
         }
-        if resp.clicked() && ui.input(|i| i.modifiers.command) {
-            if let Some(pos) = resp.interact_pointer_pos() {
-                self.open_link_at(pos, rect, cell);
-            }
-        } else {
-            self.handle_selection(&resp, rect, cell);
-        }
+        let opened_menu = self.handle_link_click(ui, &resp, rect, cell);
         let size = Size {
             cols: (rect.width() / cell.x).floor().max(1.0) as usize,
             lines: (rect.height() / cell.y).floor().max(1.0) as usize,
@@ -198,17 +215,29 @@ impl Terminal {
                     },
                 )
             });
+            if self.link_menu.is_some()
+                && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+            {
+                self.link_menu = None;
+            }
             if !self.handle_shortcuts(ui) {
                 self.handle_input(ui);
             }
         }
+        self.hover_link = None;
         if resp.hovered() {
             self.handle_scroll(ui, cell.y);
-            if ui.input(|i| i.modifiers.command) {
+            let dragging = ui.input(|i| i.pointer.any_down());
+            self.hover_link = resp
+                .hover_pos()
+                .filter(|_| !dragging)
+                .and_then(|p| self.link_at(p, rect, cell));
+            if self.hover_link.is_some() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
         }
         self.paint(ui, rect, cell, resp.has_focus());
+        self.link_menu_ui(ui, resp.id, opened_menu);
         if self.search.is_some() {
             self.search_bar(ui, rect, &resp);
         }
@@ -381,22 +410,107 @@ fn screen_of(term: &Arc<FairMutex<Term<Listener>>>) -> String {
 
 impl Terminal {
     /// Ctrl+click: opens the OSC 8 link, URL or existing file path under the pointer.
-    fn open_link_at(&self, pos: Pos2, rect: Rect, cell: Vec2) {
+    /// Ctrl+click opens a link at once; a plain or right click on one opens
+    /// the menu of what to do with it. Returns whether the menu opened now.
+    fn handle_link_click(
+        &mut self,
+        ui: &egui::Ui,
+        resp: &egui::Response,
+        rect: Rect,
+        cell: Vec2,
+    ) -> bool {
+        let pointer = resp.interact_pointer_pos();
+        let link = pointer
+            .filter(|_| resp.clicked() || resp.secondary_clicked())
+            .and_then(|p| self.link_at(p, rect, cell));
+        if resp.clicked() && ui.input(|i| i.modifiers.command) {
+            if let Some(link) = link {
+                run_link_action(ui.ctx(), &link, LinkAction::Open);
+            }
+            return false;
+        }
+        self.handle_selection(resp, rect, cell);
+        match (pointer, link) {
+            (Some(at), Some(link)) => {
+                self.link_menu = Some((at, link));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The URL or existing path under `pos`, if any.
+    fn link_at(&self, pos: Pos2, rect: Rect, cell: Vec2) -> Option<Link> {
         let (point, _) = self.point_at(pos, rect, cell);
         let term = self.term.lock();
         let grid = term.grid();
         if point.line < grid.topmost_line() || point.line > grid.bottommost_line() {
-            return;
+            return None;
         }
         let row = &grid[point.line];
+        let col = point.column.0;
         if let Some(link) = row[point.column].hyperlink() {
-            open(link.uri());
-            return;
+            let same = |c: usize| row[Column(c)].hyperlink().as_ref() == Some(&link);
+            let start = (0..col)
+                .rev()
+                .take_while(|&c| same(c))
+                .last()
+                .unwrap_or(col);
+            let end = (col..grid.columns())
+                .take_while(|&c| same(c))
+                .last()
+                .unwrap_or(col)
+                + 1;
+            return Some(Link {
+                url: link.uri().contains("://") && !link.uri().starts_with("file://"),
+                target: link.uri().to_string(),
+                line: point.line,
+                cols: start..end,
+            });
         }
         let line: String = (0..grid.columns()).map(|c| row[Column(c)].c).collect();
         drop(term);
-        if let Some(target) = link_target(&line, point.column.0, &self.cwd) {
-            open(&target);
+        let (target, cols) = link_target(&line, col, &self.cwd)?;
+        Some(Link {
+            url: target.contains("://"),
+            target,
+            line: point.line,
+            cols,
+        })
+    }
+
+    /// The menu a plain or right click on a link opens, beside the pointer.
+    fn link_menu_ui(&mut self, ui: &egui::Ui, term_id: egui::Id, opened_now: bool) {
+        let Some((at, link)) = self.link_menu.clone() else {
+            return;
+        };
+        let mut chosen = None;
+        let area = egui::Area::new(term_id.with("link_menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(at + Vec2::new(4.0, 4.0))
+            .constrain(true)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::menu(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(200.0);
+                    ui.label(
+                        egui::RichText::new(shorten(&link.target, 56))
+                            .monospace()
+                            .color(crate::theme::TEXT_2()),
+                    );
+                    ui.separator();
+                    for (label, action) in link_actions(&link) {
+                        let button = egui::Button::new(label).min_size(Vec2::new(200.0, 28.0));
+                        if ui.add(button).clicked() {
+                            chosen = Some(action);
+                        }
+                    }
+                });
+            });
+        if let Some(action) = chosen {
+            run_link_action(ui.ctx(), &link, action);
+            self.link_menu = None;
+        } else if !opened_now && area.response.clicked_elsewhere() {
+            self.link_menu = None;
         }
     }
 
@@ -485,6 +599,15 @@ impl Terminal {
         let term = self.term.lock();
         let content = term.renderable_content();
         let offset = content.display_offset as i32;
+        if let Some(link) = &self.hover_link {
+            let y = rect.min.y + (link.line.0 + offset + 1) as f32 * cell.y - 1.5;
+            let x = |c: usize| rect.min.x + c as f32 * cell.x;
+            painter.hline(
+                x(link.cols.start)..=x(link.cols.end),
+                y,
+                egui::Stroke::new(1.0, crate::theme::BATON()),
+            );
+        }
         let colors = content.colors;
         let selection = content.selection;
         let found = self.search.as_ref().and_then(|s| s.found.clone());
@@ -686,9 +809,102 @@ fn open(target: &str) {
     }
 }
 
-/// The link under column `col` of `line`: a URL, or a path (optionally with
-/// `:line[:col]`) that exists, absolute or relative to `cwd`.
-fn link_target(line: &str, col: usize, cwd: &std::path::Path) -> Option<String> {
+/// What a link's menu offers: a URL opens in the browser; a file opens or
+/// shows in the file manager; a folder opens in it.
+fn link_actions(link: &Link) -> Vec<(&'static str, LinkAction)> {
+    if link.url {
+        return vec![
+            ("Open in browser", LinkAction::Open),
+            ("Copy link", LinkAction::Copy),
+        ];
+    }
+    let path = link.target.strip_prefix("file://").unwrap_or(&link.target);
+    if std::path::Path::new(path).is_dir() {
+        vec![
+            ("Open folder", LinkAction::Open),
+            ("Copy path", LinkAction::Copy),
+        ]
+    } else {
+        vec![
+            ("Open", LinkAction::Open),
+            ("Show in file manager", LinkAction::Reveal),
+            ("Copy path", LinkAction::Copy),
+        ]
+    }
+}
+
+fn run_link_action(ctx: &egui::Context, link: &Link, action: LinkAction) {
+    match action {
+        LinkAction::Open => open(&link.target),
+        LinkAction::Copy => ctx.copy_text(link.target.clone()),
+        LinkAction::Reveal => reveal(link.target.clone()),
+    }
+}
+
+/// Shows a file selected in the file manager (the FileManager1 D-Bus call
+/// Nautilus, Dolphin, Thunar and Nemo answer); without one, opens its folder.
+fn reveal(target: String) {
+    std::thread::spawn(move || {
+        let path = target
+            .strip_prefix("file://")
+            .unwrap_or(&target)
+            .to_string();
+        let uri = format!("['file://{}']", uri_encode(&path));
+        let shown = std::process::Command::new("gdbus")
+            .args([
+                "call",
+                "--session",
+                "--dest",
+                "org.freedesktop.FileManager1",
+                "--object-path",
+                "/org/freedesktop/FileManager1",
+                "--method",
+                "org.freedesktop.FileManager1.ShowItems",
+                &uri,
+                "",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !shown {
+            let dir = std::path::Path::new(&path)
+                .parent()
+                .unwrap_or(std::path::Path::new("/"));
+            open(&dir.to_string_lossy());
+        }
+    });
+}
+
+/// Percent-encodes a path for a file:// URI, keeping `/` and unreserved bytes.
+fn uri_encode(path: &str) -> String {
+    path.bytes()
+        .map(|b| match b {
+            b'/' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            b if b.is_ascii_alphanumeric() => (b as char).to_string(),
+            b => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// `text` cut to `max` characters, keeping its end (a path's file name).
+fn shorten(text: &str, max: usize) -> String {
+    let n = text.chars().count();
+    if n <= max {
+        return text.to_string();
+    }
+    let tail: String = text.chars().skip(n - (max - 1)).collect();
+    format!("…{tail}")
+}
+
+/// The link under column `col` of `line` and the columns it covers: a URL, or
+/// a path (optionally with `:line[:col]`) that exists, absolute or relative to
+/// `cwd`.
+fn link_target(
+    line: &str,
+    col: usize,
+    cwd: &std::path::Path,
+) -> Option<(String, std::ops::Range<usize>)> {
     let chars: Vec<char> = line.chars().collect();
     if col >= chars.len() || chars[col].is_whitespace() {
         return None;
@@ -703,8 +919,9 @@ fn link_target(line: &str, col: usize, cwd: &std::path::Path) -> Option<String> 
         .unwrap_or(chars.len());
     let token: String = chars[start..end].iter().collect();
     let token = token.trim_end_matches(['.', ',', ';', ':']);
+    let cols = start..start + token.chars().count();
     if token.starts_with("https://") || token.starts_with("http://") {
-        return Some(token.to_string());
+        return Some((token.to_string(), cols));
     }
     // Strip a trailing :line or :line:col; the opener takes only the file.
     let mut path = token;
@@ -721,7 +938,8 @@ fn link_target(line: &str, col: usize, cwd: &std::path::Path) -> Option<String> 
     } else {
         cwd.join(p)
     };
-    full.exists().then(|| full.to_string_lossy().into_owned())
+    full.exists()
+        .then(|| (full.to_string_lossy().into_owned(), cols))
 }
 
 /// Writes to a PTY from any thread.
@@ -899,14 +1117,14 @@ mod tests {
         let cwd = std::env::temp_dir();
         let line = "see https://example.com/a?b=1. for more";
         assert_eq!(
-            link_target(line, 8, &cwd).as_deref(),
-            Some("https://example.com/a?b=1")
+            link_target(line, 8, &cwd),
+            Some(("https://example.com/a?b=1".to_string(), 4..29))
         );
         assert_eq!(link_target(line, 2, &cwd), None);
         let file = cwd.join("relay-link-test.rs");
         std::fs::write(&file, "").unwrap();
         let line = "error at relay-link-test.rs:12:4 here";
-        let found = link_target(line, 12, &cwd);
+        let found = link_target(line, 12, &cwd).map(|(t, _)| t);
         let _ = std::fs::remove_file(&file);
         assert_eq!(found.as_deref(), file.to_str());
     }

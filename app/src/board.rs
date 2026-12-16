@@ -48,7 +48,13 @@ pub struct BoardState {
     /// A prompt the hook just moved to the queue: (session, leg, when).
     /// The toast offers to send it now instead.
     pub stacked: Option<(i64, i64, Instant)>,
+    /// Long queued legs shown whole instead of cut short.
+    pub expanded: std::collections::HashSet<i64>,
 }
+
+/// A queued leg longer than this shows its start and a "Show all" toggle, so
+/// one pasted wall of text does not push the rest of the queue off screen.
+const CARD_TEXT_MAX: usize = 240;
 
 /// Why Pass now and Send now are off while Claude waits in the terminal.
 const WAITING_HINT: &str = "Claude is waiting for your answer in the terminal; answer it first";
@@ -118,6 +124,8 @@ pub(crate) enum CardAction {
     MoveTo(i64, i64),
     /// Put a leg in a milestone of the project, or take it out.
     SetMilestone(i64, Option<i64>),
+    /// Send a queued leg as a plain prompt (true) or as `/goal` (false).
+    AsPrompt(i64, bool),
 }
 
 /// Carries out a card action. The board and `relay ctl` both come here, so a
@@ -180,6 +188,10 @@ pub(crate) fn run_action(app: &mut App, sid: i64, a: CardAction) {
             Vec::new()
         }
         CardAction::Retry(id) => b.retry(id),
+        CardAction::AsPrompt(id, plain) => {
+            b.set_as_prompt(id, plain);
+            Vec::new()
+        }
     };
     app.apply(sid, actions);
 }
@@ -741,21 +753,32 @@ fn queued_card(
         }
         let origin = g.stacked.then_some("from Claude's prompt");
         let milestone = q.milestone.map(|(_, name)| format!("◆ {name}"));
+        let sends = if g.sends_as_prompt() {
+            "sends as a prompt"
+        } else {
+            "sends as /goal"
+        };
         let tags: Vec<String> = milestone
             .into_iter()
             .chain(origin.map(String::from))
+            .chain(std::iter::once(sends.to_string()))
             .collect();
-        if !tags.is_empty() {
-            let r = ui.add(
-                egui::Label::new(RichText::new(tags.join(" · ")).small().color(MUTED()))
-                    .selectable(false),
+        let mut why = String::from(if g.sends_as_prompt() {
+            "Typed as is, for one reply. Change it in ⋯."
+        } else {
+            "Sent as /goal: Claude works until the evaluator marks it met. Change it in ⋯."
+        });
+        if g.stacked {
+            why.insert_str(
+                0,
+                "Typed in Claude's prompt while it worked, then queued by the hook. ",
             );
-            if g.stacked {
-                r.on_hover_text(
-                    "Typed in Claude's prompt while it worked, then queued by the hook",
-                );
-            }
         }
+        ui.add(
+            egui::Label::new(RichText::new(tags.join(" · ")).small().color(MUTED()))
+                .selectable(false),
+        )
+        .on_hover_text(why);
         ui.horizontal(|ui| {
             let send = ui
                 .add_enabled(q.live && !q.waiting, egui::Button::new("Pass now").small())
@@ -790,6 +813,18 @@ fn queued_card(
                     }
                     if ui.button("Edit text").clicked() {
                         st.editing = Some((g.id, g.text.clone()));
+                    }
+                    let plain = g.sends_as_prompt();
+                    let (label, hint) = if plain {
+                        (
+                            "Send as /goal",
+                            "Claude works until the evaluator marks it met",
+                        )
+                    } else {
+                        ("Send as a plain prompt", "One reply, no /goal evaluator")
+                    };
+                    if ui.button(label).on_hover_text(hint).clicked() {
+                        *action = Some(CardAction::AsPrompt(g.id, !plain));
                     }
                     if !q.milestones.is_empty() {
                         ui.menu_button("Milestone", |ui| {
@@ -909,8 +944,7 @@ fn edit_text(
     action: &mut Option<CardAction>,
 ) -> bool {
     let Some((_, draft)) = st.editing.as_mut().filter(|(id, _)| *id == g.id) else {
-        // Selectable text would take the press and turn a drag into a selection.
-        ui.add(egui::Label::new(RichText::new(&g.text).color(TEXT())).selectable(false));
+        card_text(ui, st, g);
         return false;
     };
     let hint = ui.label(
@@ -945,6 +979,41 @@ fn edit_text(
         *action = Some(CardAction::Edit(g.id, text));
     }
     true
+}
+
+/// A queued leg's text, cut at a word near `CARD_TEXT_MAX` unless expanded.
+fn card_text(ui: &mut egui::Ui, st: &mut BoardState, g: &Goal) {
+    let long = g.text.chars().count() > CARD_TEXT_MAX;
+    let open = st.expanded.contains(&g.id);
+    let text = if long && !open {
+        format!("{}…", cut_at_word(&g.text, CARD_TEXT_MAX))
+    } else {
+        g.text.clone()
+    };
+    // Selectable text would take the press and turn a drag into a selection.
+    ui.add(egui::Label::new(RichText::new(text).color(TEXT())).selectable(false));
+    if !long {
+        return;
+    }
+    let words = g.text.split_whitespace().count();
+    let label = if open {
+        "Show less".to_string()
+    } else {
+        format!("Show all · {words} words")
+    };
+    if ui.link(RichText::new(label).small()).clicked() && !st.expanded.remove(&g.id) {
+        st.expanded.insert(g.id);
+    }
+}
+
+/// The start of `text`, at most `max` characters, ending on a whole word.
+fn cut_at_word(text: &str, max: usize) -> &str {
+    let end = text.char_indices().nth(max).map_or(text.len(), |(i, _)| i);
+    let head = &text[..end];
+    match head.rfind(' ') {
+        Some(i) if i > max / 2 => head[..i].trim_end(),
+        _ => head,
+    }
 }
 
 /// While a queued card is dragged, marks where it would land and moves it there
@@ -1219,6 +1288,14 @@ mod tests {
             finished_markdown(&goals),
             "- fix login\n  Fixed the token check.\n- add tests\n"
         );
+    }
+
+    #[test]
+    fn long_text_is_cut_at_a_word() {
+        let text = "uno dos tres cuatro cinco";
+        assert_eq!(super::cut_at_word(text, 12), "uno dos");
+        assert_eq!(super::cut_at_word(text, 99), text);
+        assert_eq!(super::cut_at_word("añoañoaño", 4), "añoa");
     }
 
     #[test]

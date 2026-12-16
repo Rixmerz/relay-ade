@@ -86,8 +86,12 @@ pub fn gate_command(m: &Milestone, dir: &Path) -> (String, bool) {
 impl App {
     /// Queues a leg in a session and puts it in a milestone.
     pub(crate) fn add_milestone_leg(&mut self, session_id: i64, milestone: i64, text: &str) {
+        let before = self.board(session_id).goals().len();
         let actions = self.board(session_id).add_goal(text);
-        let id = self.board(session_id).goals().last().map(|g| g.id);
+        let goals = self.board(session_id).goals();
+        let id = (goals.len() > before)
+            .then(|| goals.last().map(|g| g.id))
+            .flatten();
         self.apply(session_id, actions);
         if let Some(id) = id {
             let r = self.store.assign_leg(session_id, id, Some(milestone));

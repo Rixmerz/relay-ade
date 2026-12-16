@@ -184,7 +184,23 @@ fn a_leg_from_claudes_prompt_says_so() {
     app.board(sid).mark_stacked(id);
     let mut h = harness(app);
     h.run();
-    assert_eq!(h.query_all_by_label("from Claude's prompt").count(), 1);
+    let stacked = "from Claude's prompt · sends as /goal";
+    assert_eq!(h.query_all_by_label(stacked).count(), 1);
+    assert_eq!(h.query_all_by_label("sends as /goal").count(), 1);
+}
+
+#[test]
+fn a_card_says_how_it_goes_and_can_switch() {
+    let (app, sid) = app_with_goals(&["does it build?", "write the notes"]);
+    let mut h = harness(app);
+    h.run();
+    assert_eq!(h.query_all_by_label("sends as a prompt").count(), 1);
+    let id = h.state_mut().board(sid).goals()[1].id;
+    crate::board::run_action(h.state_mut(), sid, board::CardAction::AsPrompt(id, true));
+    h.run();
+    assert_eq!(h.query_all_by_label("sends as a prompt").count(), 2);
+    let stored = h.state().store.goals(sid).unwrap();
+    assert_eq!(stored[1].as_prompt, Some(true), "the choice is saved");
 }
 
 /// Renders a drag held over the trash to `target/drag-trash.png`.
@@ -1315,4 +1331,155 @@ fn a_project_is_renamed_in_place_and_esc_keeps_the_old_name() {
     h.run();
     assert_eq!(h.state().store.projects().unwrap()[0].name, "Landing");
     assert!(h.state().ui_state.renaming.is_none());
+}
+
+/// A terminal showing a URL, under a harness, and where its 7th cell is.
+fn terminal_with_link() -> (Harness<'static, crate::term::Terminal>, egui::Pos2) {
+    use crate::term::{Launch, Terminal};
+    let launch = Launch {
+        cwd: std::env::temp_dir(),
+        program: Some((
+            "sh".into(),
+            vec![
+                "-c".into(),
+                "printf 'see https://example.com/x here'; sleep 10".into(),
+            ],
+        )),
+        env: Default::default(),
+    };
+    let term = Terminal::spawn(&egui::Context::default(), launch, 96).unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(420.0, 240.0))
+        .with_context_setup(crate::theme::install)
+        .build_ui_state(
+            |ui, t: &mut Terminal| {
+                t.show(ui);
+            },
+            term,
+        );
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    h.run();
+    let cell_w = h
+        .ctx
+        .fonts_mut(|f| f.glyph_width(&egui::FontId::monospace(14.0), 'M'));
+    (h, egui::pos2(8.0 + cell_w * 6.5, 16.0))
+}
+
+fn click_plain<S>(h: &mut Harness<'_, S>, at: egui::Pos2) {
+    h.hover_at(at);
+    h.run();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    h.run();
+}
+
+#[test]
+fn clicking_a_link_offers_to_open_or_copy_it() {
+    let (mut h, on_link) = terminal_with_link();
+    click_plain(&mut h, on_link);
+    h.get_by_label("Open in browser");
+    h.get_by_label("Copy link").click();
+    h.step();
+    let copied = h
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == "https://example.com/x"));
+    assert!(copied, "Copy link copies the URL");
+    h.run();
+    assert!(
+        h.query_by_label("Open in browser").is_none(),
+        "the menu closes"
+    );
+
+    click_plain(&mut h, on_link);
+    h.get_by_label("Open in browser");
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert!(
+        h.query_by_label("Open in browser").is_none(),
+        "Esc closes it"
+    );
+}
+
+/// Renders the link menu to `target/link-menu.png`.
+#[test]
+#[ignore = "renders with wgpu; run by hand"]
+fn render_link_menu() {
+    let (mut h, on_link) = terminal_with_link();
+    h.hover_at(on_link);
+    h.run();
+    h.render()
+        .expect("render")
+        .save("../target/link-hover.png")
+        .unwrap();
+    click_plain(&mut h, on_link);
+    h.render()
+        .expect("render")
+        .save("../target/link-menu.png")
+        .unwrap();
+}
+
+/// Renders a long pasted leg (cut, then shown whole) and the send-mode tags
+/// to `target/long-card*.png`.
+#[test]
+#[ignore = "renders with wgpu; run by hand"]
+fn render_long_card() {
+    let long = "Revisa toda la pagina web de punta a punta: el header, el footer, \
+        los formularios de contacto y de suscripcion, la pagina de precios con sus \
+        tres planes, el checkout completo con tarjeta y transferencia, los correos \
+        que se envian despues de comprar, y deja una lista de todo lo que falle con \
+        capturas y pasos para reproducirlo, ordenada de lo mas grave a lo menos";
+    let (app, _) = app_with_goals(&["does it build?", long, "write the notes"]);
+    let mut h = harness(app);
+    h.render()
+        .expect("render")
+        .save("../target/long-card.png")
+        .unwrap();
+    h.get_by_label_contains("Show all").click();
+    h.run();
+    h.render()
+        .expect("render")
+        .save("../target/long-card-open.png")
+        .unwrap();
+}
+
+/// Renders the sidebar with a finished queue and one in progress to
+/// `target/sidebar-status.png`.
+#[test]
+#[ignore = "renders with wgpu; run by hand"]
+fn render_sidebar_status() {
+    use relay_core::engine::{Goal, GoalStatus};
+    let mut store = Store::in_memory().unwrap();
+    let p = store.add_project("relay").unwrap();
+    let r = store.add_route(p, "/tmp").unwrap();
+    let done = store.add_session(r, "claude 1", None).unwrap();
+    let busy = store.add_session(r, "claude 2", None).unwrap();
+    let goal = |id, status| Goal {
+        id,
+        text: format!("leg {id}"),
+        status,
+        ..Goal::default()
+    };
+    let all_done: Vec<Goal> = (1..=3).map(|i| goal(i, GoalStatus::Done)).collect();
+    store.save_goals(done, &all_done).unwrap();
+    let half = [goal(1, GoalStatus::Done), goal(2, GoalStatus::Queued)];
+    store.save_goals(busy, &half).unwrap();
+    let app = App::new(store);
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(280.0, 260.0))
+        .with_context_setup(crate::theme::install)
+        .build_ui_state(|ui, app: &mut App| crate::sidebar::show(app, ui), app);
+    h.run();
+    h.render()
+        .expect("render")
+        .save("../target/sidebar-status.png")
+        .unwrap();
 }

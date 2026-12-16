@@ -297,6 +297,29 @@ fn run(app: &mut App, ctx: &egui::Context, c: Command) {
     }
 }
 
+/// How a paste splits, before it is queued: one numbered line per leg, the
+/// first few in full width and a count of the rest.
+fn leg_preview(ui: &mut egui::Ui, legs: &[String]) {
+    const SHOWN: usize = 6;
+    if legs.len() < 2 {
+        return;
+    }
+    ui.add_space(4.0);
+    for (i, leg) in legs.iter().take(SHOWN).enumerate() {
+        ui.add(
+            egui::Label::new(RichText::new(format!("{}. {leg}", i + 1)).color(TEXT_2())).truncate(),
+        );
+    }
+    if legs.len() > SHOWN {
+        let more = legs.len() - SHOWN;
+        ui.label(
+            RichText::new(format!("and {more} more"))
+                .small()
+                .color(MUTED()),
+        );
+    }
+}
+
 /// "Add legs": a text area where each list item becomes a leg, plus the saved
 /// templates, which can be queued or removed.
 fn add_legs_dialog(app: &mut App, ctx: &egui::Context) {
@@ -343,6 +366,7 @@ fn add_legs_dialog(app: &mut App, ctx: &egui::Context) {
                 n => format!("Adds {n} legs."),
             };
             ui.label(RichText::new(what).small().color(MUTED()));
+            leg_preview(ui, &legs);
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 add = ui

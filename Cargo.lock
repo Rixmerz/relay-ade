@@ -3145,11 +3145,14 @@ dependencies = [
  "env_logger",
  "jiff",
  "log",
+ "raw-window-handle",
  "relay-core",
  "relay-store",
  "rfd",
  "serde_json",
  "uuid",
+ "wayland-backend",
+ "wayland-client",
 ]
 
 [[package]]

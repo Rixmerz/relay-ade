@@ -40,6 +40,18 @@ pub struct Goal {
     /// Typed in Claude's prompt and moved here by the hook, not added in Relay.
     #[serde(default)]
     pub stacked: bool,
+    /// How the leg goes to Claude: `Some(true)` as a plain prompt,
+    /// `Some(false)` as `/goal`, `None` decided by the text (a question goes
+    /// plain, since the evaluator can never mark a question met).
+    #[serde(default)]
+    pub as_prompt: Option<bool>,
+}
+
+impl Goal {
+    /// Whether starting this leg types it as a plain prompt instead of `/goal`.
+    pub fn sends_as_prompt(&self) -> bool {
+        self.as_prompt.unwrap_or_else(|| is_question(&self.text))
+    }
 }
 
 /// Turn ends a passed prompt may take to show up before it counts as lost.
@@ -256,7 +268,9 @@ impl Engine {
         // `/goal` takes one line, and the evaluator echoes the condition back
         // as typed; one-line text keeps that echo matching the card.
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if text.is_empty() {
+        // The same prompt stacked twice (sent again, or pasted again) would
+        // run twice; one queued copy is enough.
+        if text.is_empty() || self.is_queued(&text) {
             return Vec::new();
         }
         let id = self.next_id();
@@ -267,6 +281,26 @@ impl Engine {
             ..Goal::default()
         });
         self.pump()
+    }
+
+    /// Whether a leg with this text (spacing aside) already waits in the queue.
+    pub fn is_queued(&self, text: &str) -> bool {
+        let words = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+        let text = words(text);
+        self.goals
+            .iter()
+            .any(|g| g.status == GoalStatus::Queued && !g.checkpoint && words(&g.text) == text)
+    }
+
+    /// Chooses how a queued leg goes to Claude (see `Goal::as_prompt`).
+    pub fn set_as_prompt(&mut self, id: i64, as_prompt: bool) {
+        if let Some(g) = self
+            .goals
+            .iter_mut()
+            .find(|g| g.id == id && g.status == GoalStatus::Queued)
+        {
+            g.as_prompt = Some(as_prompt);
+        }
     }
 
     /// Adds a review stop at the end of the queue.
@@ -456,7 +490,7 @@ impl Engine {
         self.last_text = None;
         self.pending_reason = None;
         let text = self.goals[idx].text.clone();
-        if is_question(&text) {
+        if self.goals[idx].sends_as_prompt() {
             self.plain = Some(PlainLeg {
                 text: text.clone(),
                 seen: false,
@@ -472,11 +506,9 @@ impl Engine {
         {
             return Vec::new();
         }
-        if let Some(i) = self
-            .goals
-            .iter()
-            .position(|g| g.status == GoalStatus::Queued && !self.along.iter().any(|(a, _, _)| *a == g.id))
-        {
+        if let Some(i) = self.goals.iter().position(|g| {
+            g.status == GoalStatus::Queued && !self.along.iter().any(|(a, _, _)| *a == g.id)
+        }) {
             if self.goals[i].checkpoint {
                 return self.reach_checkpoint(i);
             }
@@ -604,7 +636,11 @@ impl Engine {
 
     /// Marks a passed leg done when its prompt shows up in the transcript.
     fn took_along(&mut self, prompt: &str) {
-        let Some(k) = self.along.iter().position(|(_, t, _)| t.trim() == prompt.trim()) else {
+        let Some(k) = self
+            .along
+            .iter()
+            .position(|(_, t, _)| t.trim() == prompt.trim())
+        else {
             return;
         };
         let (id, _, _) = self.along.remove(k);
@@ -705,6 +741,40 @@ mod tests {
     }
 
     #[test]
+    fn a_leg_can_be_sent_as_a_prompt_or_as_goal() {
+        let mut e = Engine::default();
+        e.add_goal("summarize the diff");
+        e.add_goal("does it build?");
+        let (a, b) = (e.goals[0].id, e.goals[1].id);
+        assert!(!e.goals[0].sends_as_prompt());
+        assert!(
+            e.goals[1].sends_as_prompt(),
+            "questions go plain by default"
+        );
+        e.set_as_prompt(a, true);
+        e.set_as_prompt(b, false);
+        assert_eq!(
+            e.set_autorun(true),
+            vec![Action::Send("summarize the diff".into())]
+        );
+        e.goals[0].status = GoalStatus::Done;
+        e.busy = false;
+        e.plain = None;
+        assert_eq!(e.pump(), vec![Action::Send("/goal does it build?".into())]);
+    }
+
+    #[test]
+    fn the_same_text_is_queued_once() {
+        let mut e = Engine::default();
+        e.add_goal("fix the footer");
+        e.add_goal("  fix   the footer ");
+        assert_eq!(e.goals.len(), 1, "a queued copy is enough");
+        e.goals[0].status = GoalStatus::Done;
+        e.add_goal("fix the footer");
+        assert_eq!(e.goals.len(), 2, "a finished leg can be queued again");
+    }
+
+    #[test]
     fn retry_queues_a_finished_goal_again() {
         let mut e = Engine::default();
         e.add_goal("a");
@@ -794,7 +864,11 @@ mod tests {
         // No Esc, no `/goal clear`: just the text, typed into the turn.
         assert_eq!(e.send_goal_now(b), vec![Action::Send("b".into())]);
         let status = |e: &Engine| e.goals().iter().find(|g| g.id == b).unwrap().status;
-        assert_eq!(status(&e), GoalStatus::Queued, "done only once Claude takes it");
+        assert_eq!(
+            status(&e),
+            GoalStatus::Queued,
+            "done only once Claude takes it"
+        );
         e.on_event(E::UserPrompt("b".into()));
         assert_eq!(e.doing().map(|g| g.text.as_str()), Some("a"));
         let b_goal = e.goals().iter().find(|g| g.id == b).unwrap();
@@ -817,7 +891,11 @@ mod tests {
         assert_eq!(e.on_event(E::TurnEnd), vec![Action::Send("/goal c".into())]);
         e.on_event(met("c"));
         let next = e.on_event(E::TurnEnd);
-        assert_eq!(next, vec![Action::Send("/goal b".into())], "b runs, not lost");
+        assert_eq!(
+            next,
+            vec![Action::Send("/goal b".into())],
+            "b runs, not lost"
+        );
     }
 
     #[test]
@@ -833,7 +911,11 @@ mod tests {
         assert_eq!(b_goal.status, GoalStatus::Done);
         e.on_event(met("c"));
         e.on_event(E::TurnEnd);
-        let sent_b = e.goals().iter().filter(|g| g.status == GoalStatus::Queued).count();
+        let sent_b = e
+            .goals()
+            .iter()
+            .filter(|g| g.status == GoalStatus::Queued)
+            .count();
         assert_eq!(sent_b, 0, "b is not queued again");
     }
 
@@ -844,7 +926,11 @@ mod tests {
         e.on_event(E::Interrupted);
         assert!(!e.is_busy());
         assert_eq!(e.send_goal_now(b), vec![Action::Send("b".into())]);
-        let doing = e.goals().iter().filter(|g| g.status == GoalStatus::Doing).count();
+        let doing = e
+            .goals()
+            .iter()
+            .filter(|g| g.status == GoalStatus::Doing)
+            .count();
         assert_eq!(doing, 1);
     }
 

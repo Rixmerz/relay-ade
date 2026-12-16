@@ -1,11 +1,11 @@
 //! relay: an ADE for goal stacking with Claude Code.
 
 mod board;
+mod control;
 mod fonts;
 mod hook;
 mod intro;
 mod milestones;
-mod control;
 mod notify;
 mod overview;
 mod palette;
@@ -16,6 +16,7 @@ mod term;
 mod theme;
 #[cfg(test)]
 mod ui_tests;
+mod wl_drop;
 
 use eframe::egui;
 use relay_core::engine::{Action, Engine};
@@ -143,6 +144,8 @@ pub struct App {
     pub(crate) intro: intro::IntroState,
     /// Requests from `relay ctl`, answered on the UI thread.
     control: Option<std::sync::mpsc::Receiver<control::Request>>,
+    /// Paths dropped on the window under Wayland (see wl_drop).
+    wl_dropped: Option<std::sync::mpsc::Receiver<Vec<String>>>,
     /// What Relay did, for `relay ctl log`.
     pub(crate) trace: control::Trace,
     /// Prompts typed into a terminal and not yet seen leaving its input box:
@@ -252,6 +255,7 @@ impl App {
             egui_ctx: None,
             intro: Default::default(),
             control: None,
+            wl_dropped: None,
             trace: control::Trace::default(),
             unsent: HashMap::new(),
             held: HashMap::new(),
@@ -500,8 +504,10 @@ impl App {
             .get(&session_id)
             .is_some_and(|l| session::input_box(&l.terminal.screen_text()).is_none());
         if typing && (no_box || self.held.contains_key(&session_id)) {
-            self.trace
-                .push(session_id, format!("held until the input box shows {actions:?}"));
+            self.trace.push(
+                session_id,
+                format!("held until the input box shows {actions:?}"),
+            );
             self.held.entry(session_id).or_default().extend(actions);
             self.persist(session_id);
             return;
@@ -563,7 +569,14 @@ impl App {
                     // Stacking from Claude's prompt means "run this next":
                     // the baton passes on its own, no switch to remember.
                     let board = self.board(session_id);
+                    let before = board.goals().len();
                     let mut actions = board.add_goal(&text);
+                    if board.goals().len() == before {
+                        // Already queued: the first copy keeps its place.
+                        self.trace
+                            .push(session_id, "stacked text already queued; not added".into());
+                        continue;
+                    }
                     if let Some(id) = board.goals().last().map(|g| g.id) {
                         board.mark_stacked(id);
                     }
@@ -717,7 +730,7 @@ impl App {
     /// Types the paths of files dropped on the window into the terminal, for
     /// Claude to read.
     fn drop_files(&mut self, ui: &egui::Ui) {
-        let dropped: Vec<String> = ui.input(|i| {
+        let mut dropped: Vec<String> = ui.input(|i| {
             i.raw
                 .dropped_files
                 .iter()
@@ -726,6 +739,9 @@ impl App {
                 .map(|p| shell_quote(&p.to_string_lossy()))
                 .collect()
         });
+        if let Some(rx) = &self.wl_dropped {
+            dropped.extend(rx.try_iter().flatten().map(|p| shell_quote(&p)));
+        }
         if dropped.is_empty() {
             return;
         }
@@ -1153,17 +1169,21 @@ impl App {
             let Some((text, _, tries)) = self.unsent.remove(&sid) else {
                 continue;
             };
-            let Some(l) = self.live.get(&sid) else { continue };
+            let Some(l) = self.live.get(&sid) else {
+                continue;
+            };
             let boxed = session::input_box(&l.terminal.screen_text()).unwrap_or_default();
             let head: String = text.chars().take(24).collect();
             if boxed.is_empty() || !boxed.starts_with(head.trim()) {
                 continue;
             }
             if tries >= UNSENT_RETRIES {
-                self.trace.push(sid, format!("unsent after {tries} retries: {head}"));
+                self.trace
+                    .push(sid, format!("unsent after {tries} retries: {head}"));
                 continue;
             }
-            self.trace.push(sid, format!("Enter again for unsent prompt: {head}"));
+            self.trace
+                .push(sid, format!("Enter again for unsent prompt: {head}"));
             l.input.raw(b"\r");
             self.unsent
                 .insert(sid, (text, std::time::Instant::now(), tries + 1));
@@ -1186,9 +1206,24 @@ struct Shell(std::sync::Arc<std::sync::Mutex<App>>);
 
 impl eframe::App for Shell {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        let mut app = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut app = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         eframe::App::ui(&mut *app, ui, frame);
     }
+}
+
+/// Starts the Wayland drop listener when the window runs on Wayland.
+fn wayland_drop(cc: &eframe::CreationContext) -> Option<std::sync::mpsc::Receiver<Vec<String>>> {
+    use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+    let RawDisplayHandle::Wayland(h) = cc.display_handle().ok()?.as_raw() else {
+        return None;
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    // SAFETY: winit's wl_display lives until the process exits.
+    unsafe { wl_drop::start(h.display.as_ptr(), tx, cc.egui_ctx.clone()) };
+    Some(rx)
 }
 
 fn start_ticker(app: std::sync::Weak<std::sync::Mutex<App>>) {
@@ -1350,6 +1385,7 @@ fn main() -> eframe::Result {
             }
             let mut app = App::new(store);
             app.control = control::serve(cc.egui_ctx.clone());
+            app.wl_dropped = wayland_drop(cc);
             app.egui_ctx = Some(cc.egui_ctx.clone());
             app.reopen(&cc.egui_ctx);
             if !matches!(app.store.setting(intro::SEEN), Ok(Some(_))) {

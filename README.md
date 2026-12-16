@@ -109,16 +109,22 @@ milestones view lists them as not installed. Relay never changes either.
 - **Split view**: a second terminal beside the first ("Open beside").
 - **Per-session settings**: model, permission mode and extra `claude` flags.
 - Legs move between sessions ("Move to session"); finished legs copy as
-  Markdown; files dropped on the window type their paths into the terminal.
-- **Pass now** interrupts politely: a running Bash tool is sent to the
-  background (Ctrl+B), the turn is interrupted (Esc), then the leg is sent as
-  a plain prompt, not as a `/goal`. It counts as done when Claude ends the
-  turn of that prompt; the queue then goes on with `/goal` legs.
+  Markdown; files dropped on the window (from a file manager or a browser's
+  downloads, on Wayland too) type their paths into the terminal.
+- **Pass now** types the leg into the running turn as a plain prompt; the
+  running leg keeps going. It counts as done once Claude takes it.
+- **Each card says how it goes**: "sends as /goal" or "sends as a prompt"
+  (questions default to a prompt); switch it in the card's ⋯ menu. A leg
+  already waiting in the queue is not queued twice, and a long one shows its
+  start with "Show all".
+- **The sidebar says what each session is doing**: "needs you",
+  "working 2/5", "done 5/5".
 - **A real terminal** (alacritty_terminal in egui): Nerd Font icons for prompt
   themes such as Oh My Posh, powerline separators drawn as exact shapes, bold,
   italic, underline and strikeout, a palette tuned to the theme, mouse
-  selection and copy, Ctrl+click links and `file:line` paths, find in
-  scrollback.
+  selection and copy, find in scrollback. Links and `file:line` paths
+  underline under the pointer; a click offers "Open in browser" or "Open" /
+  "Show in file manager" / "Copy", Ctrl+click opens at once.
 - **Desktop notifications** when a leg finishes while Relay is in the
   background.
 
@@ -134,7 +140,7 @@ milestones view lists them as not installed. Relay never changes either.
 | Ctrl+Shift+B / Ctrl+Shift+G | Fold the sidebar / the relay panel |
 | Ctrl+= / Ctrl+- / Ctrl+0 | Terminal zoom (remembered per session) |
 | Ctrl+Shift+F | Find in the terminal's scrollback |
-| Ctrl+click | Open the link or path under the pointer |
+| Click / Ctrl+click | On a link or path: choose what to do / open it |
 | Ctrl+C | Copy the selection; without one, interrupt the program |
 
 ## How completion is detected

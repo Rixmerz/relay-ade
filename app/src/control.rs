@@ -146,9 +146,14 @@ fn handle(app: &mut App, verb: &str, c: &Value) -> Answer {
         "add" => {
             let sid = session_arg(app, c)?;
             let text = str_arg(c, "text")?;
+            let before = app.board(sid).goals().len();
             let actions = app.board(sid).add_goal(text);
             app.apply(sid, actions);
-            Ok(json!({"id": app.board(sid).goals().last().map(|g| g.id)}))
+            let goals = app.board(sid).goals();
+            if goals.len() == before {
+                return Err("already queued: a leg with this text waits in the queue".into());
+            }
+            Ok(json!({"id": goals.last().map(|g| g.id)}))
         }
         "stack" => {
             // Exactly what the hook does: a line in the session's inbox.
@@ -218,6 +223,8 @@ fn card(app: &mut App, c: &Value) -> Answer {
             CardAction::Move(need()?, to)
         }
         "edit" => CardAction::Edit(need()?, str_arg(c, "text")?.to_string()),
+        "prompt" => CardAction::AsPrompt(need()?, true),
+        "goal" => CardAction::AsPrompt(need()?, false),
         other => return Err(format!("unknown card action {other:?}")),
     };
     let refused = matches!(action, CardAction::SendNow(_)) && app.dialog_open(sid);
@@ -280,12 +287,7 @@ fn state(app: &mut App) -> Value {
     })
 }
 
-fn session_state(
-    app: &mut App,
-    project: &str,
-    path: &str,
-    s: &relay_store::Session,
-) -> Value {
+fn session_state(app: &mut App, project: &str, path: &str, s: &relay_store::Session) -> Value {
     let live = app.is_live(s.id);
     let needs_you = app.needs_you.get(&s.id).cloned();
     let inbox = session::inbox_path(s.id);
@@ -340,7 +342,7 @@ Commands (session defaults to the selected one):
   open session=N | select session=N
   add session=N text=T                  a leg added in Relay
   stack session=N text=T                a leg as the hook writes it
-  card session=N action=pass|delete|retry|halt|move|edit id=N [to=N] [text=T]
+  card session=N action=pass|delete|retry|halt|move|edit|prompt|goal id=N [to=N] [text=T]
   autorun session=N on=true|false
   type session=N text=T [enter=false]   typed into the terminal like a person
   key session=N key=esc|enter|ctrl-c|ctrl-u
@@ -411,9 +413,6 @@ pub fn client(args: &[String]) -> i32 {
         return 1;
     }
     let answer: Value = serde_json::from_str(&line).unwrap_or(json!({"raw": line}));
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&answer).unwrap_or(line)
-    );
+    println!("{}", serde_json::to_string_pretty(&answer).unwrap_or(line));
     i32::from(answer.get("error").is_some())
 }

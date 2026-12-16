@@ -40,7 +40,7 @@ fn files_from_text(t: Option<String>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-const GOAL_COLS: &str = "g.id, g.text, g.status, g.summary, g.reason, g.started_at, g.finished_at, g.tokens, g.files, g.checkpoint, g.stacked";
+const GOAL_COLS: &str = "g.id, g.text, g.status, g.summary, g.reason, g.started_at, g.finished_at, g.tokens, g.files, g.checkpoint, g.stacked, g.as_prompt";
 
 /// Reads a goal from a row whose first columns are `GOAL_COLS`.
 fn goal_from_row(r: &rusqlite::Row) -> Result<Goal> {
@@ -57,6 +57,7 @@ fn goal_from_row(r: &rusqlite::Row) -> Result<Goal> {
         files: files_from_text(r.get(8)?),
         checkpoint: r.get(9)?,
         stacked: r.get(10)?,
+        as_prompt: r.get(11)?,
     })
 }
 
@@ -155,6 +156,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         ("files", "TEXT"),
         ("checkpoint", "INTEGER NOT NULL DEFAULT 0"),
         ("stacked", "INTEGER NOT NULL DEFAULT 0"),
+        ("as_prompt", "INTEGER"),
     ];
     for (col, ty) in added {
         if !cols.iter().any(|c| c == col) {
@@ -503,7 +505,7 @@ impl Store {
         st.query_map([milestone_id], |r| {
             Ok(MilestoneLeg {
                 goal: goal_from_row(r)?,
-                session_id: r.get(11)?,
+                session_id: r.get(12)?,
             })
         })?
         .collect()
@@ -516,8 +518,8 @@ impl Store {
         for (pos, g) in goals.iter().enumerate() {
             tx.execute(
                 "INSERT INTO goals(session_id, id, position, text, status, summary, reason,
-                                   started_at, finished_at, tokens, files, checkpoint, stacked)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                                   started_at, finished_at, tokens, files, checkpoint, stacked, as_prompt)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     session_id,
                     g.id,
@@ -531,7 +533,8 @@ impl Store {
                     g.tokens,
                     files_to_text(&g.files),
                     g.checkpoint,
-                    g.stacked
+                    g.stacked,
+                    g.as_prompt
                 ],
             )?;
         }
@@ -571,9 +574,9 @@ impl Store {
         st.query_map(params![like, limit as i64], |r| {
             Ok(Found {
                 goal: goal_from_row(r)?,
-                session_id: r.get(11)?,
-                session: r.get(12)?,
-                project: r.get(13)?,
+                session_id: r.get(12)?,
+                session: r.get(13)?,
+                project: r.get(14)?,
             })
         })?
         .collect()
@@ -665,6 +668,7 @@ mod tests {
         h.tokens = Some(42);
         h.files = vec!["/a.rs".into(), "/b.rs".into()];
         h.stacked = true;
+        h.as_prompt = Some(true);
         s.save_goals(sid, &[g.clone(), h.clone()])?;
         assert_eq!(s.goals(sid)?[1], h);
         let found = s.search_goals("LOGIN", 10)?;
