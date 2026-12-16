@@ -152,7 +152,7 @@ impl App {
         let tx = self.tx.clone();
         let ctx = self.egui_ctx.clone();
         std::thread::spawn(move || {
-            let (code, output) = run_gate(&cmd, via_hk_verify, &dir);
+            let (code, output) = run_gate(&cmd, via_hk_verify, &dir, GATE_TIMEOUT);
             let _ = tx.send(SessionEvent {
                 session_id,
                 event: Incoming::Gate {
@@ -220,7 +220,7 @@ pub struct GateResult {
 
 /// `hk run` compacts the output and keeps the full log; without hk the
 /// command runs as is. `None` means it never started or timed out.
-fn run_gate(cmd: &str, via_hk_verify: bool, dir: &Path) -> (Option<i32>, String) {
+fn run_gate(cmd: &str, via_hk_verify: bool, dir: &Path, limit: Duration) -> (Option<i32>, String) {
     let mut c = if via_hk_verify {
         let mut c = Command::new("hk");
         c.arg("verify").arg(dir);
@@ -234,6 +234,8 @@ fn run_gate(cmd: &str, via_hk_verify: bool, dir: &Path) -> (Option<i32>, String)
         c.args(["-c", cmd]);
         c
     };
+    // Its own process group, so a timeout kills what hk started too.
+    std::os::unix::process::CommandExt::process_group(&mut c, 0);
     c.current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -269,10 +271,11 @@ fn run_gate(cmd: &str, via_hk_verify: bool, dir: &Path) -> (Option<i32>, String)
     let code = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status.code(),
-            Ok(None) if start.elapsed() < GATE_TIMEOUT => {
-                std::thread::sleep(Duration::from_millis(300))
-            }
+            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(300)),
             _ => {
+                let _ = Command::new("kill")
+                    .args(["-KILL", &format!("-{}", child.id())])
+                    .status();
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
@@ -281,11 +284,8 @@ fn run_gate(cmd: &str, via_hk_verify: bool, dir: &Path) -> (Option<i32>, String)
     };
     let mut text = out.join().unwrap_or_default();
     text.push_str(&err.join().unwrap_or_default());
-    if code.is_none() && start.elapsed() >= GATE_TIMEOUT {
-        text.push_str(&format!(
-            "\ntimed out after {} min",
-            GATE_TIMEOUT.as_secs() / 60
-        ));
+    if code.is_none() && start.elapsed() >= limit {
+        text.push_str(&format!("\ntimed out after {} s", limit.as_secs()));
     }
     (code, text)
 }
@@ -474,8 +474,7 @@ fn empty(ui: &mut egui::Ui, kind: Kind, act: &mut Option<Act>) {
     ui.vertical_centered(|ui| {
         ui.label(RichText::new(kind.template().join("  →  ")).color(TEXT_2()));
         ui.add_space(8.0);
-        let label = format!("Use the {} path", kind.label().to_lowercase());
-        if ui.add(theme::primary_button(&label)).clicked() {
+        if ui.add(theme::primary_button("Use this path")).clicked() {
             *act = Some(Act::Template);
         }
     });
@@ -645,7 +644,7 @@ fn add_row(ui: &mut egui::Ui, st: &mut ViewState, act: &mut Option<Act>) {
         let field = ui.add(
             egui::TextEdit::singleline(&mut st.new_name)
                 .hint_text("New milestone")
-                .desired_width(240.0),
+                .desired_width((ui.available_width() - 130.0).clamp(120.0, 240.0)),
         );
         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let ok = !st.new_name.trim().is_empty();
@@ -658,4 +657,22 @@ fn add_row(ui: &mut egui::Ui, st: &mut ViewState, act: &mut Option<Act>) {
             *act = Some(Act::Add(std::mem::take(&mut st.new_name)));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_timeout_kills_the_whole_check() {
+        let start = Instant::now();
+        let (code, out) = run_gate("sleep 30", false, Path::new("/tmp"), Duration::from_secs(1));
+        assert_eq!(code, None);
+        assert!(out.contains("timed out"), "{out}");
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "took {:?}",
+            start.elapsed()
+        );
+    }
 }

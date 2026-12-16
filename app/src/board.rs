@@ -31,6 +31,9 @@ pub struct Undo {
     pub goal: Goal,
     pub index: usize,
     pub at: Instant,
+    /// Its milestone. Membership is dropped on delete because ids are reused:
+    /// the next leg added would otherwise inherit it.
+    pub milestone: Option<i64>,
 }
 
 #[derive(Default)]
@@ -195,12 +198,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 let index = b.goals().iter().position(|g| g.id == id);
                 let goal = index.map(|i| b.goals()[i].clone());
                 b.delete(id);
+                let milestone = app.store.leg_milestone(sid, id).ok().flatten();
+                let r = app.store.assign_leg(sid, id, None);
+                app.report(r);
                 if let (Some(goal), Some(index)) = (goal, index) {
                     app.board_state.undo = Some(Undo {
                         session_id: sid,
                         goal,
                         index,
                         at: Instant::now(),
+                        milestone,
                     });
                 }
                 Vec::new()
@@ -379,7 +386,19 @@ fn undo_toast(app: &mut App, ui: &mut egui::Ui, sid: i64) {
         });
     ui.add_space(6.0);
     if undo && let Some(u) = app.board_state.undo.take() {
+        let id = u.goal.id;
+        let text = u.goal.text.clone();
         app.board(sid).restore(u.goal, u.index);
+        // `restore` refuses when a new leg took the id meanwhile.
+        let back = app
+            .board(sid)
+            .goals()
+            .iter()
+            .any(|g| g.id == id && g.text == text);
+        if let (true, Some(m)) = (back, u.milestone) {
+            let r = app.store.assign_leg(sid, id, Some(m));
+            app.report(r);
+        }
         app.persist(sid);
     }
 }

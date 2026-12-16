@@ -189,6 +189,9 @@ fn db_path() -> PathBuf {
 impl App {
     fn new(store: Store) -> Self {
         let (tx, rx) = channel();
+        if let Err(e) = store.reset_interrupted_checks() {
+            log::warn!("could not reset interrupted milestone checks: {e}");
+        }
         // Show the last session again, but do not launch it: that takes a click.
         let selected = store
             .setting(LAST_SESSION)

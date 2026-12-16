@@ -801,6 +801,7 @@ fn a_deleted_leg_comes_back_with_undo() {
         goal,
         index: 1,
         at: std::time::Instant::now(),
+        milestone: None,
     });
     let mut h = harness(app);
     h.get_by_label("Undo").click();
@@ -1026,7 +1027,7 @@ fn finishing_a_milestone_runs_its_gate_without_holding_the_queue() {
     let fix = app.board(sid).goals().last().unwrap().clone();
     assert!(
         fix.text
-            .starts_with("Fix what fails the \"Core\" milestone check")
+            .starts_with("Run `echo boom; false` and fix what fails the \"Core\" milestone check")
     );
     assert_eq!(app.store.leg_milestone(sid, fix.id).unwrap(), Some(m));
 
@@ -1087,53 +1088,94 @@ fn ms_window(app: App, size: egui::Vec2) -> Harness<'static, App> {
 #[ignore = "writes PNGs for a visual check"]
 fn render_milestones() {
     use relay_store::MsState;
-    let (mut app, sid) = app_with_goals(&[]);
-    let r = app.store.add_route(1, env!("CARGO_MANIFEST_DIR")).unwrap();
-    let _ = r;
-    app.milestones_view.open = true;
-    let mut h = ms_window(app, egui::vec2(1000.0, 640.0));
+    // The repository root: a Rust project, so the Rust path and rules show.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap();
+    let rust_app = |goals: &[&str]| {
+        let store = Store::in_memory().unwrap();
+        let p = store.add_project("relay").unwrap();
+        let r = store.add_route(p, &root.to_string_lossy()).unwrap();
+        let sid = store.add_session(r, "claude 1", None).unwrap();
+        let mut app = App::new(store);
+        app.selected = Some(sid);
+        for g in goals {
+            let _ = app.board(sid).add_goal(g);
+        }
+        app.milestones_view.open = true;
+        (app, sid)
+    };
+    let (app, _) = rust_app(&[]);
+    let mut h = ms_window(app, egui::vec2(1000.0, 520.0));
     h.run();
     h.render()
         .expect("render")
         .save("../target/milestones-empty.png")
         .unwrap();
 
-    let (mut app, sid2) = app_with_goals(&[
+    let (mut app, sid) = rust_app(&[
         "Parse the config file",
         "Add the CLI flags",
         "Write the README section",
+        "Tag v0.1.0",
     ]);
-    let _ = sid;
-    let ids: Vec<i64> = app.board(sid2).goals().iter().map(|g| g.id).collect();
-    let spec = app.store.add_milestone(1, "Spec").unwrap();
-    let core = app.store.add_milestone(1, "Core").unwrap();
-    let tests = app.store.add_milestone(1, "Tests").unwrap();
-    let _rel = app.store.add_milestone(1, "Release").unwrap();
+    let ids: Vec<i64> = app.board(sid).goals().iter().map(|g| g.id).collect();
+    let names = ["Spec", "Core", "Tests", "Docs", "Release"];
+    let ms: Vec<i64> = names
+        .iter()
+        .map(|n| app.store.add_milestone(1, n).unwrap())
+        .collect();
+    let set = |app: &mut App, i: usize, st, fixes, note: &str| {
+        app.store
+            .set_milestone_state(ms[i], st, fixes, Some(note))
+            .unwrap();
+    };
+    set(
+        &mut app,
+        0,
+        MsState::Passed,
+        0,
+        "cargo test --workspace passed",
+    );
+    set(
+        &mut app,
+        1,
+        MsState::NeedsYou,
+        2,
+        "test config::parses_empty ... FAILED",
+    );
+    set(&mut app, 2, MsState::Checking, 0, "cargo test --workspace");
+    set(
+        &mut app,
+        3,
+        MsState::Unverified,
+        0,
+        "could not start `mdbook test`: No such file or directory",
+    );
     app.store
-        .set_milestone_state(
-            spec,
-            MsState::Passed,
-            0,
-            Some("cargo test --workspace passed"),
-        )
+        .set_milestone_gate(ms[3], Some("mdbook test"))
         .unwrap();
-    app.store.assign_leg(sid2, ids[0], Some(core)).unwrap();
-    app.store.assign_leg(sid2, ids[1], Some(core)).unwrap();
-    app.store.assign_leg(sid2, ids[2], Some(tests)).unwrap();
-    app.store
-        .set_milestone_state(
-            core,
-            MsState::Fixing,
-            1,
-            Some("test config::parses_empty ... FAILED"),
-        )
-        .unwrap();
-    app.persist(sid2);
-    app.milestones_view.open = true;
+    for (i, m) in [(0, 1), (1, 1), (2, 2), (3, 4)] {
+        app.store.assign_leg(sid, ids[i], Some(ms[m])).unwrap();
+    }
+    app.persist(sid);
     let mut h = ms_window(app, egui::vec2(1000.0, 760.0));
     h.run();
     h.render()
         .expect("render")
         .save("../target/milestones.png")
+        .unwrap();
+
+    let (mut app, sid) =
+        rust_app(&["Parse the config file with a much longer leg text that cannot fit"]);
+    let m = app.store.add_milestone(1, "Core").unwrap();
+    let id = app.board(sid).goals()[0].id;
+    app.store.assign_leg(sid, id, Some(m)).unwrap();
+    app.persist(sid);
+    let mut h = ms_window(app, egui::vec2(420.0, 520.0));
+    h.run();
+    h.render()
+        .expect("render")
+        .save("../target/milestones-narrow.png")
         .unwrap();
 }

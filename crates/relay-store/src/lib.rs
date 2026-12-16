@@ -375,6 +375,15 @@ impl Store {
         })
     }
 
+    /// A check cut short by quitting Relay never answers; its milestone goes
+    /// back to open so it can be checked again. Call once at startup.
+    pub fn reset_interrupted_checks(&self) -> Result<usize> {
+        self.conn.execute(
+            "UPDATE milestones SET state='open', note='Relay closed during the check' WHERE state='checking'",
+            [],
+        )
+    }
+
     pub fn milestones(&self, project_id: i64) -> Result<Vec<Milestone>> {
         let mut st = self.conn.prepare(
             "SELECT id, project_id, name, gate, state, fixes, note FROM milestones
@@ -592,6 +601,9 @@ mod tests {
             (ms.state, ms.fixes, ms.note.as_deref()),
             (MsState::Fixing, 1, Some("boom"))
         );
+        s.set_milestone_state(m, MsState::Checking, 1, None)?;
+        assert_eq!(s.reset_interrupted_checks()?, 1);
+        assert_eq!(s.milestone(m)?.unwrap().state, MsState::Open);
         s.delete_project(p)?;
         assert!(s.milestone(m)?.is_none());
         Ok(())

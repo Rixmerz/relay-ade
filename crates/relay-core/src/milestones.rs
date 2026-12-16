@@ -211,32 +211,20 @@ pub fn after_gate(
         Outcome::Passed => (State::Passed, fixes, None),
         Outcome::Unverified(_) => (State::Unverified, fixes, None),
         Outcome::Failed(_) if fixes >= MAX_FIXES => (State::NeedsYou, fixes, None),
-        Outcome::Failed(log) => (State::Fixing, fixes + 1, Some(fix_leg(name, check, log))),
+        Outcome::Failed(_) => (State::Fixing, fixes + 1, Some(fix_leg(name, check))),
     }
 }
 
-/// One line, because a leg is typed as a single `/goal` prompt.
-fn fix_leg(name: &str, check: &str, log: &str) -> String {
-    let mut excerpt = log
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join(" | ");
-    if excerpt.chars().count() > 600 {
-        excerpt = excerpt
-            .chars()
-            .rev()
-            .take(600)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        excerpt.insert(0, '…');
-    }
+/// Short and fixed on purpose: the leg is typed into Claude's prompt, and the
+/// `/goal` evaluator echoes the condition back for Relay to match. Raw check
+/// output could carry control bytes or break that echo, so it stays in the
+/// milestone's note, and Claude runs the check itself to see it.
+fn fix_leg(name: &str, check: &str) -> String {
+    let clean = |t: &str| t.chars().filter(|c| !c.is_control()).collect::<String>();
     format!(
-        "Fix what fails the \"{name}\" milestone check (`{check}`), following the good-practices rules; \
-         run the check again before you finish. Output: {excerpt}"
+        "Run `{}` and fix what fails the \"{}\" milestone check, following the good-practices rules; finish when it passes.",
+        clean(check),
+        clean(name)
     )
 }
 
@@ -244,9 +232,12 @@ fn fix_leg(name: &str, check: &str, log: &str) -> String {
 mod tests {
     use super::*;
 
+    /// A fresh folder per call: tests run in parallel and share names.
     fn dir_with(files: &[&str]) -> std::path::PathBuf {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let d = std::env::temp_dir().join(format!(
-            "relay-ms-{}-{}",
+            "relay-ms-{}-{n}-{}",
             std::process::id(),
             files.join("+").replace('/', "_")
         ));
@@ -314,9 +305,7 @@ mod tests {
         let (s, n, leg) = after_gate(0, &fail, "Core", "cargo test");
         assert_eq!((s, n), (State::Fixing, 1));
         let leg = leg.unwrap();
-        assert!(
-            !leg.contains('\n') && leg.contains("FAILED | assert") && leg.contains("`cargo test`")
-        );
+        assert!(leg.starts_with("Run `cargo test` and fix") && !leg.contains("FAILED"));
         assert_eq!(
             after_gate(MAX_FIXES, &fail, "Core", "x"),
             (State::NeedsYou, MAX_FIXES, None)
@@ -328,10 +317,9 @@ mod tests {
     }
 
     #[test]
-    fn long_output_keeps_its_end() {
-        let log = "x".repeat(2000) + " END";
-        let (_, _, leg) = after_gate(0, &Outcome::Failed(log), "M", "c");
-        assert!(leg.unwrap().ends_with("END"));
+    fn fix_leg_drops_control_bytes() {
+        let (_, _, leg) = after_gate(0, &Outcome::Failed("x".into()), "Co\x1bre", "cargo\ttest");
+        assert_eq!(leg.unwrap().chars().filter(|c| c.is_control()).count(), 0);
     }
 
     #[test]
