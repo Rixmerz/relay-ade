@@ -16,12 +16,17 @@ const IDLE_NOTICE: &str = "idle_prompt";
 
 /// The inbox line for a Notification hook payload, if it means Claude waits.
 pub fn needs_line(payload: &serde_json::Value) -> Option<String> {
-    if payload["notification_type"].as_str() == Some(IDLE_NOTICE) {
-        return None;
-    }
     let msg = payload["message"]
         .as_str()
         .unwrap_or("Claude is waiting for you");
+    // Claude versions that send no type: their idle reminder reads like this.
+    let idle = match payload["notification_type"].as_str() {
+        Some(t) => t == IDLE_NOTICE,
+        None => msg.contains("waiting for your input"),
+    };
+    if idle {
+        return None;
+    }
     let one = msg.split_whitespace().collect::<Vec<_>>().join(" ");
     Some(format!("{NEEDS_MARK}{one}"))
 }
@@ -152,6 +157,8 @@ mod tests {
         );
         let idle = serde_json::json!({"message": "waiting", "notification_type": "idle_prompt"});
         assert_eq!(needs_line(&idle), None);
+        let untyped = serde_json::json!({"message": "Claude is waiting for your input"});
+        assert_eq!(needs_line(&untyped), None);
     }
 
     fn one(s: &str) -> Vec<String> {
