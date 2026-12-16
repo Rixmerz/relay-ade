@@ -370,7 +370,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     egui::ScrollArea::vertical()
         .auto_shrink(false)
         .show(ui, |ui| {
-            rules_line(ui, kind);
+            ui.label(
+            RichText::new(
+                "Legs grouped into steps. When every leg of a step is done, its gate runs the project's check in the background; the queue keeps going, and a failure adds one fix leg.",
+            )
+            .color(TEXT_2()),
+        );
+        ui.add_space(4.0);
+        rules_line(ui, kind);
             ui.add_space(12.0);
             if list.is_empty() {
                 empty(ui, kind, &mut act);

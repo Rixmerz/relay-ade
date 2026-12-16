@@ -85,7 +85,7 @@ pub fn busy_flag(inbox: &std::path::Path) -> std::path::PathBuf {
 /// (`/goal clear`, `/model`, ...).
 pub fn stacked_text(prompt: &str, busy: bool) -> Vec<String> {
     let trimmed = prompt.trim_start();
-    if trimmed.starts_with('/') {
+    if trimmed.starts_with('/') || is_machine(trimmed) {
         return Vec::new();
     }
     match trimmed.strip_prefix(PREFIX) {
@@ -93,6 +93,18 @@ pub fn stacked_text(prompt: &str, busy: bool) -> Vec<String> {
         None if busy => relay_core::engine::split_goals(trimmed),
         None => Vec::new(),
     }
+}
+
+/// Prompts Claude Code submits itself, not the user: a subagent's report
+/// (`<task-notification>`), command output and reminders arrive wrapped in a
+/// tag, and plugin messages announce themselves. They must reach Claude, or a
+/// finished subagent's result would sit in the queue instead of the chat.
+fn is_machine(prompt: &str) -> bool {
+    let first = prompt.lines().next().unwrap_or_default();
+    let tagged = prompt
+        .strip_prefix('<')
+        .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_lowercase()));
+    tagged || (first.contains("plugin sent a message") && first.starts_with("The "))
 }
 
 /// Outside relay (no inbox) the hook lets every prompt through untouched.
@@ -145,6 +157,20 @@ pub fn run() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_code_own_prompts_pass_even_while_busy() {
+        let report = "<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n</task-notification>";
+        assert!(stacked_text(report, true).is_empty());
+        assert!(stacked_text("<system-reminder>x</system-reminder>", true).is_empty());
+        assert!(stacked_text("The hook-n-hooks plugin sent a message:\nhi", true).is_empty());
+        // What the user types still stacks, including text that merely has a `<`.
+        assert_eq!(
+            stacked_text("fix the <Header> layout", true),
+            vec!["fix the <Header> layout"]
+        );
+        assert_eq!(stacked_text("<3 thanks, now add tests", true).len(), 1);
+    }
 
     #[test]
     fn notifications_mark_the_session_as_waiting_except_idle() {

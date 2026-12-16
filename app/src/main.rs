@@ -3,6 +3,7 @@
 mod board;
 mod fonts;
 mod hook;
+mod intro;
 mod milestones;
 mod notify;
 mod overview;
@@ -133,6 +134,7 @@ pub struct App {
     pub(crate) milestones_view: milestones::ViewState,
     /// For worker threads (gates) to wake the UI when they answer.
     pub(crate) egui_ctx: Option<egui::Context>,
+    pub(crate) intro: intro::IntroState,
 }
 
 /// Path of the running binary for the hook to call. After a rebuild while relay
@@ -221,6 +223,7 @@ impl App {
             split: None,
             milestones_view: Default::default(),
             egui_ctx: None,
+            intro: Default::default(),
         }
     }
 
@@ -344,8 +347,14 @@ impl App {
             };
             let mut args = vec![flag.to_string(), uuid.clone()];
             args.extend(sidebar::ClaudeOptions::load(&self.store, session_id).args());
-            match hook::bundled_plugin() {
-                Ok(dir) => args.extend(["--plugin-dir".into(), dir.to_string_lossy().into_owned()]),
+            // With the hook in the global settings, loading the plugin too
+            // would run it twice and stack every prompt twice.
+            let global = intro::installed_globally();
+            match hook::bundled_plugin().map(|d| (d, global)) {
+                Ok((_, true)) => {}
+                Ok((dir, false)) => {
+                    args.extend(["--plugin-dir".into(), dir.to_string_lossy().into_owned()])
+                }
                 Err(e) => log::warn!("stacking plugin not loaded, `>>` will not stack: {e}"),
             }
             ("claude".to_string(), args)
@@ -723,6 +732,13 @@ impl App {
             (1, "Milestones", "Ctrl+Shift+M"),
             (0, "Terminal", ""),
         ];
+        if ui
+            .button("?")
+            .on_hover_text("What Relay does, and the stacking hook setup")
+            .clicked()
+        {
+            intro::open(self);
+        }
         for (id, label, key) in views {
             let r = ui.selectable_label(current == id, label);
             let r = if key.is_empty() {
@@ -1074,6 +1090,7 @@ impl eframe::App for App {
                     .show(ui, |ui| self.center(ui));
             });
         palette::show(self, ui.ctx());
+        intro::show(self, ui.ctx());
         if self.flag_pending {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(500));
@@ -1142,6 +1159,9 @@ fn main() -> eframe::Result {
             }
             let mut app = App::new(store);
             app.reopen(&cc.egui_ctx);
+            if !matches!(app.store.setting(intro::SEEN), Ok(Some(_))) {
+                intro::open(&mut app);
+            }
             Ok(Box::new(app))
         }),
     )

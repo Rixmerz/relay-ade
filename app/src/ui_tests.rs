@@ -858,6 +858,7 @@ fn window(app: App, size: egui::Vec2) -> Harness<'static, App> {
             |ui, app: &mut App| {
                 board::show(app, ui);
                 crate::palette::show(app, ui.ctx());
+                crate::intro::show(app, ui.ctx());
             },
             app,
         );
@@ -1178,4 +1179,22 @@ fn render_milestones() {
         .expect("render")
         .save("../target/milestones-narrow.png")
         .unwrap();
+}
+
+#[test]
+#[ignore = "writes PNGs for a visual check"]
+fn render_intro() {
+    for step in 0..4 {
+        let (mut app, _) = app_with_goals(&[]);
+        crate::intro::open(&mut app);
+        let mut h = window(app, egui::vec2(900.0, 560.0));
+        for _ in 0..step {
+            h.get_by_label("Next").click();
+            h.run();
+        }
+        h.render()
+            .expect("render")
+            .save(format!("../target/intro-{step}.png"))
+            .unwrap();
+    }
 }

@@ -31,6 +31,7 @@ enum Command {
     ToggleTheme,
     ToggleOverview,
     ToggleMilestones,
+    Intro,
     SplitWith(i64),
     CloseSplit,
 }
@@ -121,6 +122,11 @@ fn rows(app: &mut App) -> Vec<Row> {
         label: "Milestones".into(),
         hint: "Ctrl+Shift+M".into(),
         command: Command::ToggleMilestones,
+    });
+    out.push(Row {
+        label: "Introduction and hook setup".into(),
+        hint: "What Relay does; add or remove the hook".into(),
+        command: Command::Intro,
     });
     out.push(Row {
         label: if theme::is_light() {
@@ -274,6 +280,7 @@ fn run(app: &mut App, ctx: &egui::Context, c: Command) {
             app.overview = !app.overview;
             app.milestones_view.open = false;
         }
+        Command::Intro => crate::intro::open(app),
         Command::ToggleMilestones => {
             app.milestones_view.open = !app.milestones_view.open;
             app.overview = false;
