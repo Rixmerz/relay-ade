@@ -84,6 +84,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let plus =
                 egui::Button::new(RichText::new("+").color(TEXT_2)).frame_when_inactive(false);
+            more_button(ui, |ui| {
+                let key = crate::REOPEN;
+                let mut on = app.store.setting(key).ok().flatten().as_deref() == Some("1");
+                let toggle = ui
+                    .checkbox(&mut on, "Reopen sessions on start")
+                    .on_hover_text("Relaunch the sessions that were running when Relay closed");
+                if toggle.changed() {
+                    let r = app.store.set_setting(key, if on { "1" } else { "0" });
+                    app.report(r);
+                }
+            });
             if ui.add(plus).on_hover_text("New project").clicked() {
                 open_new_project(app);
             }

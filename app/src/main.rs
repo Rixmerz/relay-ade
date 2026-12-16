@@ -23,6 +23,10 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use term::{Launch, Terminal};
 
 const LAST_SESSION: &str = "last_session";
+/// Sessions running when Relay last changed them, as comma-separated ids.
+const OPEN_SESSIONS: &str = "open_sessions";
+/// "1" when sessions that were running at exit relaunch on start.
+pub(crate) const REOPEN: &str = "reopen_sessions";
 const HOOK_FLAG_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A session whose terminal is running.
@@ -223,6 +227,34 @@ impl App {
                 stop_tailer: stop,
             },
         );
+        self.remember_open();
+    }
+
+    /// Saves which sessions run now; quitting keeps the last list, which is
+    /// what "Reopen sessions on start" relaunches.
+    fn remember_open(&mut self) {
+        let ids: Vec<String> = self.live_ids().iter().map(i64::to_string).collect();
+        let r = self.store.set_setting(OPEN_SESSIONS, &ids.join(","));
+        self.report(r);
+    }
+
+    /// With the setting on, relaunches the sessions running at last exit and
+    /// shows the last selected one. Off (the default), nothing launches.
+    fn reopen(&mut self, ctx: &egui::Context) {
+        let on = self.store.setting(REOPEN).ok().flatten().as_deref() == Some("1");
+        if !on {
+            return;
+        }
+        let last = self.selected;
+        let ids = self.store.setting(OPEN_SESSIONS).ok().flatten().unwrap_or_default();
+        for id in ids.split(',').filter_map(|v| v.parse::<i64>().ok()) {
+            if matches!(self.store.session(id), Ok(Some(_))) {
+                self.open_session(ctx, id);
+            }
+        }
+        if let Some(id) = last.filter(|id| self.is_live(*id)) {
+            self.selected = Some(id);
+        }
     }
 
     pub(crate) fn close_session(&mut self, session_id: i64) {
@@ -230,6 +262,7 @@ impl App {
         if self.live.remove(&session_id).is_some() {
             self.board(session_id).detach();
             self.persist(session_id);
+            self.remember_open();
         }
     }
 
@@ -674,7 +707,9 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             theme::install(&cc.egui_ctx);
-            Ok(Box::new(App::new(store)))
+            let mut app = App::new(store);
+            app.reopen(&cc.egui_ctx);
+            Ok(Box::new(app))
         }),
     )
 }

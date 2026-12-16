@@ -674,3 +674,20 @@ fn double_clicking_a_queued_goal_edits_its_text() {
     h.run();
     assert_eq!(queue(&mut h, sid), ["first", "second goal"]);
 }
+
+#[test]
+fn reopen_relaunches_sessions_only_when_turned_on() {
+    let store = Store::in_memory().unwrap();
+    let p = store.add_project("p").unwrap();
+    let r = store.add_route(p, &std::env::temp_dir().to_string_lossy()).unwrap();
+    let s = store.add_session(r, "shell", None).unwrap();
+    store.set_setting(super::OPEN_SESSIONS, &s.to_string()).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = App::new(store);
+    app.reopen(&ctx);
+    assert!(!app.is_live(s), "off by default: nothing launches");
+    app.store.set_setting(super::REOPEN, "1").unwrap();
+    app.reopen(&ctx);
+    assert!(app.is_live(s));
+    app.close_session(s);
+}
