@@ -166,7 +166,8 @@ impl InputQueue {
             for job in rx {
                 match job {
                     Job::Actions(actions) => run_now(&writer, &screen, actions),
-                    Job::Clear => clear_box(&writer, &screen),
+                    // The text Claude put back is the prompt just queued: clear at once.
+                    Job::Clear => clear_box(&writer, &screen, false),
                     Job::Raw(bytes) => writer.write(&bytes),
                 }
             }
@@ -198,9 +199,21 @@ const CLEAR_MAX: usize = 40;
 /// Code then keeps them as text ("Removed 40 invisible characters").
 const CLEAR_GAP: Duration = Duration::from_millis(25);
 
+/// How long a prompt waits for the user to finish what they are typing in
+/// Claude's input box before Relay clears it.
+const DRAFT_WAIT: Duration = Duration::from_secs(10);
+const DRAFT_POLL: Duration = Duration::from_millis(250);
+
 /// Empties Claude's input box one visual line at a time (each Ctrl+U clears
 /// one line of a wrapped prompt), stopping once the screen shows it empty.
-fn clear_box(writer: &PtyWriter, screen: &impl Fn() -> String) {
+/// Text there may be the user's draft: it gets a moment to be sent first, and
+/// Claude Code keeps what is cleared for Ctrl+Y.
+fn clear_box(writer: &PtyWriter, screen: &impl Fn() -> String, draft_wait: bool) {
+    let has_text = || input_box(&screen()).is_some_and(|t| !t.is_empty());
+    let start = std::time::Instant::now();
+    while draft_wait && has_text() && start.elapsed() < DRAFT_WAIT {
+        thread::sleep(DRAFT_POLL);
+    }
     for _ in 0..CLEAR_MAX {
         if input_box(&screen()).is_none_or(|t| t.is_empty()) {
             return;
@@ -216,7 +229,7 @@ fn run_now(writer: &PtyWriter, screen: &impl Fn() -> String, actions: Vec<Action
         // "y e/goal ..." no longer starts with `/`, so the hook stacks it and
         // the leg never runs. Claude Code keeps cleared text for Ctrl+Y.
         if matches!(a, Action::Send(_)) {
-            clear_box(writer, screen);
+            clear_box(writer, screen, true);
         }
         match a {
             Action::Send(text) if text.contains('\n') => {

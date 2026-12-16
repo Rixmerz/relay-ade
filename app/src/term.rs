@@ -350,7 +350,8 @@ impl Terminal {
         }
     }
 
-    /// The visible screen as text, one line per row, trailing blanks trimmed.
+    /// The live screen as text (scrolling back does not change it), one line
+    /// per row, trailing blanks trimmed.
     pub fn screen_text(&self) -> String {
         screen_of(&self.term)
     }
@@ -365,11 +366,12 @@ impl Terminal {
 
 fn screen_of(term: &Arc<FairMutex<Term<Listener>>>) -> String {
     let term = term.lock();
+    // The live bottom of the grid, not the scrolled view: a user reading
+    // back through output must not hide Claude's input box from Relay.
     let grid = term.grid();
-    let offset = grid.display_offset() as i32;
     (0..grid.screen_lines() as i32)
         .map(|l| {
-            let row = &grid[Line(l - offset)];
+            let row = &grid[Line(l)];
             let line: String = (0..grid.columns()).map(|c| row[Column(c)].c).collect();
             line.trim_end().to_string()
         })

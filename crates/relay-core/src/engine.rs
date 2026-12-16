@@ -42,6 +42,9 @@ pub struct Goal {
     pub stacked: bool,
 }
 
+/// Turn ends a passed prompt may take to show up before it counts as lost.
+const ALONG_TURNS: u8 = 2;
+
 /// Reason recorded on a leg sent with Pass now while another leg ran.
 pub const PASSED_ALONG: &str = "Sent alongside the running leg";
 
@@ -157,8 +160,9 @@ pub struct Engine {
     /// evaluator: it is done when the turn of that prompt ends.
     plain: Option<PlainLeg>,
     /// Legs passed into a running turn, not yet seen in the transcript:
-    /// (id, text). Each is done only once Claude takes its prompt.
-    along: Vec<(i64, String)>,
+    /// (id, text, turn ends since). Each is done only once Claude takes its
+    /// prompt, which can come after the turn it was typed into ends.
+    along: Vec<(i64, String, u8)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -371,14 +375,14 @@ impl Engine {
             return Vec::new();
         };
         let text = self.goals[idx].text.clone();
-        if self.busy {
+        if self.busy || self.doing_index().is_some() {
             // Claude Code takes a prompt typed mid-turn into the running turn,
             // so the active `/goal` and its leg keep going untouched. The leg
             // stays queued until the transcript shows the prompt arrived: a
             // dialog on screen can swallow the keys, and a lost prompt must
             // not look done.
-            if !self.along.iter().any(|(a, _)| *a == id) {
-                self.along.push((id, text.clone()));
+            if !self.along.iter().any(|(a, _, _)| *a == id) {
+                self.along.push((id, text.clone(), 0));
             }
             return vec![Action::Send(text)];
         }
@@ -471,7 +475,7 @@ impl Engine {
         if let Some(i) = self
             .goals
             .iter()
-            .position(|g| g.status == GoalStatus::Queued && !self.along.iter().any(|(a, _)| *a == g.id))
+            .position(|g| g.status == GoalStatus::Queued && !self.along.iter().any(|(a, _, _)| *a == g.id))
         {
             if self.goals[i].checkpoint {
                 return self.reach_checkpoint(i);
@@ -580,10 +584,14 @@ impl Engine {
                 return self.pump();
             }
             end @ (E::Interrupted | E::TurnEnd | E::CommandDone) => {
-                // A passed prompt not taken by the end of the turn was lost:
-                // its leg goes back to waiting like any other.
+                // Claude Code submits a prompt queued at the end of a turn as
+                // the next one, so a passed leg gets one more turn end to show
+                // up; after that it was lost and goes back to waiting.
                 if !matches!(end, E::CommandDone) {
-                    self.along.clear();
+                    for a in &mut self.along {
+                        a.2 += 1;
+                    }
+                    self.along.retain(|a| a.2 < ALONG_TURNS);
                 }
                 self.busy = false;
                 self.running_tools.clear();
@@ -596,10 +604,10 @@ impl Engine {
 
     /// Marks a passed leg done when its prompt shows up in the transcript.
     fn took_along(&mut self, prompt: &str) {
-        let Some(k) = self.along.iter().position(|(_, t)| t.trim() == prompt.trim()) else {
+        let Some(k) = self.along.iter().position(|(_, t, _)| t.trim() == prompt.trim()) else {
             return;
         };
-        let (id, _) = self.along.remove(k);
+        let (id, _, _) = self.along.remove(k);
         let Some(i) = self.goals.iter().position(|g| g.id == id) else {
             return;
         };
@@ -801,13 +809,43 @@ mod tests {
 
     #[test]
     fn a_passed_prompt_lost_in_a_dialog_goes_back_to_waiting() {
-        let mut e = running(&["a", "b"]);
+        let mut e = running(&["a", "b", "c"]);
         let b = e.goals()[1].id;
         e.send_goal_now(b);
-        // The keys went into a permission dialog: no UserPrompt ever comes.
+        // The keys went into a dialog: no UserPrompt ever comes.
         e.on_event(met("a"));
+        assert_eq!(e.on_event(E::TurnEnd), vec![Action::Send("/goal c".into())]);
+        e.on_event(met("c"));
         let next = e.on_event(E::TurnEnd);
         assert_eq!(next, vec![Action::Send("/goal b".into())], "b runs, not lost");
+    }
+
+    #[test]
+    fn a_passed_prompt_taken_after_the_turn_ends_runs_once() {
+        let mut e = running(&["a", "b", "c"]);
+        let b = e.goals()[1].id;
+        e.send_goal_now(b);
+        e.on_event(met("a"));
+        // Claude Code submits the queued prompt as the next turn.
+        assert_eq!(e.on_event(E::TurnEnd), vec![Action::Send("/goal c".into())]);
+        e.on_event(E::UserPrompt("b".into()));
+        let b_goal = e.goals().iter().find(|g| g.id == b).unwrap();
+        assert_eq!(b_goal.status, GoalStatus::Done);
+        e.on_event(met("c"));
+        e.on_event(E::TurnEnd);
+        let sent_b = e.goals().iter().filter(|g| g.status == GoalStatus::Queued).count();
+        assert_eq!(sent_b, 0, "b is not queued again");
+    }
+
+    #[test]
+    fn pass_now_after_an_interrupt_does_not_start_a_second_leg() {
+        let mut e = running(&["a", "b"]);
+        let b = e.goals()[1].id;
+        e.on_event(E::Interrupted);
+        assert!(!e.is_busy());
+        assert_eq!(e.send_goal_now(b), vec![Action::Send("b".into())]);
+        let doing = e.goals().iter().filter(|g| g.status == GoalStatus::Doing).count();
+        assert_eq!(doing, 1);
     }
 
     #[test]
