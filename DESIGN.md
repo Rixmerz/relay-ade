@@ -38,7 +38,7 @@ The sidebar's menu switches to a light palette with the same roles
 `#1A1D23` (14.5:1), muted `#5B6270` (5.3:1), borders `#80879A` (3.1:1), baton
 `#C8401A` (5.0:1 on white; `baton_text` `#B83A16` for small text), done
 `#1E7444`. The terminal gets a darker ANSI set, each color >= 4.5:1 on its
-`#FBFBFC` background, except the two bright ones kept for emphasis.
+`#FBFBFC` background.
 
 Rules:
 
