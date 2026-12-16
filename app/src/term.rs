@@ -3,10 +3,11 @@
 use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::index::{Column, Direction, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::search::{Match, RegexSearch};
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::tty::{self, Options, Shell};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
@@ -17,11 +18,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-const FONT_SIZE: f32 = 14.0;
+pub const FONT_SIZE: f32 = 14.0;
+const FONT_MIN: f32 = 9.0;
+const FONT_MAX: f32 = 28.0;
 const BG: Color32 = crate::theme::SUNKEN;
 const FG: Color32 = crate::theme::TEXT;
-/// Selected text sits on a dark amber: the accent hue, deep enough that text
-/// keeps its contrast, and distinct from the gray Claude paints behind prompts.
+/// Selected text sits on a slate blue: distinct from the baton accent and from
+/// the gray Claude paints behind prompts, dark enough that text keeps contrast.
 const SELECTION_BG: Color32 = Color32::from_rgb(0x3a, 0x46, 0x60);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,6 +83,17 @@ pub struct Terminal {
     writer: EventLoopSender,
     exited: Arc<AtomicBool>,
     size: Size,
+    cwd: PathBuf,
+    /// Font size in points; Ctrl+= / Ctrl+- / Ctrl+0 change it.
+    pub font_size: f32,
+    search: Option<Search>,
+}
+
+/// The scrollback search bar: its query and the match on screen.
+struct Search {
+    query: String,
+    found: Option<Match>,
+    focus: bool,
 }
 
 impl Terminal {
@@ -106,7 +120,7 @@ impl Terminal {
         env.insert("COLORTERM".into(), "truecolor".into());
         let opts = Options {
             shell: launch.program.map(|(p, a)| Shell::new(p, a)),
-            working_directory: Some(launch.cwd),
+            working_directory: Some(launch.cwd.clone()),
             drain_on_exit: true,
             env,
         };
@@ -120,6 +134,9 @@ impl Terminal {
             writer,
             exited,
             size,
+            cwd: launch.cwd,
+            font_size: FONT_SIZE,
+            search: None,
         })
     }
 
@@ -146,13 +163,19 @@ impl Terminal {
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui) -> egui::Response {
-        let font = FontId::monospace(FONT_SIZE);
+        let font = term_font(self.font_size, Flags::empty());
         let cell = ui.fonts_mut(|f| Vec2::new(f.glyph_width(&font, 'M'), f.row_height(&font)));
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         if resp.clicked() || resp.drag_started() {
             resp.request_focus();
         }
-        self.handle_selection(&resp, rect, cell);
+        if resp.clicked() && ui.input(|i| i.modifiers.command) {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                self.open_link_at(pos, rect, cell);
+            }
+        } else {
+            self.handle_selection(&resp, rect, cell);
+        }
         let size = Size {
             cols: (rect.width() / cell.x).floor().max(1.0) as usize,
             lines: (rect.height() / cell.y).floor().max(1.0) as usize,
@@ -170,18 +193,163 @@ impl Terminal {
                     },
                 )
             });
-            self.handle_input(ui);
+            if !self.handle_shortcuts(ui) {
+                self.handle_input(ui);
+            }
         }
         if resp.hovered() {
-            self.handle_scroll(ui);
+            self.handle_scroll(ui, cell.y);
+            if ui.input(|i| i.modifiers.command) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
         }
-        self.paint(ui, rect, cell, &font, resp.has_focus());
+        self.paint(ui, rect, cell, resp.has_focus());
+        if self.search.is_some() {
+            self.search_bar(ui, rect, &resp);
+        }
         resp
     }
 
-    fn handle_scroll(&mut self, ui: &egui::Ui) {
+    /// Terminal-level keys that never reach the program: zoom and search.
+    /// Returns true when one was used this frame.
+    fn handle_shortcuts(&mut self, ui: &egui::Ui) -> bool {
+        let zoom = ui.input_mut(|i| {
+            let ctrl = Modifiers::COMMAND;
+            if i.consume_key(ctrl, Key::Equals) || i.consume_key(ctrl, Key::Plus) {
+                Some(1.0)
+            } else if i.consume_key(ctrl, Key::Minus) {
+                Some(-1.0)
+            } else if i.consume_key(ctrl, Key::Num0) {
+                Some(0.0)
+            } else {
+                None
+            }
+        });
+        if let Some(step) = zoom {
+            self.font_size = if step == 0.0 {
+                FONT_SIZE
+            } else {
+                (self.font_size + step).clamp(FONT_MIN, FONT_MAX)
+            };
+            return true;
+        }
+        let find = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::F));
+        if find {
+            self.search = Some(Search {
+                query: String::new(),
+                found: None,
+                focus: true,
+            });
+            return true;
+        }
+        false
+    }
+
+    /// A small find bar over the terminal's top right corner.
+    fn search_bar(&mut self, ui: &mut egui::Ui, rect: Rect, term_resp: &egui::Response) {
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        let mut close = false;
+        let mut step = None;
+        egui::Area::new(term_resp.id.with("search"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(rect.right_top() + Vec2::new(-320.0, 6.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::new()
+                    .fill(crate::theme::RAISED)
+                    .stroke(egui::Stroke::new(1.0, crate::theme::LINE_FIELD))
+                    .corner_radius(crate::theme::R_CONTROL)
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let edit = ui.add(
+                                egui::TextEdit::singleline(&mut search.query)
+                                    .hint_text("Find in scrollback")
+                                    .desired_width(180.0),
+                            );
+                            if std::mem::take(&mut search.focus) {
+                                edit.request_focus();
+                            }
+                            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                            if enter {
+                                let back = ui.input(|i| i.modifiers.shift);
+                                step = Some(if back { Direction::Left } else { Direction::Right });
+                                edit.request_focus();
+                            } else if edit.changed() {
+                                step = Some(Direction::Left);
+                            }
+                            if ui.small_button("↑").on_hover_text("Previous (Shift+Enter)").clicked() {
+                                step = Some(Direction::Left);
+                            }
+                            if ui.small_button("↓").on_hover_text("Next (Enter)").clicked() {
+                                step = Some(Direction::Right);
+                            }
+                            let label = if search.found.is_some() || search.query.is_empty() {
+                                ""
+                            } else {
+                                "No match"
+                            };
+                            ui.label(egui::RichText::new(label).small().color(crate::theme::MUTED));
+                            close = ui.small_button("✕").on_hover_text("Close (Esc)").clicked()
+                                || ui.input(|i| i.key_pressed(Key::Escape));
+                        });
+                    });
+            });
+        if close {
+            self.search = None;
+            term_resp.request_focus();
+            return;
+        }
+        if let Some(dir) = step {
+            self.find(dir);
+        }
+    }
+
+    /// Moves the search match one step in `dir` and scrolls it into view.
+    fn find(&mut self, dir: Direction) {
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        let Ok(mut regex) = RegexSearch::new(&regex_escape(&search.query)) else {
+            search.found = None;
+            return;
+        };
+        let mut term = self.term.lock();
+        let origin = match (&search.found, dir) {
+            (Some(m), Direction::Right) => *m.end(),
+            (Some(m), Direction::Left) => *m.start(),
+            (None, _) => Point::new(Line(term.screen_lines() as i32 - 1), Column(0)),
+        };
+        let side = if dir == Direction::Right { Side::Right } else { Side::Left };
+        search.found = term.search_next(&mut regex, origin, dir, side, None);
+        if let Some(m) = &search.found {
+            term.scroll_to_point(*m.start());
+        }
+    }
+
+    /// Ctrl+click: opens the OSC 8 link, URL or existing file path under the pointer.
+    fn open_link_at(&self, pos: Pos2, rect: Rect, cell: Vec2) {
+        let (point, _) = self.point_at(pos, rect, cell);
+        let term = self.term.lock();
+        let grid = term.grid();
+        if point.line < grid.topmost_line() || point.line > grid.bottommost_line() {
+            return;
+        }
+        let row = &grid[point.line];
+        if let Some(link) = row[point.column].hyperlink() {
+            open(link.uri());
+            return;
+        }
+        let line: String = (0..grid.columns()).map(|c| row[Column(c)].c).collect();
+        drop(term);
+        if let Some(target) = link_target(&line, point.column.0, &self.cwd) {
+            open(&target);
+        }
+    }
+
+    fn handle_scroll(&mut self, ui: &egui::Ui, cell_h: f32) {
         let dy = ui.input(|i| i.smooth_scroll_delta.y);
-        let cell_h = FONT_SIZE * 1.3;
         let lines = (dy / cell_h).round() as i32;
         if lines == 0 {
             return;
@@ -259,7 +427,7 @@ impl Terminal {
         }
     }
 
-    fn paint(&self, ui: &egui::Ui, rect: Rect, cell: Vec2, font: &FontId, focused: bool) {
+    fn paint(&self, ui: &egui::Ui, rect: Rect, cell: Vec2, focused: bool) {
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, BG);
         let term = self.term.lock();
@@ -267,7 +435,8 @@ impl Terminal {
         let offset = content.display_offset as i32;
         let colors = content.colors;
         let selection = content.selection;
-        let mut runs: Vec<(Pos2, String, Color32)> = Vec::new();
+        let found = self.search.as_ref().and_then(|s| s.found.clone());
+        let mut runs: Vec<Run> = Vec::new();
 
         for indexed in content.display_iter {
             let c = indexed.cell;
@@ -287,36 +456,55 @@ impl Terminal {
             if selection.is_some_and(|r| r.contains(indexed.point)) {
                 bg = SELECTION_BG;
             }
-            if bg != BG {
-                let w = if c.flags.contains(Flags::WIDE_CHAR) {
-                    2.0
-                } else {
-                    1.0
-                };
-                painter.rect_filled(
-                    Rect::from_min_size(pos, Vec2::new(cell.x * w, cell.y)),
-                    0.0,
-                    bg,
-                );
+            if found.as_ref().is_some_and(|m| m.contains(&indexed.point)) {
+                bg = FOUND_BG;
             }
+            let wide = c.flags.contains(Flags::WIDE_CHAR);
+            let width = if wide { 2.0 } else { 1.0 };
+            let cell_rect = Rect::from_min_size(pos, Vec2::new(cell.x * width, cell.y));
+            if bg != BG {
+                painter.rect_filled(cell_rect, 0.0, bg);
+            }
+            decorate(&painter, c.flags, cell_rect, fg);
             if c.c == ' ' || c.flags.contains(Flags::HIDDEN) {
                 continue;
             }
-            let wide = c.flags.contains(Flags::WIDE_CHAR);
+            if paint_shape(&painter, c.c, cell_rect, fg) {
+                continue;
+            }
+            let style = c.flags & (Flags::BOLD | Flags::ITALIC);
+            // ASCII shares one advance with the cell, so it can be drawn in runs.
+            // Anything else (icons, symbols from fallback fonts) sits in its own cell.
             match runs.last_mut() {
-                Some((p, s, col))
-                    if !wide
-                        && *col == fg
-                        && p.y == pos.y
-                        && (p.x + s.chars().count() as f32 * cell.x - pos.x).abs() < 0.5 =>
+                Some(r)
+                    if c.c.is_ascii()
+                        && r.ascii
+                        && r.color == fg
+                        && r.style == style
+                        && r.pos.y == pos.y
+                        && (r.pos.x + r.text.len() as f32 * cell.x - pos.x).abs() < 0.5 =>
                 {
-                    s.push(c.c);
+                    r.text.push(c.c);
                 }
-                _ => runs.push((pos, c.c.to_string(), fg)),
+                _ => runs.push(Run {
+                    pos,
+                    text: c.c.to_string(),
+                    color: fg,
+                    style,
+                    ascii: c.c.is_ascii(),
+                    width: cell_rect.width(),
+                }),
             }
         }
-        for (pos, text, color) in runs {
-            painter.text(pos, egui::Align2::LEFT_TOP, text, font.clone(), color);
+        for r in runs {
+            let font = term_font(self.font_size, r.style);
+            if r.ascii {
+                painter.text(r.pos, egui::Align2::LEFT_TOP, r.text, font, r.color);
+            } else {
+                // Center the glyph in its cell so wide or narrow fallbacks stay aligned.
+                let center = r.pos + Vec2::new(r.width / 2.0, cell.y / 2.0);
+                painter.text(center, egui::Align2::CENTER_CENTER, r.text, font, r.color);
+            }
         }
         paint_cursor(&painter, &content.cursor, offset, rect, cell, focused);
     }
@@ -350,6 +538,132 @@ fn paint_cursor(
             egui::StrokeKind::Inside,
         );
     }
+}
+
+/// Consecutive glyphs drawn with one call.
+struct Run {
+    pos: Pos2,
+    text: String,
+    color: Color32,
+    style: Flags,
+    ascii: bool,
+    width: f32,
+}
+
+/// The current search match: the baton hue, dimmed so its text stays legible.
+const FOUND_BG: Color32 = Color32::from_rgb(0x7a, 0x34, 0x1f);
+
+/// The terminal font for a cell's bold and italic flags (see fonts.rs).
+fn term_font(size: f32, flags: Flags) -> FontId {
+    let name = match (flags.contains(Flags::BOLD), flags.contains(Flags::ITALIC)) {
+        (false, false) => crate::fonts::TERM_STYLES[0].0,
+        (true, false) => crate::fonts::TERM_STYLES[1].0,
+        (false, true) => crate::fonts::TERM_STYLES[2].0,
+        (true, true) => crate::fonts::TERM_STYLES[3].0,
+    };
+    FontId::new(size, egui::FontFamily::Name(name.into()))
+}
+
+/// Underline (single, double, curly, dotted, dashed) and strikeout lines.
+fn decorate(painter: &egui::Painter, flags: Flags, r: Rect, color: Color32) {
+    let stroke = egui::Stroke::new(1.0, color);
+    let base = r.bottom() - 1.5;
+    if flags.intersects(Flags::ALL_UNDERLINES) {
+        painter.hline(r.x_range(), base, stroke);
+        if flags.contains(Flags::DOUBLE_UNDERLINE) {
+            painter.hline(r.x_range(), base - 2.5, stroke);
+        }
+    }
+    if flags.contains(Flags::STRIKEOUT) {
+        painter.hline(r.x_range(), r.center().y, stroke);
+    }
+}
+
+/// Draws powerline separators and full blocks as exact shapes that fill the
+/// cell, as prompt themes expect; a font glyph leaves seams. Returns false for
+/// any other character.
+fn paint_shape(painter: &egui::Painter, ch: char, r: Rect, color: Color32) -> bool {
+    let (l, t, rt, b) = (r.left(), r.top(), r.right(), r.bottom());
+    let mid = r.center().y;
+    let fill = |pts: Vec<Pos2>| {
+        painter.add(egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE));
+    };
+    let line = |pts: Vec<Pos2>| {
+        painter.add(egui::Shape::line(pts, egui::Stroke::new(1.0, color)));
+    };
+    match ch {
+        '\u{e0b0}' => fill(vec![Pos2::new(l, t), Pos2::new(rt, mid), Pos2::new(l, b)]),
+        '\u{e0b2}' => fill(vec![Pos2::new(rt, t), Pos2::new(rt, b), Pos2::new(l, mid)]),
+        '\u{e0b1}' => line(vec![Pos2::new(l, t), Pos2::new(rt, mid), Pos2::new(l, b)]),
+        '\u{e0b3}' => line(vec![Pos2::new(rt, t), Pos2::new(l, mid), Pos2::new(rt, b)]),
+        '\u{e0b4}' | '\u{e0b6}' => {
+            // Half discs: rounded powerline caps.
+            let right = ch == '\u{e0b4}';
+            let (cx, sign) = if right { (l, 1.0) } else { (rt, -1.0) };
+            let ry = r.height() / 2.0;
+            let rx = r.width();
+            let pts = (0..=16)
+                .map(|i| {
+                    let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * i as f32 / 16.0;
+                    Pos2::new(cx + sign * rx * a.cos(), mid + ry * a.sin())
+                })
+                .collect();
+            fill(pts);
+        }
+        '█' => {
+            painter.rect_filled(r, 0.0, color);
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Escapes regex syntax so the search box matches its text literally.
+fn regex_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if "\\.+*?()|[]{}^$#&-~".contains(ch) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Hands a URL or path to the desktop's opener, without waiting for it.
+fn open(target: &str) {
+    if let Err(e) = std::process::Command::new("xdg-open").arg(target).spawn() {
+        log::warn!("cannot open link: {e}");
+    }
+}
+
+/// The link under column `col` of `line`: a URL, or a path (optionally with
+/// `:line[:col]`) that exists, absolute or relative to `cwd`.
+fn link_target(line: &str, col: usize, cwd: &std::path::Path) -> Option<String> {
+    let chars: Vec<char> = line.chars().collect();
+    if col >= chars.len() || chars[col].is_whitespace() {
+        return None;
+    }
+    let is_sep = |c: char| c.is_whitespace() || "\"'`<>()[]{}".contains(c);
+    let start = (0..col).rev().find(|&i| is_sep(chars[i])).map_or(0, |i| i + 1);
+    let end = (col..chars.len()).find(|&i| is_sep(chars[i])).unwrap_or(chars.len());
+    let token: String = chars[start..end].iter().collect();
+    let token = token.trim_end_matches(['.', ',', ';', ':']);
+    if token.starts_with("https://") || token.starts_with("http://") {
+        return Some(token.to_string());
+    }
+    // Strip a trailing :line or :line:col; the opener takes only the file.
+    let mut path = token;
+    while let Some((head, tail)) = path.rsplit_once(':') {
+        if tail.chars().all(|c| c.is_ascii_digit()) && !tail.is_empty() {
+            path = head;
+        } else {
+            break;
+        }
+    }
+    let p = std::path::Path::new(path);
+    let full = if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) };
+    full.exists().then(|| full.to_string_lossy().into_owned())
 }
 
 /// Writes to a PTY from any thread.
@@ -474,24 +788,25 @@ fn resolve(color: Color, colors: &alacritty_terminal::term::color::Colors, fg: b
     }
 }
 
-/// Warm ANSI palette tuned to the theme (see DESIGN.md).
+/// ANSI palette tuned to the graphite theme (see DESIGN.md): red leans to
+/// the baton, every color keeps at least 4.5:1 on the terminal background.
 const ANSI16: [(u8, u8, u8); 16] = [
-    (0x2b, 0x28, 0x24),
-    (0xe5, 0x7a, 0x68),
-    (0x93, 0xb8, 0x85),
-    (0xe9, 0xa2, 0x3b),
-    (0x7f, 0xa7, 0xc9),
-    (0xc9, 0x9a, 0xc4),
-    (0x84, 0xb8, 0xb0),
-    (0xcf, 0xc6, 0xb9),
-    (0x6e, 0x66, 0x5c),
-    (0xf0, 0x92, 0x80),
-    (0xab, 0xcc, 0x9d),
-    (0xf2, 0xbb, 0x66),
-    (0x9c, 0xbf, 0xdd),
-    (0xdb, 0xb3, 0xd6),
-    (0xa0, 0xcd, 0xc6),
-    (0xed, 0xe6, 0xdc),
+    (0x26, 0x2a, 0x32),
+    (0xf0, 0x6a, 0x5a),
+    (0x4f, 0xb5, 0x7a),
+    (0xe5, 0xb4, 0x5a),
+    (0x6a, 0xa3, 0xe8),
+    (0xc0, 0x8c, 0xe0),
+    (0x4f, 0xb8, 0xc0),
+    (0xc9, 0xcd, 0xd5),
+    (0x7d, 0x84, 0x92),
+    (0xff, 0x8a, 0x75),
+    (0x74, 0xd0, 0x98),
+    (0xf2, 0xcb, 0x7c),
+    (0x8f, 0xbc, 0xf5),
+    (0xd4, 0xab, 0xef),
+    (0x7a, 0xd3, 0xd9),
+    (0xe7, 0xe9, 0xee),
 ];
 
 fn indexed(i: usize, colors: &alacritty_terminal::term::color::Colors) -> Color32 {
@@ -543,6 +858,28 @@ mod tests {
             key(Key::Escape, false),
         ];
         assert_eq!(sent(&gt), b">");
+    }
+
+    #[test]
+    fn links_are_found_under_the_pointer() {
+        let cwd = std::env::temp_dir();
+        let line = "see https://example.com/a?b=1. for more";
+        assert_eq!(
+            link_target(line, 8, &cwd).as_deref(),
+            Some("https://example.com/a?b=1")
+        );
+        assert_eq!(link_target(line, 2, &cwd), None);
+        let file = cwd.join("relay-link-test.rs");
+        std::fs::write(&file, "").unwrap();
+        let line = "error at relay-link-test.rs:12:4 here";
+        let found = link_target(line, 12, &cwd);
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(found.as_deref(), file.to_str());
+    }
+
+    #[test]
+    fn search_text_is_literal() {
+        assert_eq!(regex_escape("a.b(c)"), "a\\.b\\(c\\)");
     }
 
     #[test]

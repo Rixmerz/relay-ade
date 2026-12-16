@@ -499,3 +499,59 @@ fn render_track_states() {
     bar.run();
     bar.render().expect("render").save("../target/topbar.png").unwrap();
 }
+
+/// Renders a terminal showing a powerline prompt, Nerd Font icons, text
+/// styles and the ANSI palette, for a look at the rendering without a window.
+#[test]
+#[ignore = "writes a screenshot to target/; run by hand"]
+fn render_terminal_styles() {
+    use crate::term::{Launch, Terminal};
+    let script = concat!(
+        "printf '\\033[48;2;255;106;61m\\033[38;2;18;20;24m \\uf07c ~/relay \\033[0m",
+        "\\033[38;2;255;106;61m\\033[48;2;79;181;122m\\ue0b0\\033[38;2;18;20;24m \\ue725 main \\033[0m",
+        "\\033[38;2;79;181;122m\\ue0b0\\033[0m \\ue0b6\\033[7m round \\033[0m\\ue0b4\\n\\n';",
+        "printf '\\033[1mbold\\033[0m \\033[3mitalic\\033[0m \\033[4munderline\\033[0m ",
+        "\\033[9mstrike\\033[0m \\033[2mdim\\033[0m see https://example.com\\n\\n';",
+        "for i in 0 1 2 3 4 5 6 7; do printf \"\\033[3${i}m colour$i \"; done; printf '\\n';",
+        "for i in 0 1 2 3 4 5 6 7; do printf \"\\033[9${i}m bright$i \"; done; printf '\\033[0m\\n';",
+        "sleep 5"
+    );
+    let launch = Launch {
+        cwd: std::env::temp_dir(),
+        program: Some(("bash".into(), vec!["-c".into(), script.into()])),
+        env: Default::default(),
+    };
+    let ctx = egui::Context::default();
+    let term = Terminal::spawn(&ctx, launch, 98).unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(760.0, 200.0))
+        .with_context_setup(crate::theme::install)
+        .build_ui_state(
+            |ui, (t, focus): &mut (Terminal, bool)| {
+                let r = t.show(ui);
+                // Focus once, as the app does, so the find bar can take it.
+                if std::mem::take(focus) {
+                    r.request_focus();
+                }
+            },
+            (term, true),
+        );
+    h.run();
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    h.run();
+    h.render()
+        .expect("render")
+        .save("../target/terminal.png")
+        .unwrap();
+    // Find bar: Ctrl+Shift+F, a query, Enter highlights the match.
+    h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::F);
+    h.run();
+    h.event(egui::Event::Text("colour3".into()));
+    h.run();
+    h.key_press(egui::Key::Enter);
+    h.run();
+    h.render()
+        .expect("render")
+        .save("../target/terminal-search.png")
+        .unwrap();
+}

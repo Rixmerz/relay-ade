@@ -64,6 +64,11 @@ fn current_exe_path() -> Option<String> {
     )
 }
 
+/// Setting key for a session's terminal font size.
+fn font_key(session_id: i64) -> String {
+    format!("font_size:{session_id}")
+}
+
 fn db_path() -> PathBuf {
     let data = dirs::data_dir().unwrap_or_else(std::env::temp_dir);
     let dir = data.join("relay");
@@ -180,9 +185,13 @@ impl App {
             program,
             env,
         };
-        let Some(terminal) = self.report(Terminal::spawn(ctx, launch, session_id as u64)) else {
+        let Some(mut terminal) = self.report(Terminal::spawn(ctx, launch, session_id as u64))
+        else {
             return;
         };
+        if let Ok(Some(size)) = self.store.setting(&font_key(session_id)) {
+            terminal.font_size = size.parse().unwrap_or(terminal.font_size);
+        }
         let stop = Arc::new(AtomicBool::new(false));
         if let Some(uuid) = &s.claude_id {
             session::spawn_tailer(
@@ -402,7 +411,13 @@ impl App {
         };
         match self.live.get_mut(&sid) {
             Some(l) if !l.terminal.exited() => {
+                let before = l.terminal.font_size;
                 let resp = l.terminal.show(ui);
+                let after = l.terminal.font_size;
+                if after != before {
+                    let r = self.store.set_setting(&font_key(sid), &after.to_string());
+                    self.report(r);
+                }
                 // Goals are typed in Claude's own prompt; the plugin hook stacks them.
                 if std::mem::take(&mut self.focus_terminal) {
                     resp.request_focus();

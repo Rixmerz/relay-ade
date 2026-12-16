@@ -39,3 +39,50 @@ pub fn add_system_fallbacks(defs: &mut FontDefinitions) {
         seen.push(path);
     }
 }
+
+/// Nerd Fonts tried in order for the terminal; their icons draw prompt themes
+/// such as Oh My Posh. Without one the bundled mono font is used.
+const NERD_FONTS: [&str; 4] = [
+    "JetBrainsMono Nerd Font Mono",
+    "FiraCode Nerd Font Mono",
+    "CaskaydiaCove Nerd Font Mono",
+    "Symbols Nerd Font Mono",
+];
+
+/// Terminal font styles: the egui family names `term::font` looks up.
+pub const TERM_STYLES: [(&str, &str); 4] = [
+    ("term", "Regular"),
+    ("term-bold", "Bold"),
+    ("term-italic", "Italic"),
+    ("term-bold-italic", "Bold Italic"),
+];
+
+/// The first installed Nerd Font in `style`, if fontconfig finds one. fc-match
+/// always answers with something, so the file name must say it is a Nerd Font.
+fn nerd_font(style: &str) -> Option<String> {
+    NERD_FONTS.iter().find_map(|f| {
+        fc_match(&format!("{f}:style={style}")).filter(|p| p.contains("NerdFont"))
+    })
+}
+
+/// Adds the four terminal families: a Nerd Font face first when installed,
+/// then the whole monospace stack as fallback.
+pub fn add_terminal_fonts(defs: &mut FontDefinitions) {
+    let mono = defs
+        .families
+        .get(&FontFamily::Monospace)
+        .cloned()
+        .unwrap_or_default();
+    for (name, style) in TERM_STYLES {
+        let mut stack = Vec::new();
+        if let Some(path) = nerd_font(style)
+            && let Ok(bytes) = std::fs::read(&path)
+        {
+            defs.font_data
+                .insert(path.clone(), Arc::new(FontData::from_owned(bytes)));
+            stack.push(path);
+        }
+        stack.extend(mono.iter().cloned());
+        defs.families.insert(FontFamily::Name(name.into()), stack);
+    }
+}

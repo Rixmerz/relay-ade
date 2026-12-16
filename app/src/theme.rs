@@ -75,6 +75,7 @@ fn install_fonts(ctx: &egui::Context) {
     );
     defs.families.insert(title_family(), title_stack);
     crate::fonts::add_system_fallbacks(&mut defs);
+    crate::fonts::add_terminal_fonts(&mut defs);
     ctx.set_fonts(defs);
 }
 
