@@ -3,6 +3,7 @@
 mod board;
 mod fonts;
 mod hook;
+mod notify;
 mod session;
 mod sidebar;
 mod term;
@@ -43,6 +44,9 @@ pub struct App {
     selected: Option<i64>,
     tx: Sender<SessionEvent>,
     rx: Receiver<SessionEvent>,
+    /// Whether the Relay window has keyboard focus; notifications only go out
+    /// while it does not.
+    window_focused: bool,
     /// Focus the terminal on the next frame (after opening a session).
     focus_terminal: bool,
     pub(crate) ui_state: sidebar::SidebarState,
@@ -103,6 +107,7 @@ impl App {
             tx,
             rx,
             focus_terminal: false,
+            window_focused: true,
             ui_state: Default::default(),
             board_state: Default::default(),
             error: None,
@@ -239,7 +244,16 @@ impl App {
     fn drain_events(&mut self) {
         while let Ok(SessionEvent { session_id, event }) = self.rx.try_recv() {
             let actions = match event {
-                Incoming::Transcript(ev) => self.board(session_id).on_event(ev),
+                Incoming::Transcript(ev) => {
+                    let board = self.board(session_id);
+                    let before = board.goals().to_vec();
+                    let actions = board.on_event(ev);
+                    let note = notify::finished(&before, board.goals());
+                    if let Some((title, body)) = note.filter(|_| !self.window_focused) {
+                        notify::send(&title, &body);
+                    }
+                    actions
+                }
                 Incoming::Stacked(text) => {
                     // Claude puts a blocked prompt back in its input box.
                     if let Some(l) = self.live.get(&session_id) {
@@ -437,6 +451,7 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.window_focused = ui.input(|i| i.viewport().focused.unwrap_or(true));
         self.drain_events();
         let bar = egui::Frame::new()
             .fill(theme::CANVAS)
