@@ -1,6 +1,7 @@
 //! SQLite persistence: projects > routes (paths) > sessions > goals.
 
 use relay_core::engine::{Goal, GoalStatus};
+pub use relay_core::milestones::State as MsState;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
@@ -58,6 +59,27 @@ fn goal_from_row(r: &rusqlite::Row) -> Result<Goal> {
     })
 }
 
+/// A step of a project made of legs from any of its sessions. Membership is
+/// kept apart from the goals table, which is rewritten on every save.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Milestone {
+    pub id: i64,
+    pub project_id: i64,
+    pub name: String,
+    /// The command that checks it; `None` uses the project's usual check.
+    pub gate: Option<String>,
+    pub state: MsState,
+    pub fixes: u32,
+    /// The last check's output, or why it could not run.
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MilestoneLeg {
+    pub session_id: i64,
+    pub goal: Goal,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Session {
     pub id: i64,
@@ -87,6 +109,17 @@ CREATE TABLE IF NOT EXISTS goals (
   tokens INTEGER, files TEXT, checkpoint INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (session_id, id));
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS milestones (
+  id INTEGER PRIMARY KEY,
+  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  name TEXT NOT NULL, position INTEGER NOT NULL,
+  gate TEXT, state TEXT NOT NULL DEFAULT 'open',
+  fixes INTEGER NOT NULL DEFAULT 0, note TEXT);
+CREATE TABLE IF NOT EXISTS milestone_legs (
+  session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  goal_id INTEGER NOT NULL,
+  milestone_id INTEGER NOT NULL REFERENCES milestones(id) ON DELETE CASCADE,
+  PRIMARY KEY (session_id, goal_id));
 ";
 
 pub struct Store {
@@ -320,6 +353,145 @@ impl Store {
             .map(drop)
     }
 
+    pub fn add_milestone(&self, project_id: i64, name: &str) -> Result<i64> {
+        let pos = self.next_pos("milestones", Some(("project_id", project_id)))?;
+        self.conn.execute(
+            "INSERT INTO milestones(project_id, name, position) VALUES (?1, ?2, ?3)",
+            params![project_id, name, pos],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    fn milestone_from_row(r: &rusqlite::Row) -> Result<Milestone> {
+        let state: String = r.get(4)?;
+        Ok(Milestone {
+            id: r.get(0)?,
+            project_id: r.get(1)?,
+            name: r.get(2)?,
+            gate: r.get(3)?,
+            state: MsState::parse(&state),
+            fixes: r.get(5)?,
+            note: r.get(6)?,
+        })
+    }
+
+    pub fn milestones(&self, project_id: i64) -> Result<Vec<Milestone>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, project_id, name, gate, state, fixes, note FROM milestones
+             WHERE project_id=?1 ORDER BY position",
+        )?;
+        st.query_map([project_id], Self::milestone_from_row)?
+            .collect()
+    }
+
+    pub fn milestone(&self, id: i64) -> Result<Option<Milestone>> {
+        self.conn
+            .query_row(
+                "SELECT id, project_id, name, gate, state, fixes, note FROM milestones WHERE id=?1",
+                [id],
+                Self::milestone_from_row,
+            )
+            .optional()
+    }
+
+    pub fn delete_milestone(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM milestones WHERE id=?1", [id])
+            .map(drop)
+    }
+
+    pub fn set_milestone_gate(&self, id: i64, gate: Option<&str>) -> Result<()> {
+        self.conn
+            .execute(
+                "UPDATE milestones SET gate=?2 WHERE id=?1",
+                params![id, gate],
+            )
+            .map(drop)
+    }
+
+    pub fn set_milestone_state(
+        &self,
+        id: i64,
+        state: MsState,
+        fixes: u32,
+        note: Option<&str>,
+    ) -> Result<()> {
+        self.conn
+            .execute(
+                "UPDATE milestones SET state=?2, fixes=?3, note=?4 WHERE id=?1",
+                params![id, state.as_str(), fixes, note],
+            )
+            .map(drop)
+    }
+
+    /// Puts a leg in a milestone, or takes it out with `None`.
+    pub fn assign_leg(&self, session_id: i64, goal_id: i64, milestone: Option<i64>) -> Result<()> {
+        match milestone {
+            Some(m) => self.conn.execute(
+                "INSERT INTO milestone_legs(session_id, goal_id, milestone_id) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(session_id, goal_id) DO UPDATE SET milestone_id=excluded.milestone_id",
+                params![session_id, goal_id, m],
+            ),
+            None => self.conn.execute(
+                "DELETE FROM milestone_legs WHERE session_id=?1 AND goal_id=?2",
+                params![session_id, goal_id],
+            ),
+        }
+        .map(drop)
+    }
+
+    /// The milestone a leg belongs to.
+    pub fn leg_milestone(&self, session_id: i64, goal_id: i64) -> Result<Option<i64>> {
+        self.conn
+            .query_row(
+                "SELECT milestone_id FROM milestone_legs WHERE session_id=?1 AND goal_id=?2",
+                params![session_id, goal_id],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
+    /// goal id -> milestone id for one session's legs.
+    pub fn session_leg_milestones(
+        &self,
+        session_id: i64,
+    ) -> Result<std::collections::HashMap<i64, i64>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT goal_id, milestone_id FROM milestone_legs WHERE session_id=?1")?;
+        st.query_map([session_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect()
+    }
+
+    /// The project a session belongs to, and the folder it runs in.
+    pub fn session_place(&self, session_id: i64) -> Result<Option<(i64, String)>> {
+        self.conn
+            .query_row(
+                "SELECT r.project_id, r.path FROM sessions s JOIN routes r ON r.id = s.route_id
+                 WHERE s.id=?1",
+                [session_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+    }
+
+    /// A milestone's legs that are still on a board; deleted legs drop out.
+    pub fn milestone_legs(&self, milestone_id: i64) -> Result<Vec<MilestoneLeg>> {
+        let sql = format!(
+            "SELECT {GOAL_COLS}, g.session_id FROM milestone_legs m
+             JOIN goals g ON g.session_id = m.session_id AND g.id = m.goal_id
+             WHERE m.milestone_id=?1 ORDER BY g.session_id, g.position"
+        );
+        let mut st = self.conn.prepare(&sql)?;
+        st.query_map([milestone_id], |r| {
+            Ok(MilestoneLeg {
+                goal: goal_from_row(r)?,
+                session_id: r.get(10)?,
+            })
+        })?
+        .collect()
+    }
+
     /// Replaces the stored board of a session with `goals` (in display order).
     pub fn save_goals(&mut self, session_id: i64, goals: &[Goal]) -> Result<()> {
         let tx = self.conn.transaction()?;
@@ -393,6 +565,37 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn milestone_legs_survive_board_saves_and_drop_deleted_legs() -> Result<()> {
+        let mut s = Store::in_memory()?;
+        let p = s.add_project("p")?;
+        let r = s.add_route(p, "/x")?;
+        let sid = s.add_session(r, "s", None)?;
+        let leg = |id, text: &str| Goal {
+            id,
+            text: text.into(),
+            ..Default::default()
+        };
+        s.save_goals(sid, &[leg(1, "a"), leg(2, "b")])?;
+        let m = s.add_milestone(p, "Core")?;
+        s.assign_leg(sid, 1, Some(m))?;
+        s.assign_leg(sid, 2, Some(m))?;
+        s.save_goals(sid, &[leg(1, "a"), leg(2, "b")])?;
+        assert_eq!(s.milestone_legs(m)?.len(), 2);
+        s.save_goals(sid, &[leg(2, "b")])?;
+        let legs = s.milestone_legs(m)?;
+        assert_eq!((legs.len(), legs[0].goal.text.as_str()), (1, "b"));
+        s.set_milestone_state(m, MsState::Fixing, 1, Some("boom"))?;
+        let ms = s.milestone(m)?.unwrap();
+        assert_eq!(
+            (ms.state, ms.fixes, ms.note.as_deref()),
+            (MsState::Fixing, 1, Some("boom"))
+        );
+        s.delete_project(p)?;
+        assert!(s.milestone(m)?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn old_goal_tables_gain_the_time_columns() -> Result<()> {

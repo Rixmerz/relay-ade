@@ -3,6 +3,7 @@
 mod board;
 mod fonts;
 mod hook;
+mod milestones;
 mod notify;
 mod overview;
 mod palette;
@@ -128,6 +129,10 @@ pub struct App {
     pub(crate) overview: bool,
     /// A second terminal shown beside the selected one.
     pub(crate) split: Option<i64>,
+    /// The milestones view replaces the terminal while open.
+    pub(crate) milestones_view: milestones::ViewState,
+    /// For worker threads (gates) to wake the UI when they answer.
+    pub(crate) egui_ctx: Option<egui::Context>,
 }
 
 /// Path of the running binary for the hook to call. After a rebuild while relay
@@ -211,6 +216,8 @@ impl App {
             palette: Default::default(),
             overview: false,
             split: None,
+            milestones_view: Default::default(),
+            egui_ctx: None,
         }
     }
 
@@ -446,6 +453,23 @@ impl App {
         while let Ok(SessionEvent { session_id, event }) = self.rx.try_recv() {
             let actions = match event {
                 Incoming::Transcript(ev) => self.on_transcript(session_id, ev),
+                Incoming::Gate {
+                    milestone,
+                    code,
+                    via_hk_verify,
+                    check,
+                    output,
+                } => {
+                    let gate = milestones::GateResult {
+                        milestone,
+                        code,
+                        via_hk_verify,
+                        check,
+                        output,
+                    };
+                    self.on_gate(session_id, gate);
+                    continue;
+                }
                 Incoming::NeedsYou(msg) => {
                     self.notify_unless_seen(session_id, "Relay: Claude needs you", &msg);
                     self.needs_you.insert(session_id, msg);
@@ -522,6 +546,11 @@ impl App {
         let before = board.goals().to_vec();
         let actions = board.on_event(ev);
         let note = notify::finished(&before, board.goals());
+        let done = relay_core::engine::GoalStatus::Done;
+        let any_done = board
+            .goals()
+            .iter()
+            .any(|g| g.status == done && !before.iter().any(|b| b.id == g.id && b.status == done));
         let limited = board.rate_limited().map(str::to_string);
         if let Some((title, body)) = note.filter(|_| !self.window_focused) {
             notify::send(&title, &body);
@@ -537,6 +566,9 @@ impl App {
                 "Relay: usage limit",
                 &format!("The queue resumes at {when}. {msg}"),
             );
+        }
+        if any_done {
+            self.gate_finished(session_id, &before);
         }
         actions
     }
@@ -726,6 +758,11 @@ impl App {
         }
         if ui.input_mut(|i| i.consume_key(cmd_shift, egui::Key::O)) {
             self.overview = !self.overview;
+            self.milestones_view.open = false;
+        }
+        if ui.input_mut(|i| i.consume_key(cmd_shift, egui::Key::M)) {
+            self.milestones_view.open = !self.milestones_view.open;
+            self.overview = false;
         }
         let pass = ui.input_mut(|i| i.consume_key(cmd_shift, egui::Key::Enter));
         if let Some(sid) = self.selected.filter(|s| pass && self.is_live(*s)) {
@@ -839,6 +876,10 @@ impl App {
     }
 
     fn center(&mut self, ui: &mut egui::Ui) {
+        if self.milestones_view.open {
+            milestones::show(self, ui);
+            return;
+        }
         if self.overview {
             overview::show(self, ui);
             return;
@@ -928,6 +969,9 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.egui_ctx.is_none() {
+            self.egui_ctx = Some(ui.ctx().clone());
+        }
         self.window_focused = ui.input(|i| i.viewport().focused.unwrap_or(true));
         self.shortcuts(ui);
         self.drain_events();

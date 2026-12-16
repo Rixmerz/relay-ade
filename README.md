@@ -43,6 +43,19 @@ belongs to, sends the next goal only when the previous one is met, and sends
   search every leg ever run.
 - **All sessions** (Ctrl+Shift+O): one card per session, the ones that need
   you first.
+- **Milestones** (Ctrl+Shift+M): a project's legs grouped into steps on a
+  track. Relay reads the folder (Cargo.toml, package.json, a Shopify theme,
+  pyproject.toml, go.mod, deno.json, .docx) and offers the usual path for that
+  kind of project, plus the good-practices rule files that apply. Put a leg in
+  a milestone from its card menu, or type it under the milestone.
+- **Gates that never hold the queue**: once every leg of a milestone is done,
+  Relay runs its check in the background through hook-n-hooks: `hk run` with
+  the project's usual command (`cargo test --workspace`, `npm test`,
+  `pytest -q`, `go test ./...`, `deno test -A`), or `hk verify` when there is
+  none; each milestone can name its own. The queue keeps going meanwhile. A
+  failure adds one fix leg at the end of the queue with the failing output;
+  after 2 fixes it stops adding them and marks the milestone "Needs you". A
+  check that cannot run (missing tool, 10 min timeout) marks it "Not checked".
 - **Split view**: a second terminal beside the first ("Open beside").
 - **Per-session settings**: model, permission mode and extra `claude` flags.
 - **Worktrees**: "New session in a worktree" checks out a new branch in a
@@ -66,6 +79,7 @@ belongs to, sends the next goal only when the previous one is met, and sends
 | Ctrl+1 … Ctrl+9 | Switch between running sessions |
 | Ctrl+Shift+P | Command palette |
 | Ctrl+Shift+O | All sessions overview |
+| Ctrl+Shift+M | Milestones of the current project |
 | Ctrl+Shift+Enter | Pass the next leg now |
 | Ctrl+Shift+B / Ctrl+Shift+G | Fold the sidebar / the relay panel |
 | Ctrl+= / Ctrl+- / Ctrl+0 | Terminal zoom (remembered per session) |

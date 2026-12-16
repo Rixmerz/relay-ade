@@ -975,3 +975,165 @@ fn render_session_dialogs() {
             .unwrap();
     }
 }
+
+/// Drains events until the milestone leaves "checking" (the gate runs a real
+/// command on a worker thread).
+fn wait_gate(app: &mut App, m: i64) -> relay_store::Milestone {
+    let start = std::time::Instant::now();
+    loop {
+        app.drain_events();
+        let ms = app.store.milestone(m).unwrap().unwrap();
+        if ms.state != relay_store::MsState::Checking {
+            return ms;
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "gate never answered"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn finishing_a_milestone_runs_its_gate_without_holding_the_queue() {
+    use relay_core::transcript::TranscriptEvent as E;
+    use relay_store::MsState;
+    let (mut app, sid) = app_with_goals(&["build the parser", "unrelated next leg"]);
+    let m = app.store.add_milestone(1, "Core").unwrap();
+    app.store
+        .set_milestone_gate(m, Some("echo boom; false"))
+        .unwrap();
+    let first = app.board(sid).goals()[0].id;
+    app.store.assign_leg(sid, first, Some(m)).unwrap();
+    let actions = app.board(sid).set_autorun(true);
+    app.apply(sid, actions);
+    let met = E::GoalStatus {
+        met: true,
+        condition: "build the parser".into(),
+        reason: Some("done".into()),
+    };
+    let _ = app.on_transcript(sid, met);
+    let actions = app.on_transcript(sid, E::TurnEnd);
+    app.apply(sid, actions);
+    // The next leg took the baton while the gate runs.
+    assert_eq!(
+        app.board(sid).doing().map(|g| g.text.as_str()),
+        Some("unrelated next leg")
+    );
+    let ms = wait_gate(&mut app, m);
+    assert_eq!((ms.state, ms.fixes), (MsState::Fixing, 1));
+    assert!(ms.note.unwrap().contains("boom"));
+    let fix = app.board(sid).goals().last().unwrap().clone();
+    assert!(
+        fix.text
+            .starts_with("Fix what fails the \"Core\" milestone check")
+    );
+    assert_eq!(app.store.leg_milestone(sid, fix.id).unwrap(), Some(m));
+
+    // A passing check closes it and resets the fix count.
+    app.store.set_milestone_gate(m, Some("true")).unwrap();
+    app.start_gate(m, sid);
+    let ms = wait_gate(&mut app, m);
+    assert_eq!((ms.state, ms.fixes), (MsState::Passed, 0));
+}
+
+#[test]
+fn a_gate_stops_adding_fixes_after_the_limit() {
+    use relay_store::MsState;
+    let (mut app, sid) = app_with_goals(&[]);
+    let m = app.store.add_milestone(1, "Core").unwrap();
+    app.store.set_milestone_gate(m, Some("false")).unwrap();
+    app.store
+        .set_milestone_state(m, MsState::Fixing, relay_core::milestones::MAX_FIXES, None)
+        .unwrap();
+    app.start_gate(m, sid);
+    let ms = wait_gate(&mut app, m);
+    assert_eq!(ms.state, MsState::NeedsYou);
+    assert!(app.board(sid).goals().is_empty());
+}
+
+#[test]
+fn a_command_that_cannot_start_leaves_the_milestone_unchecked() {
+    let (mut app, sid) = app_with_goals(&[]);
+    let m = app.store.add_milestone(1, "Core").unwrap();
+    // The route is /tmp; a missing folder makes the spawn itself fail.
+    let r = app.store.add_route(1, "/nonexistent/relay-test").unwrap();
+    let other = app.store.add_session(r, "x", None).unwrap();
+    app.store.set_milestone_gate(m, Some("true")).unwrap();
+    app.start_gate(m, other);
+    let ms = wait_gate(&mut app, m);
+    assert_eq!(ms.state, relay_store::MsState::Unverified);
+    assert!(app.board(sid).goals().is_empty() && app.board(other).goals().is_empty());
+}
+
+fn ms_window(app: App, size: egui::Vec2) -> Harness<'static, App> {
+    let mut h = Harness::builder()
+        .with_size(size)
+        .with_context_setup(crate::theme::install)
+        .build_ui_state(
+            |ui, app: &mut App| {
+                egui::Frame::new()
+                    .fill(crate::theme::CANVAS())
+                    .inner_margin(16)
+                    .show(ui, |ui| crate::milestones::show(app, ui));
+            },
+            app,
+        );
+    h.run();
+    h
+}
+
+#[test]
+#[ignore = "writes PNGs for a visual check"]
+fn render_milestones() {
+    use relay_store::MsState;
+    let (mut app, sid) = app_with_goals(&[]);
+    let r = app.store.add_route(1, env!("CARGO_MANIFEST_DIR")).unwrap();
+    let _ = r;
+    app.milestones_view.open = true;
+    let mut h = ms_window(app, egui::vec2(1000.0, 640.0));
+    h.run();
+    h.render()
+        .expect("render")
+        .save("../target/milestones-empty.png")
+        .unwrap();
+
+    let (mut app, sid2) = app_with_goals(&[
+        "Parse the config file",
+        "Add the CLI flags",
+        "Write the README section",
+    ]);
+    let _ = sid;
+    let ids: Vec<i64> = app.board(sid2).goals().iter().map(|g| g.id).collect();
+    let spec = app.store.add_milestone(1, "Spec").unwrap();
+    let core = app.store.add_milestone(1, "Core").unwrap();
+    let tests = app.store.add_milestone(1, "Tests").unwrap();
+    let _rel = app.store.add_milestone(1, "Release").unwrap();
+    app.store
+        .set_milestone_state(
+            spec,
+            MsState::Passed,
+            0,
+            Some("cargo test --workspace passed"),
+        )
+        .unwrap();
+    app.store.assign_leg(sid2, ids[0], Some(core)).unwrap();
+    app.store.assign_leg(sid2, ids[1], Some(core)).unwrap();
+    app.store.assign_leg(sid2, ids[2], Some(tests)).unwrap();
+    app.store
+        .set_milestone_state(
+            core,
+            MsState::Fixing,
+            1,
+            Some("test config::parses_empty ... FAILED"),
+        )
+        .unwrap();
+    app.persist(sid2);
+    app.milestones_view.open = true;
+    let mut h = ms_window(app, egui::vec2(1000.0, 760.0));
+    h.run();
+    h.render()
+        .expect("render")
+        .save("../target/milestones.png")
+        .unwrap();
+}
