@@ -602,6 +602,9 @@ impl Engine {
                     self.goal_typed(condition);
                 }
             }
+            // In Claude's own queue the prompt is delivered: keeping the card
+            // until Claude reads it made it look unsent for a whole long step.
+            E::PromptQueued(p) => self.took_along(&p),
             E::ToolStart { id, name, detail } => self.on_tool_start(id, name, detail),
             E::Usage {
                 message_id,
@@ -656,7 +659,7 @@ impl Engine {
         Vec::new()
     }
 
-    /// Marks a passed leg done when its prompt shows up in the transcript.
+    /// Marks a passed leg done once the transcript shows Claude Code has it.
     fn took_along(&mut self, prompt: &str) {
         let Some(k) = self
             .along
@@ -1006,6 +1009,30 @@ mod tests {
         // The running leg still finishes on its own goal.
         e.on_event(met("a"));
         assert_eq!(e.on_event(E::TurnEnd), vec![Action::Send(sent("c"))]);
+    }
+
+    #[test]
+    fn a_passed_leg_leaves_the_queue_once_claude_code_queues_it() {
+        let mut e = running(&["a", "b"]);
+        let b = e.goals()[1].id;
+        e.send_goal_now(b);
+        e.on_event(E::PromptQueued("someone else's".into()));
+        assert!(e.is_passing(b));
+        e.on_event(E::PromptQueued("b".into()));
+        let done = |e: &Engine| {
+            e.goals()
+                .iter()
+                .filter(|g| g.text == "b" && g.status == GoalStatus::Done)
+                .count()
+        };
+        assert_eq!((done(&e), e.is_passing(b)), (1, false));
+        // Claude reads it later, even turns later: no copy and no second send.
+        e.on_event(met("a"));
+        let clear = vec![Action::Send(GOAL_CLEAR.into())];
+        assert_eq!(e.on_event(E::TurnEnd), clear, "nothing left to send");
+        e.on_event(E::UserPrompt("b".into()));
+        assert_eq!(e.on_event(E::TurnEnd), Vec::new());
+        assert_eq!((done(&e), e.goals().len()), (1, 2));
     }
 
     #[test]

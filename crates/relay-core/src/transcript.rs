@@ -10,6 +10,9 @@ use serde_json::Value;
 pub enum TranscriptEvent {
     /// A prompt typed by the user (or by relay) was accepted.
     UserPrompt(String),
+    /// Claude Code put a prompt typed mid-turn in its own queue. Claude reads
+    /// it at its next step, which can be minutes away; `UserPrompt` follows.
+    PromptQueued(String),
     ToolStart {
         id: String,
         name: String,
@@ -69,7 +72,14 @@ pub fn parse_line(line: &str) -> Vec<TranscriptEvent> {
                 && a["commandMode"] == "prompt"
                 && let Some(p) = a["prompt"].as_str()
             {
-                out.push(TranscriptEvent::UserPrompt(p.to_string()));
+                out.push(TranscriptEvent::UserPrompt(without_paste_tags(p)));
+            }
+        }
+        Some("queue-operation") if v["operation"] == "enqueue" => {
+            // Task notifications and agent messages queue here too, in a tag.
+            let p = without_paste_tags(v["content"].as_str().unwrap_or_default());
+            if !p.is_empty() && !p.starts_with('<') {
+                out.push(TranscriptEvent::PromptQueued(p));
             }
         }
         Some("system") => match v["subtype"].as_str() {
@@ -196,7 +206,24 @@ pub fn minutes_until_reset(msg: &str, now: u32) -> Option<u32> {
     Some((target + 1440 - now % 1440) % 1440 + 1)
 }
 
+/// The prompt as it was sent: Claude Code wraps a long paste in
+/// `<pasted_content id="..">` lines, in the transcript and in hook payloads.
+pub fn without_paste_tags(prompt: &str) -> String {
+    if !prompt.contains("<pasted_content id=") {
+        return prompt.to_string();
+    }
+    let is_tag = |l: &str| {
+        let l = l.trim();
+        (l.starts_with("<pasted_content id=") || l.starts_with("</pasted_content id="))
+            && l.ends_with('>')
+    };
+    let kept: Vec<&str> = prompt.lines().filter(|l| !is_tag(l)).collect();
+    kept.join("\n").trim().to_string()
+}
+
 fn parse_user_string(s: &str, out: &mut Vec<TranscriptEvent>) {
+    let s = without_paste_tags(s);
+    let s = s.as_str();
     if s.starts_with("[Request interrupted by user") {
         out.push(TranscriptEvent::Interrupted);
     } else if let Some(rest) = s.strip_prefix("<local-command-stdout>") {
@@ -334,6 +361,41 @@ mod tests {
         assert!(parse_line(f).is_empty());
         let side = r#"{"type":"assistant","isSidechain":true,"message":{"content":[{"type":"text","text":"x"}]}}"#;
         assert!(parse_line(side).is_empty());
+    }
+
+    #[test]
+    fn a_prompt_claude_queued_is_reported_and_a_notification_is_not() {
+        let q = r#"{"type":"queue-operation","operation":"enqueue","content":"fix the footer"}"#;
+        assert_eq!(
+            parse_line(q),
+            vec![TranscriptEvent::PromptQueued("fix the footer".into())]
+        );
+        for other in [
+            r#"{"type":"queue-operation","operation":"enqueue","content":"<task-notification>\nx"}"#,
+            r#"{"type":"queue-operation","operation":"enqueue"}"#,
+            r#"{"type":"queue-operation","operation":"remove","content":"fix the footer"}"#,
+        ] {
+            assert!(parse_line(other).is_empty(), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_long_paste_reads_as_the_text_that_was_sent() {
+        let wrapped =
+            r#"<pasted_content id=\"85d7\">\nline 1\n\nline 2\n</pasted_content id=\"85d7\">"#;
+        let sent = "line 1\n\nline 2".to_string();
+        let user =
+            format!(r#"{{"type":"user","message":{{"role":"user","content":"{wrapped}"}}}}"#);
+        assert_eq!(
+            parse_line(&user),
+            vec![TranscriptEvent::UserPrompt(sent.clone())]
+        );
+        let queued =
+            format!(r#"{{"type":"queue-operation","operation":"enqueue","content":"{wrapped}"}}"#);
+        assert_eq!(
+            parse_line(&queued),
+            vec![TranscriptEvent::PromptQueued(sent)]
+        );
     }
 
     #[test]
