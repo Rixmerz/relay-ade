@@ -1,12 +1,15 @@
 //! A folder's earlier Claude conversations. When a folder joins Relay, the
-//! ones it already has show up as sessions in the sidebar, so a click picks
-//! one up (`claude --resume`) instead of starting from nothing.
+//! ones it already has are offered in a picker; the chosen ones become
+//! sessions, and a click on one picks it up (`claude --resume`).
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use eframe::egui::{self, RichText};
+
 use crate::App;
+use crate::theme::{self, TEXT, TEXT_2};
 
 /// How many earlier conversations a folder brings in, newest first.
 const MAX_SHOWN: usize = 8;
@@ -35,10 +38,53 @@ impl Past {
     }
 }
 
+/// "Earlier conversations": the folder's past conversations offered as
+/// sessions. Nothing is added or launched until the user picks.
+pub(crate) struct Picker {
+    route: i64,
+    folder: String,
+    past: Vec<Past>,
+    chosen: Vec<bool>,
+}
+
+#[cfg(test)]
+impl Picker {
+    /// A picker with made-up conversations, for UI tests and renders.
+    pub fn sample(route: i64) -> Self {
+        let p = |uuid: &str, title: &str, prompt: &str| Past {
+            uuid: uuid.into(),
+            prompt: prompt.into(),
+            title: Some(title.into()),
+        };
+        let past = vec![
+            p(
+                "u1",
+                "Pending review of the login form",
+                "revisa mi correo",
+            ),
+            p(
+                "u2",
+                "Fix the sensor readings",
+                "fix the sensor readings",
+            ),
+            p(
+                "u3",
+                "Weekly deliveries",
+                "las entregas",
+            ),
+        ];
+        Self {
+            route,
+            folder: "2S".into(),
+            chosen: vec![false; past.len()],
+            past,
+        }
+    }
+}
+
 impl App {
-    /// Adds the folder's earlier conversations that no session of it holds
-    /// yet, newest first. Returns how many were added.
-    pub(crate) fn import_past(&mut self, route_id: i64, dir: &Path) -> usize {
+    /// The folder's earlier conversations that no session of it holds yet.
+    fn unheld_past(&self, route_id: i64, dir: &Path) -> Vec<Past> {
         let held: Vec<String> = self
             .store
             .sessions(route_id)
@@ -46,17 +92,119 @@ impl App {
             .into_iter()
             .filter_map(|s| s.claude_id)
             .collect();
-        let mut added = 0;
-        for p in past_sessions(dir) {
-            if held.contains(&p.uuid) {
-                continue;
-            }
-            let r = self.store.add_session(route_id, &p.name(), Some(&p.uuid));
-            if self.report(r).is_some() {
-                added += 1;
-            }
+        past_sessions(dir)
+            .into_iter()
+            .filter(|p| !held.contains(&p.uuid))
+            .collect()
+    }
+
+    /// Opens the picker when the folder has earlier conversations not in
+    /// Relay yet. Returns whether it opened.
+    pub(crate) fn offer_past(&mut self, route_id: i64, dir: &Path) -> bool {
+        let past = self.unheld_past(route_id, dir);
+        if past.is_empty() {
+            return false;
         }
-        added
+        let folder = dir
+            .file_name()
+            .map_or_else(|| dir.to_string_lossy(), |n| n.to_string_lossy())
+            .into_owned();
+        self.ui_state.past = Some(Picker {
+            route: route_id,
+            folder,
+            chosen: vec![false; past.len()],
+            past,
+        });
+        true
+    }
+
+    /// The names of the conversations the open picker offers (for relay ctl).
+    pub(crate) fn offered_past(&self) -> Vec<String> {
+        self.ui_state
+            .past
+            .as_ref()
+            .map(|p| p.past.iter().map(Past::name).collect())
+            .unwrap_or_default()
+    }
+
+    /// Adds the picked conversations as sessions, in the order shown.
+    pub(crate) fn add_picked(&mut self, route_id: i64, picked: &[&Past]) {
+        for p in picked {
+            let r = self.store.add_session(route_id, &p.name(), Some(&p.uuid));
+            self.report(r);
+        }
+    }
+
+    /// A fresh Claude session in the folder, launched at once.
+    pub(crate) fn new_claude_session(&mut self, ctx: &egui::Context, route_id: i64) {
+        let n = self.store.sessions(route_id).map_or(0, |v| v.len()) + 1;
+        let uuid = uuid::Uuid::new_v4().to_string();
+        let r = self
+            .store
+            .add_session(route_id, &format!("claude {n}"), Some(&uuid));
+        if let Some(sid) = self.report(r) {
+            self.open_session(ctx, sid);
+        }
+    }
+}
+
+/// The picker dialog: one checkbox per conversation, newest first. It has no
+/// Enter shortcut, so the key that confirmed the folder cannot answer it.
+pub fn picker(app: &mut App, ui: &mut egui::Ui) {
+    let Some(p) = app.ui_state.past.as_mut() else {
+        return;
+    };
+    let (mut add, mut fresh, mut close) = (false, false, false);
+    let modal = egui::Modal::new(ui.scope_id().with("earlier"))
+        .frame(theme::dialog_frame())
+        .show(ui.ctx(), |ui| {
+            ui.set_width(520.0);
+            ui.label(
+                RichText::new(format!("Earlier conversations in {}", p.folder))
+                    .font(theme::title(17.0))
+                    .color(TEXT()),
+            );
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(
+                    "Claude worked here before. Tick the ones to keep as sessions; none launches until you click it.",
+                )
+                .color(TEXT_2()),
+            );
+            ui.add_space(12.0);
+            for (past, on) in p.past.iter().zip(p.chosen.iter_mut()) {
+                theme::with_marks(ui, |ui| ui.checkbox(on, past.name()))
+                    .on_hover_text(&past.prompt);
+            }
+            ui.add_space(14.0);
+            let n = p.chosen.iter().filter(|c| **c).count();
+            ui.horizontal(|ui| {
+                let label = match n {
+                    0 | 1 => "Add conversation".to_string(),
+                    n => format!("Add {n} conversations"),
+                };
+                add = ui
+                    .add_enabled(n > 0, theme::primary_button(&label))
+                    .clicked();
+                fresh = ui.button("Start a new session").clicked();
+                close = ui.button("Close").clicked();
+            });
+        });
+    let Some(p) = app.ui_state.past.take() else {
+        return;
+    };
+    if add {
+        let picked: Vec<&Past> = p
+            .past
+            .iter()
+            .zip(&p.chosen)
+            .filter_map(|(past, on)| on.then_some(past))
+            .collect();
+        app.add_picked(p.route, &picked);
+    } else if fresh {
+        app.new_claude_session(ui.ctx(), p.route);
+    } else if !(close || modal.should_close()) {
+        app.ui_state.past = Some(p);
     }
 }
 
