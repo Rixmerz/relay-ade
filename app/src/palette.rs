@@ -34,6 +34,8 @@ enum Command {
     Intro,
     SplitWith(i64),
     CloseSplit,
+    StartShift,
+    EndShift,
 }
 
 struct Row {
@@ -103,10 +105,27 @@ fn rows(app: &mut App) -> Vec<Row> {
         for t in templates(app) {
             out.push(Row {
                 label: format!("Template: {t}"),
-                hint: "Queue as a leg".into(),
+                hint: if stack_legs(&t).len() > 1 {
+                    "Queue the stack".into()
+                } else {
+                    "Queue as a leg".into()
+                },
                 command: Command::Template(t),
             });
         }
+    }
+    if app.shift_since().is_some() {
+        out.push(Row {
+            label: "End night shift and show its report".into(),
+            hint: "What finished, failed or waits on you".into(),
+            command: Command::EndShift,
+        });
+    } else {
+        out.push(Row {
+            label: "Start night shift".into(),
+            hint: "Open sessions run their queues; a report when you are back".into(),
+            command: Command::StartShift,
+        });
     }
     out.push(Row {
         label: "New project…".into(),
@@ -264,8 +283,7 @@ fn run(app: &mut App, ctx: &egui::Context, c: Command) {
         }
         Command::Template(t) => {
             if let Some(sid) = app.selected {
-                let actions = app.board(sid).add_goal(&t);
-                app.apply(sid, actions);
+                queue_template(app, sid, &t);
             }
         }
         Command::ToggleTheme => {
@@ -294,6 +312,15 @@ fn run(app: &mut App, ctx: &egui::Context, c: Command) {
             app.split = Some(id);
         }
         Command::CloseSplit => app.split = None,
+        Command::StartShift => {
+            if app.start_shift() == 0 {
+                app.error = Some(
+                    "No open session has queued legs: open the sessions to run tonight first"
+                        .into(),
+                );
+            }
+        }
+        Command::EndShift => app.end_shift(),
     }
 }
 
@@ -320,6 +347,25 @@ fn leg_preview(ui: &mut egui::Ui, legs: &[String]) {
     }
 }
 
+/// Joins the legs of a stack template; a template is one line in the store.
+const STACK_SEP: &str = " → ";
+
+/// The legs a template queues: one, or several for a stack.
+fn stack_legs(t: &str) -> Vec<String> {
+    t.split(STACK_SEP)
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn queue_template(app: &mut App, sid: i64, t: &str) {
+    for leg in stack_legs(t) {
+        let actions = app.board(sid).add_goal(&leg);
+        app.apply(sid, actions);
+    }
+}
+
 /// "Add legs": a text area where each list item becomes a leg, plus the saved
 /// templates, which can be queued or removed.
 fn add_legs_dialog(app: &mut App, ctx: &egui::Context) {
@@ -333,6 +379,7 @@ fn add_legs_dialog(app: &mut App, ctx: &egui::Context) {
     let mut list = templates(app);
     let legs = relay_core::engine::split_goals(&draft);
     let (mut add, mut save, mut close, mut queue, mut remove) = (false, false, false, None, None);
+    let mut save_stack = false;
     let modal = egui::Modal::new(egui::Id::unique("add-legs"))
         .frame(theme::dialog_frame())
         .show(ctx, |ui| {
@@ -376,6 +423,10 @@ fn add_legs_dialog(app: &mut App, ctx: &egui::Context) {
                     .add_enabled(n > 0, egui::Button::new("Save as templates"))
                     .on_hover_text("Keep these legs to queue again from here or the palette")
                     .clicked();
+                save_stack = ui
+                    .add_enabled(n > 1, egui::Button::new("Save as one stack"))
+                    .on_hover_text("One template that queues all these legs in order")
+                    .clicked();
                 close = ui.button("Close").clicked();
             });
             if !list.is_empty() {
@@ -391,7 +442,12 @@ fn add_legs_dialog(app: &mut App, ctx: &egui::Context) {
                         {
                             remove = Some(i);
                         }
-                        if ui.button(t).on_hover_text("Queue as a leg").clicked() {
+                        let hint = if stack_legs(t).len() > 1 {
+                            "Queue these legs in order"
+                        } else {
+                            "Queue as a leg"
+                        };
+                        if ui.button(t).on_hover_text(hint).clicked() {
                             queue = Some(t.clone());
                         }
                     });
@@ -406,10 +462,17 @@ fn add_legs_dialog(app: &mut App, ctx: &egui::Context) {
         return;
     }
     if save {
-        for leg in legs {
-            if !list.contains(&leg) {
-                list.push(leg);
+        for leg in &legs {
+            if !list.contains(leg) {
+                list.push(leg.clone());
             }
+        }
+        save_templates(app, &list);
+    }
+    if save_stack {
+        let t = legs.join(STACK_SEP);
+        if !list.contains(&t) {
+            list.push(t);
         }
         save_templates(app, &list);
     }
@@ -418,8 +481,7 @@ fn add_legs_dialog(app: &mut App, ctx: &egui::Context) {
         save_templates(app, &list);
     }
     if let Some(t) = queue {
-        let actions = app.board(sid).add_goal(&t);
-        app.apply(sid, actions);
+        queue_template(app, sid, &t);
     }
     if !(close || modal.should_close()) {
         app.palette.add_legs = Some(draft);
@@ -428,7 +490,16 @@ fn add_legs_dialog(app: &mut App, ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
-    use super::matches;
+    use super::{matches, stack_legs};
+
+    #[test]
+    fn a_stack_template_queues_its_legs_in_order() {
+        assert_eq!(
+            stack_legs("run tests → fix → commit"),
+            ["run tests", "fix", "commit"]
+        );
+        assert_eq!(stack_legs("one leg"), ["one leg"]);
+    }
 
     #[test]
     fn every_word_must_appear() {

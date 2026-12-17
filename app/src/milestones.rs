@@ -31,6 +31,8 @@ pub struct ViewState {
     drafts: HashMap<i64, String>,
     /// Gate command drafts, by milestone id.
     gates: HashMap<i64, String>,
+    /// A large goal to ask Claude to plan.
+    big_goal: String,
     /// The milestone showing its editors; `None` means the first one not passed.
     expanded: Option<i64>,
 }
@@ -351,6 +353,8 @@ fn rules(kind: Kind) -> Vec<(String, bool)> {
 
 enum Act {
     Template,
+    Migration,
+    AskPlan(String),
     Add(String),
     Delete(i64),
     Check(i64),
@@ -382,6 +386,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         );
         ui.add_space(4.0);
         rules_line(ui, kind);
+            ui.add_space(8.0);
+            ask_plan_row(ui, &mut app.milestones_view, &mut act);
             ui.add_space(12.0);
             if list.is_empty() {
                 empty(ui, kind, &mut act);
@@ -412,6 +418,18 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             for name in kind.template() {
                 let r = app.store.add_milestone(pid, name);
                 app.report(r);
+            }
+        }
+        Act::Migration => {
+            for name in ms::MIGRATION {
+                let r = app.store.add_milestone(pid, name);
+                app.report(r);
+            }
+        }
+        Act::AskPlan(goal) => {
+            if let Some(s) = target_session(app, pid) {
+                let actions = app.board(s).add_goal(&crate::plan::ask_prompt(goal.trim()));
+                app.apply(s, actions);
             }
         }
         Act::Add(name) => {
@@ -478,6 +496,31 @@ fn rules_line(ui: &mut egui::Ui, kind: Kind) {
     });
 }
 
+/// "Ask Claude for a plan": a large goal goes to Claude as a planning leg;
+/// its answer comes back as a draft to approve (see `plan`).
+fn ask_plan_row(ui: &mut egui::Ui, st: &mut ViewState, act: &mut Option<Act>) {
+    ui.horizontal(|ui| {
+        let field = ui.add(
+            egui::TextEdit::singleline(&mut st.big_goal)
+                .hint_text("A large goal, e.g. migrate the API from Express to Axum")
+                .desired_width(ui.available_width() - 170.0),
+        );
+        let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let ask = ui
+            .add_enabled(
+                !st.big_goal.trim().is_empty(),
+                egui::Button::new("Ask Claude for a plan"),
+            )
+            .on_hover_text(
+                "Claude splits it into milestones and legs; you approve before anything queues",
+            )
+            .clicked();
+        if (ask || enter) && !st.big_goal.trim().is_empty() {
+            *act = Some(Act::AskPlan(std::mem::take(&mut st.big_goal)));
+        }
+    });
+}
+
 fn empty(ui: &mut egui::Ui, kind: Kind, act: &mut Option<Act>) {
     theme::empty_state(
         ui,
@@ -488,6 +531,14 @@ fn empty(ui: &mut egui::Ui, kind: Kind, act: &mut Option<Act>) {
         ui.add_space(8.0);
         if ui.add(theme::primary_button("Use this path")).clicked() {
             *act = Some(Act::Template);
+        }
+        ui.add_space(6.0);
+        if ui
+            .button("Use the migration path")
+            .on_hover_text(ms::MIGRATION.join("  →  "))
+            .clicked()
+        {
+            *act = Some(Act::Migration);
         }
     });
 }

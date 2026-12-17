@@ -82,6 +82,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         theme::empty_state(ui, "No sessions yet. Create a project to start one.");
         return;
     }
+    let heat = heat(app);
     let mut open = None;
     egui::ScrollArea::vertical()
         .auto_shrink(false)
@@ -102,10 +103,101 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     }
                 });
             }
+            heat_ui(ui, &heat);
         });
     if let Some(id) = open {
         app.overview = false;
         app.open_session(ui.ctx(), id);
+    }
+}
+
+/// Files most edited in the last day, with how many legs touched each and
+/// by which sessions: where the work concentrates, and where it collides.
+struct Hot {
+    file: String,
+    legs: usize,
+    sessions: Vec<String>,
+}
+
+const HEAT_SECS: i64 = 24 * 3600;
+const HEAT_ROWS: usize = 12;
+
+fn heat(app: &mut App) -> Vec<Hot> {
+    let now = relay_core::engine::now_secs();
+    let mut out: Vec<Hot> = Vec::new();
+    for (id, name) in app.all_sessions() {
+        for g in app.board(id).goals() {
+            let recent =
+                g.finished_at.is_none_or(|t| now - t < HEAT_SECS) && g.started_at.is_some();
+            if !recent {
+                continue;
+            }
+            for f in &g.files {
+                let i = match out.iter().position(|h| &h.file == f) {
+                    Some(i) => i,
+                    None => {
+                        out.push(Hot {
+                            file: f.clone(),
+                            legs: 0,
+                            sessions: Vec::new(),
+                        });
+                        out.len() - 1
+                    }
+                };
+                out[i].legs += 1;
+                if !out[i].sessions.contains(&name) {
+                    out[i].sessions.push(name.clone());
+                }
+            }
+        }
+    }
+    out.sort_by_key(|h| std::cmp::Reverse((h.sessions.len(), h.legs)));
+    out.truncate(HEAT_ROWS);
+    out
+}
+
+fn heat_ui(ui: &mut egui::Ui, heat: &[Hot]) {
+    if heat.is_empty() {
+        return;
+    }
+    ui.add_space(14.0);
+    ui.label(
+        RichText::new("Files touched in the last day")
+            .font(theme::title(14.0))
+            .color(TEXT()),
+    );
+    let top = heat.iter().map(|h| h.legs).max().unwrap_or(1).max(1);
+    for h in heat {
+        ui.horizontal(|ui| {
+            // Bar length shows how many legs touched the file.
+            let w = 80.0 * h.legs as f32 / top as f32;
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(80.0, 10.0), egui::Sense::hover());
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(rect.min, egui::vec2(w.max(3.0), 10.0)),
+                2.0,
+                if h.sessions.len() > 1 {
+                    BATON()
+                } else {
+                    MUTED()
+                },
+            );
+            let name = std::path::Path::new(&h.file)
+                .file_name()
+                .map_or(h.file.clone(), |n| n.to_string_lossy().into_owned());
+            ui.label(RichText::new(name).monospace().color(TEXT()))
+                .on_hover_text(&h.file);
+            let who = if h.sessions.len() > 1 {
+                format!(
+                    "{} legs · {} sessions: {}",
+                    h.legs,
+                    h.sessions.len(),
+                    h.sessions.join(", ")
+                )
+            } else {
+                crate::board::legs(h.legs)
+            };
+            ui.label(RichText::new(who).small().color(TEXT_2()));
+        });
     }
 }
 
