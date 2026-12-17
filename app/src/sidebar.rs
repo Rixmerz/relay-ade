@@ -22,7 +22,8 @@ pub struct SidebarState {
     pub(crate) new_project: Option<NewProject>,
     /// The "Session settings" dialog: the session and its draft options.
     pub(crate) settings: Option<(i64, ClaudeOptions)>,
-    /// "Resume a conversation?": the session and the folder's past conversations.
+    /// "Earlier conversations": the picker of a folder's past conversations.
+    pub(crate) past: Option<crate::resume::Picker>,
     pub armed: Option<(Target, Instant)>,
     /// A project whose name is being edited in place, and the draft.
     pub(crate) renaming: Option<(i64, String)>,
@@ -185,6 +186,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         });
     });
     new_project_field(app, ui);
+    crate::resume::picker(app, ui);
     settings_dialog(app, ui);
     ui.add_space(4.0);
     let projects = app.store.projects().unwrap_or_default();
@@ -382,15 +384,10 @@ fn create_project(app: &mut App, ctx: &egui::Context, name: &str, dir: &std::pat
     let Some(route) = app.report(route) else {
         return;
     };
-    // A folder Claude already worked in lists those conversations to pick
-    // one up; only an untouched folder starts a fresh session right away.
-    if app.import_past(route, dir) > 0 {
-        return;
-    }
-    let uuid = uuid::Uuid::new_v4().to_string();
-    let session = app.store.add_session(route, "claude 1", Some(&uuid));
-    if let Some(sid) = app.report(session) {
-        app.open_session(ctx, sid);
+    // A folder Claude already worked in offers those conversations to pick
+    // from; only an untouched folder starts a fresh session right away.
+    if !app.offer_past(route, dir) {
+        app.new_claude_session(ctx, route);
     }
 }
 
@@ -435,7 +432,7 @@ fn project_row(app: &mut App, ui: &mut egui::Ui, projects: &[relay_store::Projec
                 {
                     let r = app.store.add_route(p.id, &dir.to_string_lossy());
                     if let Some(route) = app.report(r) {
-                        app.import_past(route, &dir);
+                        app.offer_past(route, &dir);
                     }
                 }
                 let mut ids: Vec<i64> = projects.iter().map(|x| x.id).collect();
@@ -559,12 +556,12 @@ fn route_row(app: &mut App, ui: &mut egui::Ui, r: &relay_store::Route) {
                     app.report(res);
                 }
                 if ui
-                    .button("Add earlier conversations")
+                    .button("Earlier conversations…")
                     .on_hover_text(
                         "Claude conversations saved for this folder, as sessions to resume",
                     )
                     .clicked()
-                    && app.import_past(r.id, std::path::Path::new(&r.path)) == 0
+                    && !app.offer_past(r.id, std::path::Path::new(&r.path))
                 {
                     app.error = Some("No other Claude conversations saved for this folder.".into());
                 }

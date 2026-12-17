@@ -848,7 +848,9 @@ fn reopen_relaunches_only_the_session_you_were_in() {
     store
         .set_setting(super::OPEN_SESSIONS, &format!("{a},{b}"))
         .unwrap();
-    store.set_setting(super::LAST_SESSION, &b.to_string()).unwrap();
+    store
+        .set_setting(super::LAST_SESSION, &b.to_string())
+        .unwrap();
     let ctx = egui::Context::default();
     let mut app = App::new(store);
     app.reopen(&ctx);
@@ -1478,5 +1480,59 @@ fn render_sidebar_status() {
     h.render()
         .expect("render")
         .save("../target/sidebar-status.png")
+        .unwrap();
+}
+
+fn picker_window(app: App) -> Harness<'static, App> {
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(700.0, 520.0))
+        .with_context_setup(crate::theme::install)
+        .build_ui_state(|ui, app: &mut App| crate::sidebar::show(app, ui), app);
+    h.run();
+    h
+}
+
+#[test]
+fn earlier_conversations_are_added_only_when_picked() {
+    let (mut app, sid) = app_with_goals(&[]);
+    let route = app.store.session(sid).unwrap().unwrap().route_id;
+    app.ui_state.past = Some(crate::resume::Picker::sample(route));
+    let mut h = picker_window(app);
+    let before = h.state().store.sessions(route).unwrap().len();
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert!(
+        h.state().ui_state.past.is_some(),
+        "Enter does not answer it"
+    );
+    h.get_by_label("Revsa IoT Gabriel Riquelme").click();
+    h.run();
+    h.get_by_label("Add conversation").click();
+    h.run();
+    let sessions = h.state().store.sessions(route).unwrap();
+    assert_eq!(sessions.len(), before + 1, "only the picked one");
+    let added = sessions.last().unwrap();
+    assert_eq!(added.claude_id.as_deref(), Some("u2"));
+    assert!(
+        !h.state().is_live(added.id),
+        "nothing launches until clicked"
+    );
+    assert!(h.state().ui_state.past.is_none());
+}
+
+/// Renders the earlier-conversations picker to `target/picker.png`.
+#[test]
+#[ignore = "renders with wgpu; run by hand"]
+fn render_picker() {
+    let (mut app, sid) = app_with_goals(&[]);
+    let route = app.store.session(sid).unwrap().unwrap().route_id;
+    app.ui_state.past = Some(crate::resume::Picker::sample(route));
+    let mut h = picker_window(app);
+    h.get_by_label("Entregas de evaluaciones INACAP Ñuñoa")
+        .click();
+    h.run();
+    h.render()
+        .expect("render")
+        .save("../target/picker.png")
         .unwrap();
 }

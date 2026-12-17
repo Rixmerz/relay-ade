@@ -109,9 +109,10 @@ milestones view lists them as not installed. Relay never changes either.
   failure adds one fix leg at the end of the queue (the failing output stays
   on the milestone); after 2 fixes it stops adding them and marks the milestone "Needs you". A
   check that cannot run (missing tool, 10 min timeout) marks it "Not checked".
-- **Earlier conversations**: a folder Claude already worked in brings its
-  conversations as sessions, named by Claude's title, ready to resume with a
-  click (also "Add earlier conversations" in the folder's ⋯ menu).
+- **Earlier conversations**: adding a folder Claude already worked in lists
+  its conversations by Claude's title; the ones you tick become sessions,
+  and none launches until you click it ("Earlier conversations…" in the
+  folder's ⋯ menu opens the list again).
 - **Split view**: a second terminal beside the first ("Open beside").
 - **Per-session settings**: model, permission mode and extra `claude` flags.
 - Legs move between sessions ("Move to session"); finished legs copy as
