@@ -153,9 +153,27 @@ fn row_more_button(ui: &mut egui::Ui, row_hovered: bool, add: impl FnOnce(&mut e
 }
 
 pub fn more_button(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    menu_button(ui, egui::PopupCloseBehavior::CloseOnClick, add);
+}
+
+/// A "⋯" menu of settings: it stays open while its toggles and buttons are
+/// used (checking for an update, then installing it), and closes on a click
+/// outside it or Escape.
+fn settings_button(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    menu_button(ui, egui::PopupCloseBehavior::CloseOnClickOutside, add);
+}
+
+fn menu_button(
+    ui: &mut egui::Ui,
+    close: egui::PopupCloseBehavior,
+    add: impl FnOnce(&mut egui::Ui),
+) {
     // Frameless until hovered, so rows show names rather than button boxes.
     let button = egui::Button::new(RichText::new("⋯").color(MUTED())).frame_when_inactive(false);
-    let (resp, _) = egui::containers::menu::MenuButton::from_button(button).ui(ui, add);
+    let config = egui::containers::menu::MenuConfig::new().close_behavior(close);
+    let (resp, _) = egui::containers::menu::MenuButton::from_button(button)
+        .config(config)
+        .ui(ui, add);
     resp.on_hover_text("Actions");
 }
 
@@ -170,7 +188,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let plus =
                 egui::Button::new(RichText::new("+").color(TEXT_2())).frame_when_inactive(false);
-            more_button(ui, |ui| {
+            settings_button(ui, |ui| {
                 let key = crate::REOPEN;
                 let mut on = app.store.setting(key).ok().flatten().as_deref() == Some("1");
                 let toggle =
