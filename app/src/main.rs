@@ -36,6 +36,8 @@ const OPEN_SESSIONS: &str = "open_sessions";
 pub(crate) const REOPEN: &str = "reopen_sessions";
 /// "light" or "dark".
 pub(crate) const THEME: &str = "theme";
+/// "off" when the user turned prompt stacking off; on by default.
+pub(crate) const STACKING: &str = "stacking";
 const HOOK_FLAG_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// What a session is doing, as the sidebar, tabs and top bar show it.
@@ -293,6 +295,38 @@ impl App {
             }
         }
         out
+    }
+
+    /// Whether prompts typed while Claude works go to the queue (default on).
+    pub(crate) fn stacking_on(&self) -> bool {
+        self.store.setting(STACKING).ok().flatten().as_deref() != Some("off")
+    }
+
+    /// Turns stacking on or off for every session, running ones included.
+    pub(crate) fn set_stacking(&mut self, on: bool) {
+        let r = self
+            .store
+            .set_setting(STACKING, if on { "on" } else { "off" });
+        self.report(r);
+        self.sync_stacking();
+    }
+
+    /// Mirrors the setting as the flag file the hook reads. The runtime
+    /// folder is emptied on reboot, so this runs at every start too.
+    pub(crate) fn sync_stacking(&mut self) {
+        let flag = session::runtime_dir().join(hook::STACKING_OFF);
+        let r = if self.stacking_on() {
+            std::fs::remove_file(&flag).or_else(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => Ok(()),
+                _ => Err(e),
+            })
+        } else {
+            std::fs::create_dir_all(session::runtime_dir())
+                .and_then(|()| std::fs::write(&flag, b""))
+        };
+        if let Err(e) = r {
+            self.error = Some(format!("Cannot switch stacking: {e}"));
+        }
     }
 
     pub(crate) fn state(&mut self, session_id: i64) -> SessionState {
@@ -1387,6 +1421,7 @@ fn main() -> eframe::Result {
             app.control = control::serve(cc.egui_ctx.clone());
             app.wl_dropped = wayland_drop(cc);
             app.egui_ctx = Some(cc.egui_ctx.clone());
+            app.sync_stacking();
             app.reopen(&cc.egui_ctx);
             if !matches!(app.store.setting(intro::SEEN), Ok(Some(_))) {
                 intro::open(&mut app);

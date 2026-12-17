@@ -160,6 +160,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     let r = app.store.set_setting(key, if on { "1" } else { "0" });
                     app.report(r);
                 }
+                let mut stacking = app.stacking_on();
+                let toggle = theme::with_marks(ui, |ui| {
+                    ui.checkbox(&mut stacking, "Stack prompts typed while Claude works")
+                })
+                .on_hover_text(
+                    "On: what you type in Claude's prompt during a turn joins the queue. \
+                     Off: it reaches Claude as typed. Applies to every session at once.",
+                );
+                if toggle.changed() {
+                    app.set_stacking(stacking);
+                }
                 let mut light = theme::is_light();
                 if theme::with_marks(ui, |ui| ui.checkbox(&mut light, "Light theme")).changed() {
                     theme::set_light(ui.ctx(), light);

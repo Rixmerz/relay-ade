@@ -72,7 +72,9 @@ milestones view lists them as not installed. Relay never changes either.
   anything typed while Claude is busy, or any line starting with `>>`, into
   Relay's queue. Slash commands always pass. Stacking turns *Auto-pass* on.
   A pasted list (`- item`, `1. item`) stacks one leg per item; prose stays
-  one leg.
+  one leg. It is on in every session Relay opens, with nothing to set up;
+  "Stack prompts typed while Claude works" in the ⋯ menu beside Projects
+  turns it off for all sessions at once, running ones included.
 - **The relay track** per session: numbered legs, running → next → queued →
   finished. Drag to reorder, double-click to edit, *Pass now* to run a leg at
   once, *Run again* on a finished one, two-step delete. Finished legs show how

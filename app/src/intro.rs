@@ -1,6 +1,6 @@
 //! "Welcome to Relay": a short introduction in steps (what it does, why it
-//! works, how to stack) that ends on the stacking hook's setup, with one
-//! button to add it to Claude's global settings and one to take it out.
+//! works, how to stack) that ends saying stacking is already on and where to
+//! turn it off.
 
 use std::path::PathBuf;
 
@@ -45,6 +45,8 @@ pub fn is_installed(settings: &Value) -> bool {
 }
 
 /// Adds Relay's entry to each event, leaving every other hook as it was.
+/// Relay no longer installs it; the tests use it to build older settings.
+#[cfg(test)]
 pub fn install(settings: &mut Value) {
     if !settings.is_object() {
         *settings = json!({});
@@ -244,51 +246,35 @@ fn setup(
     change: &mut Option<fn(&mut Value)>,
 ) {
     ui.label(
-        RichText::new("The stacking hook")
+        RichText::new("Stacking is already on")
             .font(theme::title(17.0))
             .color(TEXT()),
     );
     ui.add_space(8.0);
-    ui.label(
-        RichText::new(
-            "Sessions Relay starts already load it. Add it to Claude's global settings so it also works when you run `claude` yourself inside a Relay terminal. Outside Relay it does nothing.",
-        )
-        .color(TEXT()),
-    );
-    ui.add_space(10.0);
-    let (dot, status) = if installed {
-        (theme::DONE(), "Installed in ~/.claude/settings.json")
-    } else {
-        (MUTED(), "Not in the global settings")
-    };
-    theme::status_pill(ui, status, dot);
-    ui.add_space(10.0);
-    ui.horizontal(|ui| {
-        if ui
-            .add_enabled(!installed, egui::Button::new("Add to Claude"))
-            .clicked()
-        {
-            *change = Some(install);
-        }
-        if ui
-            .add_enabled(installed, egui::Button::new("Remove from Claude"))
-            .clicked()
-        {
+    for l in [
+        "Every session you open in Relay comes with the stacking hook. There is nothing to set up.",
+        "To turn it off, untick \"Stack prompts typed while Claude works\" in the ⋯ menu beside Projects.",
+    ] {
+        ui.label(RichText::new(format!("•  {l}")).color(TEXT()));
+        ui.add_space(2.0);
+    }
+    // Earlier versions offered to copy the hook into Claude's global
+    // settings; whoever did keeps a way to take it out.
+    if installed {
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new("An older copy of the hook is in ~/.claude/settings.json; Relay no longer needs it.")
+                .small()
+                .color(TEXT_2()),
+        );
+        if ui.button("Remove it from Claude's settings").clicked() {
             *change = Some(remove);
         }
-    });
+    }
     if let Some(n) = note {
         ui.add_space(6.0);
-        ui.label(RichText::new(n).small().color(TEXT_2()));
+        ui.label(RichText::new(n).small().color(MUTED()));
     }
-    ui.add_space(4.0);
-    ui.label(
-        RichText::new(
-            "Your other hooks stay as they are; a backup is kept as settings.json.relay-backup.",
-        )
-        .small()
-        .color(MUTED()),
-    );
 }
 
 #[cfg(test)]

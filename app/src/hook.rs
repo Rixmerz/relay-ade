@@ -136,6 +136,18 @@ fn is_machine(prompt: &str) -> bool {
     tagged || goal_echo || (first.contains("plugin sent a message") && first.starts_with("The "))
 }
 
+/// Present in Relay's runtime folder while the user has turned stacking off:
+/// prompts then reach Claude as typed. "Needs you" notices keep working.
+pub const STACKING_OFF: &str = "stacking-off";
+
+/// Whether stacking is off for the inbox's Relay. Read on every prompt, so
+/// the switch applies to sessions already running.
+fn stacking_off(inbox: &str) -> bool {
+    std::path::Path::new(inbox)
+        .parent()
+        .is_some_and(|dir| dir.join(STACKING_OFF).exists())
+}
+
 /// Outside relay (no inbox) the hook lets every prompt through untouched.
 pub fn run() -> i32 {
     let Ok(inbox) = std::env::var(INBOX_ENV) else {
@@ -152,6 +164,9 @@ pub fn run() -> i32 {
         {
             eprintln!("relay hook: cannot write {inbox}: {e}");
         }
+        return 0;
+    }
+    if stacking_off(&inbox) {
         return 0;
     }
     let prompt = payload["prompt"].as_str().unwrap_or_default().to_string();
@@ -186,6 +201,18 @@ pub fn run() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_off_switch_sits_beside_the_inbox() {
+        let dir = std::env::temp_dir().join(format!("relay-off-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let inbox = dir.join("inbox-1");
+        let inbox = inbox.to_str().unwrap();
+        assert!(!stacking_off(inbox));
+        std::fs::write(dir.join(STACKING_OFF), b"").unwrap();
+        assert!(stacking_off(inbox));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn relay_own_plain_prompt_is_recognised_once() {
