@@ -242,7 +242,8 @@ impl Terminal {
         }
         self.hover_link = None;
         if resp.hovered() {
-            self.handle_scroll(ui, cell.y);
+            let cell_at = resp.hover_pos().map(|p| self.point_at(p, rect, cell).0);
+            self.handle_scroll(ui, cell.y, cell_at);
             let dragging = ui.input(|i| i.pointer.any_down());
             self.hover_link = resp
                 .hover_pos()
@@ -531,7 +532,8 @@ impl Terminal {
         }
     }
 
-    fn handle_scroll(&mut self, ui: &egui::Ui, cell_h: f32) {
+    /// `at` is the cell under the pointer, for programs that read the mouse.
+    fn handle_scroll(&mut self, ui: &egui::Ui, cell_h: f32, at: Option<Point>) {
         let dy = ui.input(|i| i.smooth_scroll_delta.y);
         self.scroll_acc += dy / cell_h;
         let whole = self.scroll_acc.trunc();
@@ -541,7 +543,14 @@ impl Terminal {
             return;
         }
         let mode = *self.term.lock().mode();
-        if mode.contains(TermMode::ALT_SCREEN) {
+        if mode.intersects(TermMode::MOUSE_MODE) {
+            // A program that asked for the mouse (Claude Code's fullscreen
+            // view, vim, htop) scrolls itself: send it wheel events, never
+            // arrow keys, which Claude reads as prompt history.
+            let at = at.unwrap_or_default();
+            let wheel = wheel_report(lines, at, mode.contains(TermMode::SGR_MOUSE));
+            self.write(wheel.repeat(lines.unsigned_abs() as usize));
+        } else if mode.contains(TermMode::ALT_SCREEN) {
             let seq = if lines > 0 { "\x1b[A" } else { "\x1b[B" };
             self.write(seq.repeat(lines.unsigned_abs() as usize));
         } else {
@@ -1030,6 +1039,21 @@ fn link_target(
     };
     full.exists()
         .then(|| (full.to_string_lossy().into_owned(), cols))
+}
+
+/// One mouse-wheel notch as the terminal reports it: up for positive
+/// `lines`, at the 1-based cell of `at`; SGR form when the program asked for
+/// it, the legacy byte form otherwise.
+fn wheel_report(lines: i32, at: Point, sgr: bool) -> String {
+    let button = if lines > 0 { 64 } else { 65 };
+    let col = at.column.0 + 1;
+    let row = (at.line.0.max(0) as usize) + 1;
+    if sgr {
+        format!("\x1b[<{button};{col};{row}M")
+    } else {
+        let byte = |n: usize| char::from(u8::try_from(32 + n.min(223)).unwrap_or(255));
+        format!("\x1b[M{}{}{}", byte(button), byte(col), byte(row))
+    }
 }
 
 /// Writes to a PTY from any thread.
