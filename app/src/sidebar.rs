@@ -143,9 +143,11 @@ pub fn is_armed(armed: &Option<(Target, Instant)>, target: Target) -> bool {
 
 /// A row's "⋯" that shows only while the pointer is on the row (or a menu
 /// is open), so a list of projects and folders is not a column of dots.
-fn row_more_button(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+/// `row_hovered` must come from the whole row's Ui: the right-aligned Ui this
+/// draws in is empty while the button is hidden, so it never holds the pointer.
+fn row_more_button(ui: &mut egui::Ui, row_hovered: bool, add: impl FnOnce(&mut egui::Ui)) {
     let menu_open = egui::Popup::is_any_open(ui.ctx());
-    if ui.ui_contains_pointer() || menu_open {
+    if row_hovered || menu_open {
         more_button(ui, add);
     }
 }
@@ -484,6 +486,7 @@ fn project_row(app: &mut App, ui: &mut egui::Ui, projects: &[relay_store::Projec
         if name.double_clicked() {
             app.ui_state.renaming = Some((p.id, p.name.clone()));
         }
+        let hovered = ui.ui_contains_pointer();
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if confirm_delete(ui, &mut app.ui_state.armed, target) {
                 for sid in session_ids_of_project(app, p.id) {
@@ -496,7 +499,7 @@ fn project_row(app: &mut App, ui: &mut egui::Ui, projects: &[relay_store::Projec
             if is_armed(&app.ui_state.armed, target) {
                 return;
             }
-            row_more_button(ui, |ui| {
+            row_more_button(ui, hovered, |ui| {
                 if let Some(r) = &single {
                     folder_items(app, ui, r);
                     ui.separator();
@@ -686,6 +689,7 @@ fn route_row(app: &mut App, ui: &mut egui::Ui, r: &relay_store::Route) {
         ui.add_space(4.0);
         ui.label(RichText::new(name).monospace().color(TEXT_2()))
             .on_hover_text(&r.path);
+        let hovered = ui.ui_contains_pointer();
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if confirm_delete(ui, &mut app.ui_state.armed, target) {
                 for s in app.store.sessions(r.id).unwrap_or_default() {
@@ -698,7 +702,7 @@ fn route_row(app: &mut App, ui: &mut egui::Ui, r: &relay_store::Route) {
             if is_armed(&app.ui_state.armed, target) {
                 return;
             }
-            row_more_button(ui, |ui| {
+            row_more_button(ui, hovered, |ui| {
                 folder_items(app, ui, r);
                 ui.separator();
                 if ui
