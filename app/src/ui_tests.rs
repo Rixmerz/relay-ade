@@ -1776,3 +1776,17 @@ fn undoing_a_leg_resets_its_folder_and_queues_it_again() {
     assert_eq!(queued, 1, "the leg is queued again");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_notify_toggle_is_saved() {
+    let (store, _) = busy_day();
+    let app = App::new(store);
+    let mut h = big_window(app);
+    assert!(!h.state().notify_needs_only());
+    // The Projects header's "⋯" is the first one in the sidebar.
+    h.get_all_by_label("⋯").next().unwrap().click();
+    h.run();
+    h.get_by_label("Notify only when Claude needs you").click();
+    h.run();
+    assert!(h.state().notify_needs_only());
+}
