@@ -202,9 +202,10 @@ fn add_project(app: &mut App, c: &Value) -> Answer {
     let dir = str_arg(c, "dir")?;
     let p = app.store.add_project(name).map_err(|e| e.to_string())?;
     let r = app.store.add_route(p, dir).map_err(|e| e.to_string())?;
-    // Same as the New project form: earlier conversations, else a fresh one.
-    let imported = app.import_past(r, std::path::Path::new(dir));
-    if imported == 0 {
+    // Same as the New project form: offer earlier conversations, else a
+    // fresh session.
+    let offered = app.offer_past(r, std::path::Path::new(dir));
+    if !offered {
         app.store
             .add_session(r, "claude 1", Some(&uuid::Uuid::new_v4().to_string()))
             .map_err(|e| e.to_string())?;
@@ -216,7 +217,7 @@ fn add_project(app: &mut App, c: &Value) -> Answer {
         .into_iter()
         .map(|s| json!({"id": s.id, "name": s.name, "claude_id": s.claude_id}))
         .collect();
-    Ok(json!({"project": p, "route": r, "imported": imported, "sessions": sessions}))
+    Ok(json!({"project": p, "route": r, "offered": app.offered_past(), "sessions": sessions}))
 }
 
 fn card(app: &mut App, c: &Value) -> Answer {
