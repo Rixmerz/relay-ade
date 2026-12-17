@@ -166,6 +166,11 @@ milestones view lists them as not installed. Relay never changes either.
   on 127.0.0.1 only (port 8765, or the next free one) and needs its secret
   link ("Copy the phone link"); reach it through a tunnel such as Tailscale
   or SSH. Turning it off stops it at once.
+- **Updates** (Projects ⋯): Relay checks GitHub for a newer release once a
+  day (or on "Check for updates") and shows "Update to vX" in the top bar.
+  On Linux it swaps its own binary in place; on macOS it downloads the dmg
+  to Downloads and opens it. It never restarts itself: the new version runs
+  the next time you start Relay.
 - The sidebar gets a filter once it holds six sessions (Ctrl+Shift+K shows
   and focuses it at any size); finished legs past
   the latest three fold under "N earlier".
