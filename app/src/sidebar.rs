@@ -29,6 +29,10 @@ pub struct SidebarState {
     pub(crate) renaming: Option<(i64, String)>,
     /// Text typed in the sidebar's filter; empty shows everything.
     pub(crate) filter: String,
+    /// Ctrl+Shift+K asked for the filter: show it and focus it.
+    pub(crate) focus_filter: bool,
+    /// The filter stays shown while it has focus, at any sidebar size.
+    filter_open: bool,
 }
 
 /// The filter field appears once the sidebar holds this many sessions.
@@ -569,14 +573,23 @@ fn rename_field(app: &mut App, ui: &mut egui::Ui, project_id: i64) -> bool {
 /// Ctrl+Shift+P searches the same sessions from anywhere.
 fn filter_field(app: &mut App, ui: &mut egui::Ui) {
     let total = app.all_sessions().len();
-    if total < FILTER_FROM && app.ui_state.filter.is_empty() {
+    let asked = app.ui_state.focus_filter;
+    let small = total < FILTER_FROM && app.ui_state.filter.is_empty();
+    if small && !asked && !app.ui_state.filter_open {
         return;
     }
-    ui.add(
+    let field = ui.add(
         egui::TextEdit::singleline(&mut app.ui_state.filter)
-            .hint_text("Filter projects and sessions")
+            .hint_text("Filter projects and sessions (Ctrl+Shift+K)")
             .desired_width(f32::INFINITY),
     );
+    if asked {
+        field.request_focus();
+        app.ui_state.focus_filter = false;
+        app.ui_state.filter_open = true;
+    } else if !field.has_focus() {
+        app.ui_state.filter_open = false;
+    }
     ui.add_space(4.0);
 }
 

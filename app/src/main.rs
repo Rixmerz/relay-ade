@@ -991,7 +991,11 @@ impl App {
         if ui.input_mut(|i| i.consume_key(cmd_shift, egui::Key::G)) {
             self.hide_board = !self.hide_board;
         }
-        // Ctrl+K would take the terminal's "delete to end of line".
+        // Ctrl+K alone is the terminal's "delete to end of line".
+        if ui.input_mut(|i| i.consume_key(cmd_shift, egui::Key::K)) {
+            self.hide_sidebar = false;
+            self.ui_state.focus_filter = true;
+        }
         if ui.input_mut(|i| i.consume_key(cmd_shift, egui::Key::P)) {
             palette::open(self);
         }

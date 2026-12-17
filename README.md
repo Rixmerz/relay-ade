@@ -163,7 +163,8 @@ milestones view lists them as not installed. Relay never changes either.
   on 127.0.0.1 only (port 8765, or the next free one) and needs its secret
   link ("Copy the phone link"); reach it through a tunnel such as Tailscale
   or SSH. Turning it off stops it at once.
-- The sidebar gets a filter once it holds six sessions; finished legs past
+- The sidebar gets a filter once it holds six sessions (Ctrl+Shift+K shows
+  and focuses it at any size); finished legs past
   the latest three fold under "N earlier".
 
 ## Keys
@@ -172,6 +173,7 @@ milestones view lists them as not installed. Relay never changes either.
 |---|---|
 | Ctrl+1 … Ctrl+9 | Switch between running sessions |
 | Ctrl+Shift+P | Command palette |
+| Ctrl+Shift+K | Filter projects and sessions in the sidebar |
 | Ctrl+Shift+O | All sessions overview |
 | Ctrl+Shift+M | Milestones of the current project |
 | Ctrl+Shift+Enter | Pass the next leg now |
