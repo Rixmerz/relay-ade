@@ -185,7 +185,15 @@ pub struct Engine {
     /// (id, text, turn ends since). Each is done only once Claude takes its
     /// prompt, which can come after the turn it was typed into ends.
     along: Vec<(i64, String, u8)>,
+    /// The running leg's `/goal` was typed but Claude has not shown it yet,
+    /// and how many times it was typed again. Keys typed while Claude
+    /// compacts its context are lost: the leg then waited for a verdict on a
+    /// goal Claude never had, and the queue stopped.
+    unconfirmed: Option<u8>,
 }
+
+/// Times a lost `/goal` is typed again before Relay stops trying.
+const GOAL_RESENDS: u8 = 2;
 
 #[derive(Debug, Clone, Default)]
 struct PlainLeg {
@@ -518,6 +526,7 @@ impl Engine {
             return Action::Send(text);
         }
         self.plain = None;
+        self.unconfirmed = Some(0);
         Action::Send(format!("/goal {text}{GOAL_PROOF}"))
     }
 
@@ -621,7 +630,10 @@ impl Engine {
                 condition,
                 reason,
             } => self.goal_met(&condition, reason),
-            E::GoalStatus { reason, .. } => {
+            E::GoalStatus {
+                reason, condition, ..
+            } => {
+                self.goal_seen(&condition);
                 if self.doing_index().is_some() {
                     self.pending_reason = reason;
                 }
@@ -653,10 +665,43 @@ impl Engine {
                 self.busy = false;
                 self.running_tools.clear();
                 self.activity = None;
+                if let Some(again) = self.resend_lost_goal(&end) {
+                    return again;
+                }
                 return self.pump();
             }
         }
         Vec::new()
+    }
+
+    /// Claude showed a goal; if it is the running leg's, its `/goal` arrived.
+    fn goal_seen(&mut self, condition: &str) {
+        if self
+            .doing_index()
+            .is_some_and(|d| self.goals[d].text.trim() == as_typed(condition))
+        {
+            self.unconfirmed = None;
+        }
+    }
+
+    /// A turn ended and the running leg's `/goal` never showed up: type it
+    /// again, a bounded number of times.
+    fn resend_lost_goal(&mut self, end: &TranscriptEvent) -> Option<Vec<Action>> {
+        // An interrupt is the user stopping Claude: typing the goal again
+        // would undo that.
+        if !matches!(end, TranscriptEvent::TurnEnd) {
+            return None;
+        }
+        let d = self.doing_index()?;
+        let tries = self.unconfirmed?;
+        if tries >= GOAL_RESENDS {
+            self.unconfirmed = None;
+            return None;
+        }
+        self.unconfirmed = Some(tries + 1);
+        self.busy = true;
+        let text = &self.goals[d].text;
+        Some(vec![Action::Send(format!("/goal {text}{GOAL_PROOF}"))])
     }
 
     /// Marks a passed leg done once the transcript shows Claude Code has it.
@@ -682,6 +727,7 @@ impl Engine {
     }
 
     fn goal_met(&mut self, condition: &str, reason: Option<String>) {
+        self.goal_seen(condition);
         let Some(d) = self.doing_index() else { return };
         // Only a goal relay sent may move the board; correlate by its text.
         if self.goals[d].text.trim() != as_typed(condition) {
@@ -710,6 +756,7 @@ impl Engine {
             .doing_index()
             .is_some_and(|d| words(&self.goals[d].text) == text)
         {
+            self.unconfirmed = None;
             return;
         }
         self.requeue_doing();
@@ -945,6 +992,7 @@ mod tests {
     #[test]
     fn turn_end_without_met_does_not_advance() {
         let mut e = running(&["a", "b"]);
+        e.on_event(E::UserPrompt(sent("a")));
         assert!(e.on_event(E::TurnEnd).is_empty());
         assert_eq!(e.goals()[1].status, GoalStatus::Queued);
     }
@@ -1033,6 +1081,38 @@ mod tests {
         e.on_event(E::UserPrompt("b".into()));
         assert_eq!(e.on_event(E::TurnEnd), Vec::new());
         assert_eq!((done(&e), e.goals().len()), (1, 2));
+    }
+
+    #[test]
+    fn a_goal_lost_during_a_compaction_is_typed_again() {
+        let mut e = running(&["a", "b"]);
+        e.on_event(met("a"));
+        assert_eq!(e.on_event(E::TurnEnd), vec![Action::Send(sent("b"))]);
+        // The keys land while Claude compacts: no "Goal set", only the turn
+        // hk starts afterwards, which ends with no verdict.
+        e.on_event(E::UserPrompt("[hk] continue the work".into()));
+        assert_eq!(
+            e.on_event(E::TurnEnd),
+            vec![Action::Send(sent("b"))],
+            "typed again"
+        );
+        // This time it arrives; later turn ends wait for the verdict.
+        e.on_event(E::UserPrompt(sent("b")));
+        e.on_event(E::GoalStatus {
+            met: false,
+            condition: sent("b").trim_start_matches("/goal ").into(),
+            reason: None,
+        });
+        assert_eq!(e.on_event(E::TurnEnd), Vec::new());
+    }
+
+    #[test]
+    fn a_goal_that_never_arrives_is_typed_again_only_twice() {
+        let mut e = running(&["a"]);
+        e.on_event(E::UserPrompt("unrelated".into()));
+        assert_eq!(e.on_event(E::TurnEnd), vec![Action::Send(sent("a"))]);
+        assert_eq!(e.on_event(E::TurnEnd), vec![Action::Send(sent("a"))]);
+        assert_eq!(e.on_event(E::TurnEnd), Vec::new());
     }
 
     #[test]
