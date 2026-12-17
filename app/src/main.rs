@@ -772,7 +772,7 @@ impl App {
         }
         // Claude took the prompt Relay typed: pressing Enter on it again
         // would submit whatever sits in the box as a second prompt.
-        if let E::UserPrompt(p) = &ev
+        if let E::UserPrompt(p) | E::PromptQueued(p) = &ev
             && self
                 .unsent
                 .get(&session_id)

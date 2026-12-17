@@ -89,6 +89,7 @@ pub fn sent_marker(inbox: &std::path::Path) -> std::path::PathBuf {
 /// Whether `prompt` is the one Relay marked; the mark is used once.
 fn sent_by_relay(inbox: &std::path::Path, prompt: &str) -> bool {
     let marker = sent_marker(inbox);
+    let prompt = relay_core::transcript::without_paste_tags(prompt);
     let ours = std::fs::read_to_string(&marker).is_ok_and(|t| t.trim() == prompt.trim());
     if ours {
         let _ = std::fs::remove_file(marker);
@@ -237,6 +238,10 @@ mod tests {
             !sent_by_relay(&inbox, "fix the footer"),
             "the mark is used once"
         );
+        // Claude Code hands the hook a long paste wrapped in a tag.
+        std::fs::write(sent_marker(&inbox), "line 1\nline 2").unwrap();
+        let wrapped = "<pasted_content id=\"85d7\">\nline 1\nline 2\n</pasted_content id=\"85d7\">";
+        assert!(sent_by_relay(&inbox, wrapped));
     }
 
     #[test]
