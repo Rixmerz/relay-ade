@@ -46,10 +46,21 @@ pub const INBOX_ENV: &str = "RELAY_INBOX";
 
 /// Writes the relay plugin bundled in the binary to the data dir and returns
 /// its folder, so every session loads it with `--plugin-dir` and no install.
-pub fn bundled_plugin() -> std::io::Result<std::path::PathBuf> {
-    let root = dirs::data_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("relay/plugin/relay");
+/// Without `hooks`, the copy carries only the skill and the commands: for a
+/// machine whose global settings already run the hook, which would otherwise
+/// fire twice and stack every prompt twice.
+pub fn bundled_plugin(hooks: bool) -> std::io::Result<std::path::PathBuf> {
+    let base = dirs::data_dir().unwrap_or_else(std::env::temp_dir);
+    bundled_plugin_in(&base, hooks)
+}
+
+fn bundled_plugin_in(base: &std::path::Path, hooks: bool) -> std::io::Result<std::path::PathBuf> {
+    // The folder stays named `relay`: Claude Code names the plugin after it.
+    let root = base.join(if hooks {
+        "relay/plugin/relay"
+    } else {
+        "relay/plugin-no-hook/relay"
+    });
     let files: [(&str, &str); 4] = [
         (
             ".claude-plugin/plugin.json",
@@ -69,6 +80,9 @@ pub fn bundled_plugin() -> std::io::Result<std::path::PathBuf> {
         ),
     ];
     for (rel, body) in files {
+        if !hooks && rel.starts_with("hooks/") {
+            continue;
+        }
         let path = root.join(rel);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -224,6 +238,25 @@ mod tests {
         std::fs::write(dir.join(STACKING_OFF), b"").unwrap();
         assert!(stacking_off(inbox));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn without_the_hook_the_plugin_still_brings_the_skill_and_commands() {
+        let base = std::env::temp_dir().join(format!("relay-plug-{}", std::process::id()));
+        let full = bundled_plugin_in(&base, true).unwrap();
+        let bare = bundled_plugin_in(&base, false).unwrap();
+        assert_ne!(full, bare);
+        assert_eq!(bare.file_name(), full.file_name(), "both load as `relay`");
+        for rel in [
+            "skills/goal-stacking/SKILL.md",
+            "commands/plan.md",
+            ".claude-plugin/plugin.json",
+        ] {
+            assert!(full.join(rel).exists() && bare.join(rel).exists(), "{rel}");
+        }
+        assert!(full.join("hooks/hooks.json").exists());
+        assert!(!bare.join("hooks").exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -503,14 +503,12 @@ impl App {
             };
             let mut args = vec![flag.to_string(), uuid.clone()];
             args.extend(sidebar::ClaudeOptions::load(&self.store, session_id).args());
-            // With the hook in the global settings, loading the plugin too
-            // would run it twice and stack every prompt twice.
-            let global = intro::installed_globally();
-            match hook::bundled_plugin().map(|d| (d, global)) {
-                Ok((_, true)) => {}
-                Ok((dir, false)) => {
-                    args.extend(["--plugin-dir".into(), dir.to_string_lossy().into_owned()])
-                }
+            // With the hook in the global settings, the plugin comes without
+            // its own copy, or every prompt would stack twice. The skill and
+            // /relay:plan still load.
+            let hooks = !intro::installed_globally();
+            match hook::bundled_plugin(hooks) {
+                Ok(dir) => args.extend(["--plugin-dir".into(), dir.to_string_lossy().into_owned()]),
                 Err(e) => log::warn!("relay plugin not loaded, `>>` will not stack: {e}"),
             }
             ("claude".to_string(), args)
