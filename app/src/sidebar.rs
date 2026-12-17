@@ -154,7 +154,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 let mut on = app.store.setting(key).ok().flatten().as_deref() == Some("1");
                 let toggle =
                     theme::with_marks(ui, |ui| ui.checkbox(&mut on, "Reopen sessions on start"))
-                        .on_hover_text("Relaunch the sessions that were running when Relay closed");
+                        .on_hover_text("Relaunch the session you were in when Relay closed; the others wait for a click");
                 if toggle.changed() {
                     let r = app.store.set_setting(key, if on { "1" } else { "0" });
                     app.report(r);

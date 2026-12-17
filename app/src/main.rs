@@ -463,27 +463,24 @@ impl App {
         self.report(r);
     }
 
-    /// With the setting on, relaunches the sessions running at last exit and
-    /// shows the last selected one. Off (the default), nothing launches.
+    /// With the setting on, relaunches the session you were in when Relay
+    /// closed, if it was running then. Only that one: launching every
+    /// session that ran left the user no say in which to open, and each one
+    /// starts a Claude. The others wait in the sidebar for a click.
     fn reopen(&mut self, ctx: &egui::Context) {
         let on = self.store.setting(REOPEN).ok().flatten().as_deref() == Some("1");
         if !on {
             return;
         }
-        let last = self.selected;
-        let ids = self
+        let was_open = self
             .store
             .setting(OPEN_SESSIONS)
             .ok()
             .flatten()
             .unwrap_or_default();
-        for id in ids.split(',').filter_map(|v| v.parse::<i64>().ok()) {
-            if matches!(self.store.session(id), Ok(Some(_))) {
-                self.open_session(ctx, id);
-            }
-        }
-        if let Some(id) = last.filter(|id| self.is_live(*id)) {
-            self.selected = Some(id);
+        let running: Vec<i64> = was_open.split(',').filter_map(|v| v.parse().ok()).collect();
+        if let Some(id) = self.selected.filter(|id| running.contains(id)) {
+            self.open_session(ctx, id);
         }
     }
 
