@@ -1169,8 +1169,10 @@ fn done_card(ui: &mut egui::Ui, g: &Goal, action: &mut Option<CardAction>) {
     ui.horizontal(|ui| {
         ui.label(RichText::new("✔").color(DONE()));
         ui.vertical(|ui| {
+            // "⋯" first, then the title wraps in the width left: a long
+            // title laid out on one line would widen the whole panel, and
+            // egui then draws the terminal over it.
             ui.horizontal(|ui| {
-                ui.label(RichText::new(&g.text).color(TEXT_2()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                     more_button(ui, |ui| {
                         if ui
@@ -1187,6 +1189,9 @@ fn done_card(ui: &mut egui::Ui, g: &Goal, action: &mut Option<CardAction>) {
                         {
                             *action = Some(CardAction::Delete(g.id));
                         }
+                    });
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                        ui.add(egui::Label::new(RichText::new(&g.text).color(TEXT_2())).wrap());
                     });
                 });
             });
