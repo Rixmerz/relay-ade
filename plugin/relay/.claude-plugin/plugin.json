@@ -1,0 +1,5 @@
+{
+  "name": "relay",
+  "version": "0.3.0",
+  "description": "Relay ADE: goal stacking (work through queued goals one /goal at a time, closing each with a summary for its card) and /relay:plan to propose a milestone plan for a large goal."
+}
