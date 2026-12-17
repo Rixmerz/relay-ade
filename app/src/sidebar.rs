@@ -132,6 +132,15 @@ pub fn is_armed(armed: &Option<(Target, Instant)>, target: Target) -> bool {
     armed.is_some_and(|(t, at)| t == target && at.elapsed() <= CONFIRM_WINDOW)
 }
 
+/// A row's "⋯" that shows only while the pointer is on the row (or a menu
+/// is open), so a list of projects and folders is not a column of dots.
+fn row_more_button(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let menu_open = egui::Popup::is_any_open(ui.ctx());
+    if ui.ui_contains_pointer() || menu_open {
+        more_button(ui, add);
+    }
+}
+
 pub fn more_button(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     // Frameless until hovered, so rows show names rather than button boxes.
     let button = egui::Button::new(RichText::new("⋯").color(MUTED())).frame_when_inactive(false);
@@ -203,7 +212,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .auto_shrink(false)
         .show(ui, |ui| {
             for i in 0..projects.len() {
-                ui.add_space(8.0);
+                // Projects part by a rule and space, not by boxes or color.
+                if i > 0 {
+                    ui.add_space(6.0);
+                    ui.separator();
+                }
+                ui.add_space(6.0);
                 project_row(app, ui, &projects, i);
                 routes(app, ui, projects[i].id);
             }
@@ -394,6 +408,8 @@ fn create_project(app: &mut App, ctx: &egui::Context, name: &str, dir: &std::pat
 fn project_row(app: &mut App, ui: &mut egui::Ui, projects: &[relay_store::Project], i: usize) {
     let p = &projects[i];
     let target = Target::Project(p.id);
+    let routes = app.store.routes(p.id).unwrap_or_default();
+    let single = (routes.len() == 1).then(|| routes[0].clone());
     ui.horizontal(|ui| {
         if rename_field(app, ui, p.id) {
             return;
@@ -402,12 +418,15 @@ fn project_row(app: &mut App, ui: &mut egui::Ui, projects: &[relay_store::Projec
             .add(
                 egui::Label::new(
                     RichText::new(&p.name)
-                        .font(theme::title(13.0))
-                        .color(TEXT_2()),
+                        .font(theme::title(14.0))
+                        .color(TEXT()),
                 )
                 .sense(egui::Sense::click()),
             )
-            .on_hover_text("Double-click to rename");
+            .on_hover_text(match &single {
+                Some(r) => format!("{}\nDouble-click to rename", r.path),
+                None => "Double-click to rename".to_string(),
+            });
         if name.double_clicked() {
             app.ui_state.renaming = Some((p.id, p.name.clone()));
         }
@@ -423,7 +442,11 @@ fn project_row(app: &mut App, ui: &mut egui::Ui, projects: &[relay_store::Projec
             if is_armed(&app.ui_state.armed, target) {
                 return;
             }
-            more_button(ui, |ui| {
+            row_more_button(ui, |ui| {
+                if let Some(r) = &single {
+                    folder_items(app, ui, r);
+                    ui.separator();
+                }
                 if ui.button("Rename…").clicked() {
                     app.ui_state.renaming = Some((p.id, p.name.clone()));
                 }
@@ -512,11 +535,40 @@ fn routes(app: &mut App, ui: &mut egui::Ui, project_id: i64) {
                 .color(MUTED()),
         );
     }
+    // One folder needs no row of its own: the project name stands for it.
+    let single = routes.len() == 1;
     for r in routes {
-        route_row(app, ui, &r);
+        if !single {
+            route_row(app, ui, &r);
+        }
         for s in app.store.sessions(r.id).unwrap_or_default() {
             session_row(app, ui, &s);
         }
+    }
+}
+
+/// What a folder's menu offers besides removing it; a project with one
+/// folder shows these in its own menu, since its folder has no row.
+fn folder_items(app: &mut App, ui: &mut egui::Ui, r: &relay_store::Route) {
+    if ui.button("New Claude session").clicked() {
+        let n = app.store.sessions(r.id).map(|v| v.len()).unwrap_or(0) + 1;
+        let uuid = uuid::Uuid::new_v4().to_string();
+        let res = app
+            .store
+            .add_session(r.id, &format!("claude {n}"), Some(&uuid));
+        app.report(res);
+    }
+    if ui.button("New shell").clicked() {
+        let res = app.store.add_session(r.id, "shell", None);
+        app.report(res);
+    }
+    if ui
+        .button("Earlier conversations…")
+        .on_hover_text("Claude conversations saved for this folder, as sessions to resume")
+        .clicked()
+        && !app.offer_past(r.id, std::path::Path::new(&r.path))
+    {
+        app.error = Some("No other Claude conversations saved for this folder.".into());
     }
 }
 
@@ -542,29 +594,8 @@ fn route_row(app: &mut App, ui: &mut egui::Ui, r: &relay_store::Route) {
             if is_armed(&app.ui_state.armed, target) {
                 return;
             }
-            more_button(ui, |ui| {
-                if ui.button("New Claude session").clicked() {
-                    let n = app.store.sessions(r.id).map(|v| v.len()).unwrap_or(0) + 1;
-                    let uuid = uuid::Uuid::new_v4().to_string();
-                    let res = app
-                        .store
-                        .add_session(r.id, &format!("claude {n}"), Some(&uuid));
-                    app.report(res);
-                }
-                if ui.button("New shell").clicked() {
-                    let res = app.store.add_session(r.id, "shell", None);
-                    app.report(res);
-                }
-                if ui
-                    .button("Earlier conversations…")
-                    .on_hover_text(
-                        "Claude conversations saved for this folder, as sessions to resume",
-                    )
-                    .clicked()
-                    && !app.offer_past(r.id, std::path::Path::new(&r.path))
-                {
-                    app.error = Some("No other Claude conversations saved for this folder.".into());
-                }
+            row_more_button(ui, |ui| {
+                folder_items(app, ui, r);
                 ui.separator();
                 if ui
                     .button(RichText::new("Remove folder").color(BRICK()))
@@ -604,22 +635,30 @@ fn session_row(app: &mut App, ui: &mut egui::Ui, s: &relay_store::Session) {
     }
     let cy = rect.center().y;
     paint_state(&painter, egui::pos2(rect.left() + 18.0, cy), state);
-    painter.text(
-        egui::pos2(rect.left() + 30.0, cy),
-        egui::Align2::LEFT_CENTER,
-        &s.name,
-        egui::FontId::proportional(14.0),
-        if selected { TEXT() } else { TEXT_2() },
-    );
+    // The status keeps its place; a long name is cut with "…" before it.
+    let mut name_right = rect.right() - 10.0;
     if let Some((text, color)) = row_status(state, finished, total).filter(|_| !armed) {
-        painter.text(
+        let r = painter.text(
             egui::pos2(rect.right() - 10.0, cy),
             egui::Align2::RIGHT_CENTER,
             text,
             egui::FontId::monospace(12.0),
             color,
         );
+        name_right = r.left() - 8.0;
     }
+    let left = rect.left() + 30.0;
+    let mut job = egui::text::LayoutJob::single_section(
+        s.name.clone(),
+        egui::TextFormat::simple(
+            egui::FontId::proportional(14.0),
+            if selected { TEXT() } else { TEXT_2() },
+        ),
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width((name_right - left).max(0.0));
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let top = cy - galley.size().y / 2.0;
+    painter.galley(egui::pos2(left, top), galley, TEXT());
     let mut hover = state.label().to_string();
     if total > 0 {
         hover.push_str(&format!(" · {finished} of {total} legs finished"));

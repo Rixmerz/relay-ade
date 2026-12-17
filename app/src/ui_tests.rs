@@ -1536,3 +1536,42 @@ fn render_picker() {
         .save("../target/picker.png")
         .unwrap();
 }
+
+#[test]
+fn a_long_finished_leg_keeps_the_legs_panel_on_screen() {
+    use relay_core::engine::{Goal, GoalStatus};
+    let mut store = Store::in_memory().unwrap();
+    let p = store.add_project("p").unwrap();
+    let r = store.add_route(p, "/tmp").unwrap();
+    let sid = store.add_session(r, "s", None).unwrap();
+    let long = "revisa todo el sitio ".repeat(30);
+    let done = Goal {
+        id: 1,
+        text: long,
+        status: GoalStatus::Done,
+        ..Goal::default()
+    };
+    store.save_goals(sid, &[done]).unwrap();
+    store
+        .set_setting(crate::LAST_SESSION, &sid.to_string())
+        .unwrap();
+    let app = App::new(store);
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1400.0, 700.0))
+        .build_eframe(|cc| {
+            crate::theme::install(&cc.egui_ctx);
+            app
+        });
+    h.run();
+    // The panel's checkbox must sit inside the window, right of the terminal
+    // (an overflowing card used to push the panel off and under it).
+    // The terminal area must end where the legs panel starts: its centered
+    // button shows where egui thinks that area is.
+    let auto = h.get_by_label("Auto-pass").rect();
+    let launch = h.get_by_label("Launch session").rect();
+    let terminal_right = 2.0 * launch.center().x - 230.0;
+    assert!(
+        terminal_right < auto.left(),
+        "the terminal area runs under the legs panel: {launch:?} vs {auto:?}"
+    );
+}
