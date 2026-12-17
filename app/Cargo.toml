@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 relay-core = { path = "../crates/relay-core" }
 relay-store = { path = "../crates/relay-store" }
-eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow"] }
 alacritty_terminal = "0.26"
 log = "0.4"
 env_logger = "0.11"
@@ -17,6 +17,11 @@ dirs = "6"
 serde_json = { workspace = true, features = ["preserve_order"] }
 jiff = "1"
 raw-window-handle = "0.6"
+
+# Linux draws through Wayland or X11, and receives drops through its own
+# wl_data_device (see wl_drop.rs); macOS needs none of it.
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["wayland", "x11"] }
 wayland-client = "0.31"
 wayland-backend = { version = "0.3", features = ["client_system"] }
 

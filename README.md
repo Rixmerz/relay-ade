@@ -206,6 +206,14 @@ the text without `/goal`.
 
 ## Install
 
+macOS (Apple Silicon): download `relay-<version>-arm64-macos.dmg` from the
+releases and drag Relay to Applications. The app is signed ad hoc, not
+notarized by Apple, so the first launch is blocked: right click Relay in
+Applications → Open → Open. If macOS says it is damaged, run
+`xattr -dr com.apple.quarantine /Applications/Relay.app` once. Relay takes
+`PATH` from your login shell, so `claude` and `hk` installed with Homebrew or
+in `~/.local/bin` are found.
+
 Arch Linux, from a checkout:
 
 ```sh
@@ -220,10 +228,11 @@ cargo build --release -p relay   # target/release/relay
 ```
 
 Pushing a `v*` tag runs `.github/workflows/release.yml`, which tests, builds
-and attaches a Linux tarball to a GitHub release.
+and attaches a Linux tarball and a macOS disk image to a GitHub release.
+Running the workflow by hand builds both as artifacts without publishing.
 
-Optional: a Nerd Font (for prompt icons), `libnotify` (notifications) and
-`xdg-utils` (links).
+Optional on Linux: a Nerd Font (for prompt icons), `libnotify`
+(notifications) and `xdg-utils` (links).
 
 ## Develop
 
@@ -233,7 +242,8 @@ cargo test
 cargo test -- --ignored   # renders screenshots to target/, real-Claude tests
 ```
 
-Linux (Wayland or X11). `fc-match` finds symbol and Nerd Fonts when present.
+Linux (Wayland or X11) and macOS on Apple Silicon. `fc-match` finds symbol and
+Nerd Fonts on Linux; macOS uses its own symbol fonts.
 
 ### Driving a running Relay: `relay ctl`
 

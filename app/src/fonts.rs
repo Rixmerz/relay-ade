@@ -18,12 +18,21 @@ fn fc_match(family: &str) -> Option<String> {
     (out.status.success() && !path.is_empty() && !path.contains("Color")).then_some(path)
 }
 
+/// macOS has no fontconfig; its symbol fonts sit at fixed paths.
+const MAC_FALLBACKS: [&str; 2] = [
+    "/System/Library/Fonts/Apple Symbols.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+];
+
 pub fn add_system_fallbacks(defs: &mut FontDefinitions) {
     let mut seen = Vec::new();
-    for family in FALLBACKS {
-        let Some(path) = fc_match(family) else {
-            continue;
-        };
+    let found = FALLBACKS.iter().filter_map(|f| fc_match(f)).chain(
+        MAC_FALLBACKS
+            .iter()
+            .map(|p| p.to_string())
+            .filter(|p| cfg!(target_os = "macos") && std::path::Path::new(p).exists()),
+    );
+    for path in found {
         if seen.contains(&path) {
             continue;
         }
