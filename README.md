@@ -66,8 +66,9 @@ milestones view lists them as not installed. Relay never changes either.
 
 - **Projects > folders > sessions**, saved in SQLite
   (`$XDG_DATA_HOME/relay/relay.db`). "New project" asks for a folder and a
-  name and creates a first Claude session. Nothing launches at startup unless
-  "Reopen sessions on start" is on: a session starts when you click it.
+  name and creates a first Claude session. Nothing launches at startup;
+  a session starts when you click it. "Reopen sessions on start" relaunches
+  only the session you were in.
 - **Stack from Claude's own prompt.** A bundled `UserPromptSubmit` hook moves
   anything typed while Claude is busy, or any line starting with `>>`, into
   Relay's queue. Slash commands always pass. Stacking turns *Auto-pass* on.

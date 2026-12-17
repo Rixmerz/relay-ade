@@ -837,24 +837,27 @@ fn double_clicking_a_queued_goal_edits_its_text() {
 }
 
 #[test]
-fn reopen_relaunches_sessions_only_when_turned_on() {
+fn reopen_relaunches_only_the_session_you_were_in() {
     let store = Store::in_memory().unwrap();
     let p = store.add_project("p").unwrap();
     let r = store
         .add_route(p, &std::env::temp_dir().to_string_lossy())
         .unwrap();
-    let s = store.add_session(r, "shell", None).unwrap();
+    let a = store.add_session(r, "shell", None).unwrap();
+    let b = store.add_session(r, "shell", None).unwrap();
     store
-        .set_setting(super::OPEN_SESSIONS, &s.to_string())
+        .set_setting(super::OPEN_SESSIONS, &format!("{a},{b}"))
         .unwrap();
+    store.set_setting(super::LAST_SESSION, &b.to_string()).unwrap();
     let ctx = egui::Context::default();
     let mut app = App::new(store);
     app.reopen(&ctx);
-    assert!(!app.is_live(s), "off by default: nothing launches");
+    assert!(!app.is_live(b), "off by default: nothing launches");
     app.store.set_setting(super::REOPEN, "1").unwrap();
     app.reopen(&ctx);
-    assert!(app.is_live(s));
-    app.close_session(s);
+    assert!(app.is_live(b), "the session you were in comes back");
+    assert!(!app.is_live(a), "the others wait for a click");
+    app.close_session(b);
 }
 
 #[test]
