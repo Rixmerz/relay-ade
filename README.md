@@ -140,7 +140,7 @@ milestones view lists them as not installed. Relay never changes either.
   background, and once when Claude waits on you. "Notify only when Claude
   needs you" (Projects ⋯) silences finished legs.
 - **Plans for large goals**: type one under Milestones ("migrate the API to
-  Axum") and Claude splits it into milestones, checkable legs and the check
+  Axum"), or `/stacking:plan <goal>` in a Claude session, and Claude splits it into milestones, checkable legs and the check
   of each, following the good-practices rules. It arrives as a draft
   (`relay ctl plan`): untick what to leave out, then approve. Nothing queues
   before that, so the agent never signs off on its own definition of done.

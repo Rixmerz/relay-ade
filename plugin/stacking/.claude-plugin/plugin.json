@@ -1,5 +1,5 @@
 {
   "name": "stacking",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Goal stacking: work through goals queued by the relay ADE, one /goal at a time, and close each with a summary relay turns into a card."
 }
