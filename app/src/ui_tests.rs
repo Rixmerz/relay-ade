@@ -1790,3 +1790,24 @@ fn the_notify_toggle_is_saved() {
     h.run();
     assert!(h.state().notify_needs_only());
 }
+
+#[test]
+fn ctrl_shift_k_focuses_the_sidebar_filter() {
+    let store = Store::in_memory().unwrap();
+    let p = store.add_project("p").unwrap();
+    let r = store.add_route(p, "/tmp").unwrap();
+    store.add_session(r, "s", None).unwrap();
+    let mut h = big_window(App::new(store));
+    let inputs = |h: &Harness<'_, App>| {
+        h.query_all_by_role(egui::accesskit::Role::TextInput)
+            .count()
+    };
+    assert_eq!(inputs(&h), 0, "no filter with one session");
+    h.key_press_modifiers(
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        egui::Key::K,
+    );
+    h.run();
+    assert_eq!(inputs(&h), 1);
+    assert!(h.get_by_role(egui::accesskit::Role::TextInput).is_focused());
+}
