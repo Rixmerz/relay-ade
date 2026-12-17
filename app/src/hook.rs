@@ -50,7 +50,7 @@ pub fn bundled_plugin() -> std::io::Result<std::path::PathBuf> {
     let root = dirs::data_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("relay/plugin/stacking");
-    let files: [(&str, &str); 3] = [
+    let files: [(&str, &str); 4] = [
         (
             ".claude-plugin/plugin.json",
             include_str!("../../plugin/stacking/.claude-plugin/plugin.json"),
@@ -62,6 +62,10 @@ pub fn bundled_plugin() -> std::io::Result<std::path::PathBuf> {
         (
             "skills/goal-stacking/SKILL.md",
             include_str!("../../plugin/stacking/skills/goal-stacking/SKILL.md"),
+        ),
+        (
+            "commands/plan.md",
+            include_str!("../../plugin/stacking/commands/plan.md"),
         ),
     ];
     for (rel, body) in files {
