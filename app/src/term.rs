@@ -1096,6 +1096,9 @@ fn input_bytes(events: &[egui::Event], mode: TermMode) -> Vec<Vec<u8>> {
                 Some(format!("\x1b[200~{t}\x1b[201~").into_bytes())
             }
             egui::Event::Paste(t) => Some(t.into_bytes()),
+            // An image on the clipboard (a screenshot) has no text to send:
+            // pass the Ctrl+V on, and Claude Code reads the image itself.
+            egui::Event::PasteImage(_) => Some(vec![0x16]),
             // egui turns Ctrl+C / Ctrl+X into clipboard events.
             egui::Event::Copy => Some(vec![0x03]),
             egui::Event::Cut => Some(vec![0x18]),
@@ -1213,6 +1216,13 @@ mod tests {
 
     fn sent(events: &[egui::Event]) -> Vec<u8> {
         input_bytes(events, TermMode::empty()).concat()
+    }
+
+    #[test]
+    fn an_image_paste_reaches_the_program_as_ctrl_v() {
+        let image = std::sync::Arc::new(egui::ColorImage::filled([1, 1], egui::Color32::RED));
+        assert_eq!(sent(&[egui::Event::PasteImage(image)]), vec![0x16]);
+        assert_eq!(sent(&[egui::Event::Paste("hi".into())]), b"hi");
     }
 
     #[test]
