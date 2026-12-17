@@ -86,14 +86,22 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     egui::ScrollArea::vertical()
         .auto_shrink(false)
         .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
-                for c in &cards {
-                    if card(ui, c).clicked() {
-                        open = Some(c.id);
+            // Rows of as many cards as fit, sharing the width: a card wider
+            // than what is left would run under the legs panel.
+            const GAP: f32 = 10.0;
+            let avail = ui.available_width();
+            let cols = (((avail + GAP) / (CARD_W + GAP)).floor() as usize).max(1);
+            let width = ((avail - GAP * (cols - 1) as f32) / cols as f32 - 26.0).max(120.0);
+            ui.spacing_mut().item_spacing = egui::vec2(GAP, GAP);
+            for row in cards.chunks(cols) {
+                ui.horizontal_top(|ui| {
+                    for c in row {
+                        if card(ui, c, width).clicked() {
+                            open = Some(c.id);
+                        }
                     }
-                }
-            });
+                });
+            }
         });
     if let Some(id) = open {
         app.overview = false;
@@ -101,7 +109,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-fn card(ui: &mut egui::Ui, c: &Card) -> egui::Response {
+fn card(ui: &mut egui::Ui, c: &Card, width: f32) -> egui::Response {
     let border = if c.state == SessionState::NeedsYou {
         BATON()
     } else {
@@ -116,7 +124,7 @@ fn card(ui: &mut egui::Ui, c: &Card) -> egui::Response {
                 .corner_radius(theme::R_CARD)
                 .inner_margin(egui::Margin::symmetric(12, 10))
                 .show(ui, |ui| {
-                    ui.set_width(CARD_W);
+                    ui.set_width(width);
                     ui.set_min_height(96.0);
                     ui.vertical(|ui| card_body(ui, c));
                 });
