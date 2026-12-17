@@ -230,6 +230,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         .set_setting(crate::THEME, if light { "light" } else { "dark" });
                     app.report(r);
                 }
+                ui.separator();
+                crate::update::menu_row(app, ui);
             });
             if ui.add(plus).on_hover_text("New project").clicked() {
                 open_new_project(app);

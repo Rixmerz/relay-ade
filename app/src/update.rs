@@ -1,0 +1,388 @@
+//! Updates from GitHub releases: check the latest release, and install it in
+//! place. Linux swaps the running binary for the release's (the old one keeps
+//! running until Relay restarts); macOS downloads the dmg and opens it, since
+//! replacing a signed app bundle from inside it breaks its signature.
+//! Relay never restarts itself: that would end every terminal it hosts.
+
+use eframe::egui;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+const LATEST: &str = "https://api.github.com/repos/Rixmerz/relay-ade/releases/latest";
+const RELEASES: &str = "https://github.com/Rixmerz/relay-ade/releases";
+/// Setting: unix seconds of the last automatic check.
+const CHECKED_AT: &str = "update_checked_at";
+/// Setting: "0" turns the daily automatic check off.
+pub const AUTO: &str = "update_auto";
+const DAY: u64 = 24 * 60 * 60;
+
+pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status {
+    Idle,
+    Checking,
+    UpToDate,
+    Available {
+        tag: String,
+        url: String,
+    },
+    Installing {
+        tag: String,
+    },
+    /// Installed on disk; Relay runs it after the next restart.
+    Installed {
+        tag: String,
+    },
+    /// The dmg was downloaded and opened (macOS).
+    Opened {
+        tag: String,
+    },
+    Failed(String),
+}
+
+#[derive(Clone)]
+pub struct Updater(Arc<Mutex<Status>>);
+
+impl Default for Updater {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(Status::Idle)))
+    }
+}
+
+impl Updater {
+    pub fn status(&self) -> Status {
+        self.0.lock().map(|s| s.clone()).unwrap_or(Status::Idle)
+    }
+
+    pub(crate) fn set(&self, s: Status) {
+        if let Ok(mut g) = self.0.lock() {
+            *g = s;
+        }
+    }
+
+    fn busy(&self) -> bool {
+        matches!(self.status(), Status::Checking | Status::Installing { .. })
+    }
+
+    /// Asks GitHub for the latest release on a background thread.
+    pub fn check(&self, ctx: &egui::Context) {
+        if self.busy() {
+            return;
+        }
+        self.set(Status::Checking);
+        let me = self.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            me.set(match latest() {
+                Ok((tag, url)) if newer(&tag, CURRENT) => Status::Available { tag, url },
+                Ok(_) => Status::UpToDate,
+                Err(e) => Status::Failed(e),
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Downloads and installs the available release on a background thread.
+    pub fn install(&self, ctx: &egui::Context) {
+        let Status::Available { tag, url } = self.status() else {
+            return;
+        };
+        self.set(Status::Installing { tag: tag.clone() });
+        let me = self.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            me.set(match install(&tag, &url) {
+                Ok(s) => s,
+                Err(e) => Status::Failed(e),
+            });
+            ctx.request_repaint();
+        });
+    }
+}
+
+/// The daily check at startup, unless turned off or done in the last day.
+pub fn check_daily(app: &mut crate::App, ctx: &egui::Context) {
+    if app.store.setting(AUTO).ok().flatten().as_deref() == Some("0") {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let last = app
+        .store
+        .setting(CHECKED_AT)
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    if now.saturating_sub(last) < DAY {
+        return;
+    }
+    let _ = app.store.set_setting(CHECKED_AT, &now.to_string());
+    app.update.check(ctx);
+}
+
+/// The asset this build installs: the Linux tarball or the macOS dmg.
+fn asset_suffix() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "-arm64-macos.dmg"
+    } else {
+        "-x86_64-linux.tar.gz"
+    }
+}
+
+fn curl(args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = Command::new("curl")
+        .args(["-fsSL", "--max-time", "120", "-A", "relay-ade-updater"])
+        .args(args)
+        .output()
+        .map_err(|e| format!("could not run curl: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("download failed: {}", err.trim()));
+    }
+    Ok(out.stdout)
+}
+
+/// The latest release's tag and the download URL of this platform's asset.
+fn latest() -> Result<(String, String), String> {
+    let body = curl(&[LATEST])?;
+    let v: serde_json::Value =
+        serde_json::from_slice(&body).map_err(|e| format!("unexpected reply from GitHub: {e}"))?;
+    pick(&v)
+}
+
+fn pick(v: &serde_json::Value) -> Result<(String, String), String> {
+    let tag = v["tag_name"]
+        .as_str()
+        .ok_or("the latest release has no tag")?
+        .to_string();
+    let url = v["assets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a["browser_download_url"].as_str())
+        .find(|u| u.ends_with(asset_suffix()))
+        .ok_or_else(|| format!("{tag} has no build for this computer; see {RELEASES}"))?
+        .to_string();
+    Ok((tag, url))
+}
+
+fn version(s: &str) -> Option<(u64, u64, u64)> {
+    let mut it = s.trim_start_matches('v').split('.');
+    let mut n = || {
+        it.next()?
+            .split(|c: char| !c.is_ascii_digit())
+            .next()?
+            .parse()
+            .ok()
+    };
+    Some((n()?, n()?, n()?))
+}
+
+/// True when `tag` is a later version than `current`.
+pub fn newer(tag: &str, current: &str) -> bool {
+    matches!((version(tag), version(current)), (Some(a), Some(b)) if a > b)
+}
+
+fn install(tag: &str, url: &str) -> Result<Status, String> {
+    let dir = std::env::temp_dir().join(format!("relay-update-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let result = if cfg!(target_os = "macos") {
+        open_dmg(tag, url)
+    } else {
+        std::env::current_exe()
+            .map_err(|e| e.to_string())
+            .and_then(|exe| replace_binary(tag, url, &dir, &exe))
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+fn open_dmg(tag: &str, url: &str) -> Result<Status, String> {
+    let downloads = dirs_downloads();
+    let file = downloads.join(format!("relay-{tag}-arm64-macos.dmg"));
+    let path = file.to_string_lossy().to_string();
+    curl(&["-o", &path, url])?;
+    Command::new("open")
+        .arg(&file)
+        .status()
+        .map_err(|e| format!("could not open {path}: {e}"))?;
+    Ok(Status::Opened { tag: tag.into() })
+}
+
+fn dirs_downloads() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join("Downloads"))
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+fn replace_binary(tag: &str, url: &str, dir: &Path, exe: &Path) -> Result<Status, String> {
+    let archive = dir.join("relay.tar.gz");
+    curl(&["-o", &archive.to_string_lossy(), url])?;
+    let ok = Command::new("tar")
+        .arg("xzf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(dir)
+        .status()
+        .map_err(|e| format!("could not run tar: {e}"))?
+        .success();
+    if !ok {
+        return Err("the downloaded archive is damaged".into());
+    }
+    let new = dir.join(format!("relay-{tag}-x86_64-linux")).join("relay");
+    if !new.is_file() {
+        return Err("the archive holds no relay binary".into());
+    }
+    swap(&new, exe)?;
+    Ok(Status::Installed { tag: tag.into() })
+}
+
+/// Copies `new` beside `exe`, then renames it over `exe`. A rename keeps the
+/// running process on the old file, and never leaves a half-written binary.
+fn swap(new: &Path, exe: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let staged = exe.with_extension("new");
+    let denied = |e: std::io::Error| {
+        format!(
+            "could not write {}: {e}. Install the update by hand from {RELEASES}",
+            exe.display()
+        )
+    };
+    std::fs::copy(new, &staged).map_err(denied)?;
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).map_err(denied)?;
+    std::fs::rename(&staged, exe).map_err(|e| {
+        let _ = std::fs::remove_file(&staged);
+        denied(e)
+    })
+}
+
+/// The update row in the sidebar menu: version, state and the one action.
+pub fn menu_row(app: &mut crate::App, ui: &mut egui::Ui) {
+    use crate::theme;
+    use egui::RichText;
+    let status = app.update.status();
+    ui.label(RichText::new(format!("Relay {CURRENT}")).color(theme::TEXT_2()));
+    let note = match &status {
+        Status::Idle => None,
+        Status::Checking => Some("Checking…".to_string()),
+        Status::UpToDate => Some("Up to date".to_string()),
+        Status::Available { tag, .. } => Some(format!("{tag} is available")),
+        Status::Installing { tag } => Some(format!("Installing {tag}…")),
+        Status::Installed { tag } => Some(format!("{tag} installed: restart Relay to use it")),
+        Status::Opened { tag } => Some(format!("{tag} opened: drag Relay to Applications")),
+        Status::Failed(e) => Some(e.clone()),
+    };
+    if let Some(n) = note {
+        ui.label(RichText::new(n).small().color(theme::TEXT_2()));
+    }
+    if let Status::Available { tag, .. } = &status {
+        if ui.button(format!("Install {tag}")).clicked() {
+            app.update.install(ui.ctx());
+        }
+    } else if ui
+        .add_enabled(!app.update.busy(), egui::Button::new("Check for updates"))
+        .clicked()
+    {
+        app.update.check(ui.ctx());
+    }
+    let mut auto = app.store.setting(AUTO).ok().flatten().as_deref() != Some("0");
+    if theme::with_marks(ui, |ui| ui.checkbox(&mut auto, "Check for updates daily")).changed() {
+        let r = app.store.set_setting(AUTO, if auto { "1" } else { "0" });
+        app.report(r);
+    }
+}
+
+/// The top-bar button while an update waits or installs; nothing otherwise.
+pub fn bar_button(app: &mut crate::App, ui: &mut egui::Ui) {
+    match app.update.status() {
+        Status::Available { tag, .. } => {
+            if ui
+                .button(format!("Update to {tag}"))
+                .on_hover_text("Downloads and installs it; your sessions keep running")
+                .clicked()
+            {
+                app.update.install(ui.ctx());
+            }
+        }
+        Status::Installing { tag } => {
+            ui.add_enabled(false, egui::Button::new(format!("Installing {tag}…")));
+        }
+        Status::Installed { tag } => {
+            ui.label(
+                egui::RichText::new(format!("{tag} ready · restart to use it"))
+                    .small()
+                    .color(crate::theme::TEXT_2()),
+            )
+            .on_hover_text("Restart Relay when your sessions can stop");
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compares_versions() {
+        assert!(newer("v0.2.2", "0.2.1"));
+        assert!(newer("v0.10.0", "0.9.9"));
+        assert!(newer("v1.0.0", "0.99.0"));
+        assert!(!newer("v0.2.1", "0.2.1"));
+        assert!(!newer("v0.2.0", "0.2.1"));
+        assert!(!newer("nonsense", "0.2.1"));
+    }
+
+    #[test]
+    fn picks_this_platforms_asset() {
+        let v = serde_json::json!({
+            "tag_name": "v0.3.0",
+            "assets": [
+                {"browser_download_url": "https://x/relay-v0.3.0-arm64-macos.dmg"},
+                {"browser_download_url": "https://x/relay-v0.3.0-x86_64-linux.tar.gz"}
+            ]
+        });
+        let (tag, url) = pick(&v).unwrap();
+        assert_eq!(tag, "v0.3.0");
+        assert!(url.ends_with(asset_suffix()));
+        let none = serde_json::json!({"tag_name": "v0.3.0", "assets": []});
+        assert!(pick(&none).is_err());
+    }
+
+    #[test]
+    fn swap_replaces_the_file_in_place() {
+        let dir = std::env::temp_dir().join(format!("relay-swap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (new, exe) = (dir.join("new"), dir.join("relay"));
+        std::fs::write(&new, b"v2").unwrap();
+        std::fs::write(&exe, b"v1").unwrap();
+        swap(&new, &exe).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"v2");
+        assert!(!exe.with_extension("new").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Downloads the real latest release and installs it over a scratch file.
+    #[test]
+    #[ignore = "downloads the latest release from GitHub; run by hand"]
+    fn installs_the_latest_release() {
+        let (tag, url) = latest().unwrap();
+        let dir = std::env::temp_dir().join(format!("relay-live-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("relay");
+        std::fs::write(&exe, b"old").unwrap();
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let status = replace_binary(&tag, &url, &work, &exe).unwrap();
+        assert_eq!(status, Status::Installed { tag });
+        assert!(std::fs::metadata(&exe).unwrap().len() > 1_000_000);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

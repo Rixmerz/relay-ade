@@ -20,6 +20,7 @@ mod term;
 mod theme;
 #[cfg(test)]
 mod ui_tests;
+mod update;
 #[cfg(target_os = "linux")]
 mod wl_drop;
 
@@ -154,6 +155,7 @@ pub struct App {
     pub(crate) shift_report: Option<shift::Report>,
     /// The phone page's link, once it listens.
     pub(crate) phone_addr: Option<String>,
+    pub(crate) update: update::Updater,
     /// For worker threads (gates) to wake the UI when they answer.
     pub(crate) egui_ctx: Option<egui::Context>,
     pub(crate) intro: intro::IntroState,
@@ -277,6 +279,7 @@ impl App {
             plan: None,
             shift_report: None,
             phone_addr: None,
+            update: update::Updater::default(),
             egui_ctx: None,
             intro: Default::default(),
             control: None,
@@ -906,6 +909,7 @@ impl App {
                     pill.on_hover_text(msg);
                 }
                 ui.add_space(8.0);
+                update::bar_button(self, ui);
                 // The leg dots give way first when the window narrows.
                 if ui.available_width() > 560.0 {
                     leg_progress(ui, &legs);
@@ -1509,6 +1513,7 @@ fn main() -> eframe::Result {
             if app.phone_enabled() {
                 app.start_phone();
             }
+            update::check_daily(&mut app, &cc.egui_ctx);
             app.reopen(&cc.egui_ctx);
             if !matches!(app.store.setting(intro::SEEN), Ok(Some(_))) {
                 intro::open(&mut app);
