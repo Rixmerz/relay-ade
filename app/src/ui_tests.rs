@@ -506,6 +506,112 @@ fn dragging_over_terminal_text_and_copying_puts_it_on_the_clipboard() {
     assert_eq!(copied, ["hello"]);
 }
 
+#[test]
+fn ctrl_shift_c_copies_the_selection_like_a_linux_terminal() {
+    use crate::term::{Launch, Terminal};
+    let launch = Launch {
+        cwd: std::env::temp_dir(),
+        program: Some((
+            "sh".into(),
+            vec!["-c".into(), "printf 'hello world'; sleep 10".into()],
+        )),
+        env: Default::default(),
+    };
+    let term = Terminal::spawn(&egui::Context::default(), launch, 97).unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(400.0, 300.0))
+        .with_context_setup(crate::theme::install)
+        .build_ui_state(
+            |ui, t: &mut Terminal| {
+                t.show(ui);
+            },
+            term,
+        );
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    h.run();
+    // The grid starts at the top-left; cells are monospace at 14 px.
+    let cell_w = h
+        .ctx
+        .fonts_mut(|f| f.glyph_width(&egui::FontId::monospace(14.0), 'M'));
+    let (x0, y) = (8.0, 16.0);
+    let from = egui::pos2(x0 + 1.0, y);
+    let to = egui::pos2(x0 + cell_w * 5.0 - 1.0, y);
+    drag_plain(&mut h, from, to);
+    h.event(egui::Event::Key {
+        key: egui::Key::C,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+    });
+    // One frame: `run` would step on and keep only the last frame's output.
+    h.step();
+    let copied: Vec<String> = h
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            egui::OutputCommand::CopyText(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(copied, ["hello"]);
+}
+
+/// Claude Code keeps repainting lines below the text being selected.
+#[test]
+fn a_selection_survives_claude_redrawing_its_status_line() {
+    use crate::term::{Launch, Terminal};
+    let launch = Launch {
+        cwd: std::env::temp_dir(),
+        program: Some((
+            "sh".into(),
+            vec!["-c".into(), "printf 'hello world'; i=0; while [ $i -lt 400 ]; do i=$((i+1)); printf '\\033[6;1H\\033[2K* working %s\\033[1;1H' $i; sleep 0.02; done".into()],
+        )),
+        env: Default::default(),
+    };
+    let term = Terminal::spawn(&egui::Context::default(), launch, 97).unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(400.0, 300.0))
+        .with_context_setup(crate::theme::install)
+        .build_ui_state(
+            |ui, t: &mut Terminal| {
+                t.show(ui);
+            },
+            term,
+        );
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    h.run();
+    // The grid starts at the top-left; cells are monospace at 14 px.
+    let cell_w = h
+        .ctx
+        .fonts_mut(|f| f.glyph_width(&egui::FontId::monospace(14.0), 'M'));
+    let (x0, y) = (8.0, 16.0);
+    let from = egui::pos2(x0 + 1.0, y);
+    let to = egui::pos2(x0 + cell_w * 5.0 - 1.0, y);
+    drag_plain(&mut h, from, to);
+    // Claude repaints its spinner and status lines while the user reaches for Ctrl+C.
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        h.step();
+    }
+    h.event(egui::Event::Copy);
+    // One frame: `run` would step on and keep only the last frame's output.
+    h.step();
+    let copied: Vec<String> = h
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            egui::OutputCommand::CopyText(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(copied, ["hello"]);
+}
+
 fn drag_plain<S>(h: &mut Harness<'_, S>, from: egui::Pos2, to: egui::Pos2) {
     h.hover_at(from);
     h.run();
