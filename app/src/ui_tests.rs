@@ -1020,23 +1020,17 @@ fn render_palette_and_overview() {
 #[test]
 #[ignore = "writes screenshots to target/; run by hand"]
 fn render_session_dialogs() {
-    for (file, which) in [("settings", 0), ("resume", 2)] {
-        let (mut app, sid) = app_with_goals(&[]);
-        if which == 2 {
-            app.ui_state.resume = Some(crate::resume::sample(sid));
-        } else {
-            app.ui_state.settings = Some((sid, crate::sidebar::ClaudeOptions::default()));
-        }
-        let mut h = Harness::builder()
-            .with_size(egui::vec2(700.0, 560.0))
-            .with_context_setup(crate::theme::install)
-            .build_ui_state(|ui, app: &mut App| crate::sidebar::show(app, ui), app);
-        h.run();
-        h.render()
-            .expect("render")
-            .save(format!("../target/{file}.png"))
-            .unwrap();
-    }
+    let (mut app, sid) = app_with_goals(&[]);
+    app.ui_state.settings = Some((sid, crate::sidebar::ClaudeOptions::default()));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(700.0, 560.0))
+        .with_context_setup(crate::theme::install)
+        .build_ui_state(|ui, app: &mut App| crate::sidebar::show(app, ui), app);
+    h.run();
+    h.render()
+        .expect("render")
+        .save("../target/settings.png")
+        .unwrap();
 }
 
 /// Drains events until the milestone leaves "checking" (the gate runs a real

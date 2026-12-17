@@ -578,6 +578,8 @@ impl Engine {
                 if p.trim() == GOAL_CLEAR {
                     self.clearing_own = self.own_clears > 0;
                     self.own_clears = self.own_clears.saturating_sub(1);
+                } else if let Some(condition) = p.trim().strip_prefix("/goal ") {
+                    self.goal_typed(condition);
                 }
             }
             E::ToolStart { id, name, detail } => self.on_tool_start(id, name, detail),
@@ -668,6 +670,50 @@ impl Engine {
         g.reason = reason;
         g.finished_at = Some(now_secs());
         self.clear_pending = true;
+    }
+
+    /// A `/goal` reached Claude. Relay's own matches the running leg; one the
+    /// user typed becomes the running leg, so the board shows what Claude
+    /// works on. It replaced any goal Claude had, which goes back to the head
+    /// of the queue; a queued leg with the same text is taken instead of
+    /// copied.
+    fn goal_typed(&mut self, condition: &str) {
+        let words = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+        let text = words(condition);
+        if text.is_empty() || text == "clear" {
+            return;
+        }
+        if self
+            .doing_index()
+            .is_some_and(|d| words(&self.goals[d].text) == text)
+        {
+            return;
+        }
+        self.requeue_doing();
+        let queued = self.goals.iter().position(|g| {
+            g.status == GoalStatus::Queued && !g.checkpoint && words(&g.text) == text
+        });
+        let mut g = match queued {
+            Some(i) => self.goals.remove(i),
+            None => Goal {
+                id: self.next_id(),
+                text,
+                stacked: true,
+                ..Goal::default()
+            },
+        };
+        g.status = GoalStatus::Doing;
+        g.started_at = Some(now_secs());
+        g.as_prompt = Some(false);
+        let at = self
+            .goals
+            .iter()
+            .position(|g| g.status != GoalStatus::Done)
+            .unwrap_or(self.goals.len());
+        self.goals.insert(at, g);
+        self.plain = None;
+        self.last_text = None;
+        self.pending_reason = None;
     }
 
     /// The user cleared the goal by hand: the running card goes back to the
@@ -761,6 +807,49 @@ mod tests {
         e.busy = false;
         e.plain = None;
         assert_eq!(e.pump(), vec![Action::Send("/goal does it build?".into())]);
+    }
+
+    #[test]
+    fn a_goal_typed_in_claude_shows_as_the_running_leg() {
+        let mut e = Engine::default();
+        e.add_goal("write the notes");
+        e.on_event(E::UserPrompt("/goal  fix   the footer".into()));
+        assert_eq!(e.goals.len(), 2);
+        let d = e.doing_index().expect("a running leg");
+        assert_eq!(e.goals[d].text, "fix the footer");
+        assert!(e.goals[d].stacked, "it came from Claude's prompt");
+        assert!(e.on_event(met("fix the footer")).is_empty());
+        assert_eq!(e.goals[d].status, GoalStatus::Done);
+
+        // Typing a queued leg's text takes that leg instead of a copy.
+        e.on_event(E::UserPrompt("/goal write the notes".into()));
+        assert_eq!(e.goals.len(), 2);
+        assert_eq!(e.goals[1].status, GoalStatus::Doing);
+
+        // Relay's own /goal echo changes nothing.
+        e.on_event(E::UserPrompt("/goal write the notes".into()));
+        assert_eq!(e.goals.len(), 2);
+        e.on_event(E::UserPrompt("/goal clear".into()));
+        assert_eq!(e.goals.len(), 2);
+    }
+
+    #[test]
+    fn a_typed_goal_sends_the_running_one_back_to_the_queue() {
+        let mut e = running(&["a", "b"]);
+        e.on_event(E::UserPrompt("/goal c".into()));
+        let texts: Vec<_> = e
+            .goals
+            .iter()
+            .map(|g| (g.text.as_str(), g.status))
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                ("c", GoalStatus::Doing),
+                ("a", GoalStatus::Queued),
+                ("b", GoalStatus::Queued)
+            ]
+        );
     }
 
     #[test]

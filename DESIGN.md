@@ -85,7 +85,7 @@ Sentence case everywhere; no tracked uppercase eyebrows.
 
 ```
 ┌ top bar: baton Relay · project / path / session · Leg n of m ▬▬▬ · state ┐
-├ sidebar ┬ terminal tabs ───────────────────────────┬ Relay ────────────┤
+├ sidebar ┬ terminal ────────────────────────────────┬ Relay ────────────┤
 │ project │ terminal                                 │ (3) running       │
 │  path   │                                          │ (4) next          │
 │   sess  │                                          │ (5) (6) queued    │
