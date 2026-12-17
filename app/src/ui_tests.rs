@@ -2020,27 +2020,19 @@ fn wheel_reaches_a_mouse_aware_program() {
     assert!(!got.contains("\x1b[A"), "no arrow keys: {got:?}");
 }
 
-/// Sessions start in Claude Code's classic renderer, whose output reaches
-/// the scrollback, unless the user picked a renderer themselves.
+/// Sessions run Claude Code's classic renderer, whose output reaches the
+/// scrollback, even over a saved `/tui fullscreen`; only a renderer variable
+/// in Relay's own environment is kept.
 #[test]
-fn claude_starts_classic_unless_the_user_chose() {
+fn claude_starts_classic_unless_a_variable_says_otherwise() {
     use crate::classic_renderer;
-    let none = |_: &str| false;
     assert_eq!(
-        classic_renderer(none, ""),
+        classic_renderer(|_| false),
         Some(("CLAUDE_CODE_NO_FLICKER", "0"))
     );
+    assert_eq!(classic_renderer(|k| k == "CLAUDE_CODE_NO_FLICKER"), None);
     assert_eq!(
-        classic_renderer(none, r#"{"model":"opus"}"#),
-        Some(("CLAUDE_CODE_NO_FLICKER", "0"))
-    );
-    assert_eq!(classic_renderer(none, r#"{"tui":"fullscreen"}"#), None);
-    assert_eq!(
-        classic_renderer(|k| k == "CLAUDE_CODE_NO_FLICKER", ""),
-        None
-    );
-    assert_eq!(
-        classic_renderer(|k| k == "CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN", ""),
+        classic_renderer(|k| k == "CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN"),
         None
     );
 }
