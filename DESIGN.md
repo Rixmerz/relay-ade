@@ -12,24 +12,24 @@ focus only, plus the spinner on the running leg).
 ## Color
 
 Checked against WCAG 2.2: text ≥ 4.5:1, borders and rings ≥ 3:1. Ratios are on
-`surface` (`#16191E`) unless noted.
+`surface` (`#22262D`) unless noted.
 
 | Token | Value | Role |
 |---|---|---|
-| `canvas` | `#121418` | Window and top bar |
-| `sunken` | `#0E1013` | Terminal |
-| `surface` | `#16191E` | Side panels |
-| `raised` | `#1C1F26` | Cards, menus |
-| `selected` | `#232730` | Selected row, running card, hover |
-| `line` | `#262A32` | Dividers (decorative, no contrast floor) |
-| `line_field` | `#6B7280` | Borders, waiting leg rings, 3.6:1 |
-| `text` | `#E7E9EE` | Primary text, 14.5:1 |
-| `text_2` | `#C9CDD5` | Secondary text, 11.1:1 |
-| `muted` | `#9BA2AE` | Metadata, 6.4:1 on `raised` |
-| `baton` | `#FF6A3D` | The single accent: running leg, next leg, primary action, focus. 6.2:1 |
-| `baton_text` | `#FF7A4D` | Baton for small text, 5.8:1 on `selected` |
-| `done` | `#4FB57A` | Finished legs, idle agent. 6.9:1 |
-| `brick` | `#F07A6E` | Destructive confirmation only. 6.1:1 on `raised` |
+| `canvas` | `#1D2027` | Window and top bar |
+| `sunken` | `#191C21` | Terminal |
+| `surface` | `#22262D` | Side panels |
+| `raised` | `#2A2E37` | Cards, menus |
+| `selected` | `#333844` | Selected row, running card, hover |
+| `line` | `#383D48` | Dividers (decorative, no contrast floor) |
+| `line_field` | `#7F8696` | Borders, waiting leg rings, 3.7:1 |
+| `text` | `#E7E9EE` | Primary text, 12.5:1 |
+| `text_2` | `#C9CDD5` | Secondary text, 9.5:1 |
+| `muted` | `#A3AAB5` | Metadata, 5.8:1 on `raised` |
+| `baton` | `#FF6A3D` | The single accent: running leg, next leg, primary action, focus. 5.3:1 |
+| `baton_text` | `#FF8255` | Baton for small text, 4.8:1 on `selected` |
+| `done` | `#56BE82` | Finished legs, idle agent. 6.6:1 |
+| `brick` | `#F4857A` | Destructive confirmation only. 5.5:1 on `raised` |
 
 ### Light theme
 
