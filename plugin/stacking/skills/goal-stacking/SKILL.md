@@ -21,7 +21,8 @@ current one met, so:
 ## Proposing a plan for a large goal
 
 When asked to plan a large goal (a migration, a rewrite, a new feature that
-spans the stack), do not implement it. Propose milestones to Relay, which
+spans the stack), do not implement it. The user can also ask with
+`/stacking:plan <goal>`, which runs these same steps. Propose milestones to Relay, which
 shows them to the user as a draft; nothing queues until they approve.
 
 - Follow the good-practices rules for what "done" means: a spec of current
