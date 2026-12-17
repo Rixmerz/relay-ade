@@ -285,15 +285,22 @@ impl Terminal {
             };
             return true;
         }
-        // Ctrl+Shift+C is how Linux terminals copy. egui only turns a bare
-        // Ctrl+C into a Copy event, so this one reached Claude as Ctrl+C:
-        // nothing was copied and the running turn was interrupted.
+        // Ctrl+Shift+C/V is how Linux terminals copy and paste. egui only
+        // turns a bare Ctrl+C/V into clipboard events, and a Ctrl+Shift letter
+        // maps to no bytes, so both keys did nothing.
         if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::C)) {
             let text = self.term.lock().selection_to_string();
             if let Some(text) = text.filter(|t| !t.is_empty()) {
                 ui.ctx().copy_text(text);
                 self.term.lock().selection = None;
             }
+            return true;
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::V)) {
+            // The window reads the clipboard and hands it back as a Paste
+            // event next frame, bracketed like any other paste.
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
             return true;
         }
         let find = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::F));
