@@ -232,6 +232,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     };
     let live = app.is_live(sid);
     let waiting = app.needs_you.contains_key(&sid);
+    let passing: Vec<i64> = {
+        let b = app.board(sid);
+        b.goals()
+            .iter()
+            .map(|g| g.id)
+            .filter(|id| b.is_passing(*id))
+            .collect()
+    };
     let (goals, busy, autorun, activity, pending, context) = {
         let b = app.board(sid);
         (
@@ -320,6 +328,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     after_running: !running.is_empty(),
                     live,
                     waiting,
+                    passing: passing.contains(&g.id),
                     others: &others,
                     milestones: &ms_list,
                     milestone: leg_ms
@@ -818,6 +827,8 @@ struct QueueCtx<'a> {
     live: bool,
     /// Claude waits for an answer in the terminal; typed keys would go there.
     waiting: bool,
+    /// Sent with Pass now; Claude has not taken the prompt yet.
+    passing: bool,
     /// Sessions this leg can move to.
     others: &'a [(i64, String)],
     /// The project's milestones, and the one this leg is in.
@@ -891,17 +902,22 @@ fn queued_card(
         )
         .on_hover_text(why);
         ui.horizontal(|ui| {
-            let send = ui
-                .add_enabled(q.live && !q.waiting, egui::Button::new("Pass now").small())
-                .on_hover_text(
-                    "Send it to Claude now as a plain prompt; the running leg keeps going",
-                )
-                .on_disabled_hover_text(if q.waiting {
-                    WAITING_HINT
-                } else {
-                    "Open the session first"
-                });
-            if send.clicked() {
+            if q.passing {
+                ui.label(RichText::new("Sent · waiting for Claude to take it").small().color(TEXT_2()))
+                    .on_hover_text("Claude has the prompt; this card finishes when it shows up in the conversation");
+            }
+            let send = (!q.passing).then(|| {
+                ui.add_enabled(q.live && !q.waiting, egui::Button::new("Pass now").small())
+                    .on_hover_text(
+                        "Send it to Claude now as a plain prompt; the running leg keeps going",
+                    )
+                    .on_disabled_hover_text(if q.waiting {
+                        WAITING_HINT
+                    } else {
+                        "Open the session first"
+                    })
+            });
+            if send.is_some_and(|r| r.clicked()) {
                 *action = Some(CardAction::SendNow(g.id));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

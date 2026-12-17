@@ -419,6 +419,11 @@ impl Engine {
             return Vec::new();
         };
         let text = self.goals[idx].text.clone();
+        // Already on its way: a second click would type it again, and the
+        // hook would queue the copy as a new leg.
+        if self.is_passing(id) {
+            return Vec::new();
+        }
         if self.busy || self.doing_index().is_some() {
             // Claude Code takes a prompt typed mid-turn into the running turn,
             // so the active `/goal` and its leg keep going untouched. The leg
@@ -440,6 +445,11 @@ impl Engine {
             *t = text;
         }
         vec![action]
+    }
+
+    /// A leg sent with Pass now whose prompt Claude has not taken yet.
+    pub fn is_passing(&self, id: i64) -> bool {
+        self.along.iter().any(|(a, _, _)| *a == id)
     }
 
     /// Marks a leg as one the hook moved here from Claude's prompt.
@@ -1030,6 +1040,21 @@ mod tests {
             .filter(|g| g.status == GoalStatus::Queued)
             .count();
         assert_eq!(sent_b, 0, "b is not queued again");
+    }
+
+    #[test]
+    fn pass_now_twice_sends_the_prompt_once() {
+        let mut e = running(&["a", "b"]);
+        let b = e.goals()[1].id;
+        assert_eq!(e.send_goal_now(b), vec![Action::Send("b".into())]);
+        assert!(e.is_passing(b));
+        assert_eq!(
+            e.send_goal_now(b),
+            Vec::new(),
+            "a second click types nothing"
+        );
+        e.on_event(E::UserPrompt("b".into()));
+        assert!(!e.is_passing(b));
     }
 
     #[test]

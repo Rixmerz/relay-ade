@@ -2069,3 +2069,30 @@ fn settings_menu_stays_open_on_clicks_inside() {
     );
     let _ = std::fs::remove_file(&db);
 }
+
+/// A queued card sent with Pass now shows that it is on its way, with no
+/// button to send it a second time.
+#[test]
+fn a_passed_card_shows_sent_instead_of_pass_now() {
+    let (mut app, sid) = app_with_goals(&["running leg", "second leg"]);
+    let actions = app.board(sid).set_autorun(true);
+    app.apply(sid, actions);
+    let second = app.board(sid).goals()[1].id;
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(360.0, 800.0))
+        .with_context_setup(crate::theme::install)
+        .build_ui_state(
+            |ui, app: &mut App| {
+                board::show(app, ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    let _ = h.state_mut().board(sid).send_goal_now(second);
+    h.run_steps(3);
+    assert!(
+        h.query_by_label("Sent · waiting for Claude to take it")
+            .is_some()
+    );
+    assert!(h.query_by_label("Pass now").is_none());
+}
