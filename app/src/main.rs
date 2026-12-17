@@ -20,6 +20,7 @@ mod term;
 mod theme;
 #[cfg(test)]
 mod ui_tests;
+#[cfg(target_os = "linux")]
 mod wl_drop;
 
 use eframe::egui;
@@ -182,9 +183,16 @@ fn current_exe_path() -> Option<String> {
     )
 }
 
+/// The desktop's "open with the default program" command.
+pub(crate) const OPENER: &str = if cfg!(target_os = "macos") {
+    "open"
+} else {
+    "xdg-open"
+};
+
 /// Opens a file, folder or link with the desktop's default program.
 pub(crate) fn open_path(target: &str) {
-    if let Err(e) = std::process::Command::new("xdg-open").arg(target).spawn() {
+    if let Err(e) = std::process::Command::new(OPENER).arg(target).spawn() {
         log::warn!("cannot open {target}: {e}");
     }
 }
@@ -1270,7 +1278,14 @@ impl eframe::App for Shell {
     }
 }
 
+/// macOS delivers drops through winit; there is no listener to start.
+#[cfg(not(target_os = "linux"))]
+fn wayland_drop(_cc: &eframe::CreationContext) -> Option<std::sync::mpsc::Receiver<Vec<String>>> {
+    None
+}
+
 /// Starts the Wayland drop listener when the window runs on Wayland.
+#[cfg(target_os = "linux")]
 fn wayland_drop(cc: &eframe::CreationContext) -> Option<std::sync::mpsc::Receiver<Vec<String>>> {
     use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
     let RawDisplayHandle::Wayland(h) = cc.display_handle().ok()?.as_raw() else {
@@ -1410,6 +1425,31 @@ fn leg_progress(ui: &mut egui::Ui, legs: &[relay_core::engine::GoalStatus]) {
     );
 }
 
+/// An app opened from the Dock or Finder gets launchd's bare PATH, without
+/// Homebrew or ~/.local/bin, so `claude` and `hk` would not be found. Take
+/// the PATH the user's login shell sets up instead.
+#[cfg(target_os = "macos")]
+fn login_path() {
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+    let out = std::process::Command::new(shell)
+        .args(["-ilc", "printf %s \"$PATH\""])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    if let Ok(o) = out
+        && o.status.success()
+        && let Ok(path) = String::from_utf8(o.stdout)
+        && let Some(path) = path.lines().last().filter(|p| p.contains('/'))
+    {
+        // SAFETY: called first in main, before any thread starts.
+        unsafe { std::env::set_var("PATH", path) };
+    }
+}
+
+/// A Linux session hands its PATH to the apps it starts.
+#[cfg(not(target_os = "macos"))]
+fn login_path() {}
+
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -1418,6 +1458,7 @@ fn main() -> eframe::Result {
         _ => {}
     }
     env_logger::init();
+    login_path();
     let store = match Store::open(&db_path()) {
         Ok(s) => s,
         Err(e) => {
