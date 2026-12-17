@@ -29,6 +29,9 @@ fn BG() -> Color32 {
 fn FG() -> Color32 {
     crate::theme::TEXT()
 }
+/// Width of the scroll bar strip on the terminal's right edge.
+const SCROLLBAR_W: f32 = 10.0;
+const SCROLLBAR_MIN_THUMB: f32 = 24.0;
 /// Selected text sits on a slate blue: distinct from the baton accent and from
 /// the gray Claude paints behind prompts, dark enough that text keeps contrast.
 
@@ -96,6 +99,9 @@ pub struct Terminal {
     hover_link: Option<Link>,
     /// The open "what to do with this link" menu and where it opened.
     link_menu: Option<(Pos2, Link)>,
+    /// Wheel and trackpad movement not yet worth a whole line. A trackpad
+    /// sends a fraction of a line per frame; rounding each one alone lost it.
+    scroll_acc: f32,
 }
 
 /// A URL or an existing path on screen, and the cells it covers.
@@ -165,7 +171,14 @@ impl Terminal {
             search: None,
             hover_link: None,
             link_menu: None,
+            scroll_acc: 0.0,
         })
+    }
+
+    /// Lines scrolled back from the live screen; 0 is the bottom.
+    #[cfg(test)]
+    pub fn display_offset(&self) -> usize {
+        self.term.lock().grid().display_offset()
     }
 
     pub fn exited(&self) -> bool {
@@ -193,7 +206,10 @@ impl Terminal {
     pub fn show(&mut self, ui: &mut egui::Ui) -> egui::Response {
         let font = term_font(self.font_size, Flags::empty());
         let cell = ui.fonts_mut(|f| Vec2::new(f.glyph_width(&font, 'M'), f.row_height(&font)));
-        let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        let (full, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        // The scroll bar keeps its strip even when hidden, so the column
+        // count does not change when history appears.
+        let (rect, bar) = full.split_left_right_at_x(full.right() - SCROLLBAR_W);
         if resp.clicked() || resp.drag_started() {
             resp.request_focus();
         }
@@ -237,6 +253,7 @@ impl Terminal {
             }
         }
         self.paint(ui, rect, cell, resp.has_focus());
+        self.scrollbar(ui, bar, resp.id);
         self.link_menu_ui(ui, resp.id, opened_menu);
         if self.search.is_some() {
             self.search_bar(ui, rect, &resp);
@@ -516,7 +533,10 @@ impl Terminal {
 
     fn handle_scroll(&mut self, ui: &egui::Ui, cell_h: f32) {
         let dy = ui.input(|i| i.smooth_scroll_delta.y);
-        let lines = (dy / cell_h).round() as i32;
+        self.scroll_acc += dy / cell_h;
+        let whole = self.scroll_acc.trunc();
+        self.scroll_acc -= whole;
+        let lines = whole as i32;
         if lines == 0 {
             return;
         }
@@ -527,6 +547,57 @@ impl Terminal {
         } else {
             self.term.lock().scroll_display(Scroll::Delta(lines));
         }
+    }
+
+    /// A bar beside the terminal for its scrollback: the thumb shows where
+    /// the view is, and a click or drag on the bar jumps there. Hidden while
+    /// there is no history, or a full-screen program owns the screen.
+    fn scrollbar(&mut self, ui: &egui::Ui, bar: Rect, id: egui::Id) {
+        let (history, alt) = {
+            let term = self.term.lock();
+            (
+                term.grid().history_size(),
+                term.mode().contains(TermMode::ALT_SCREEN),
+            )
+        };
+        if history == 0 || alt {
+            return;
+        }
+        let track = bar.shrink2(Vec2::new(2.0, 4.0));
+        let lines = self.size.lines.max(1);
+        let thumb_h = (track.height() * lines as f32 / (history + lines) as f32)
+            .clamp(SCROLLBAR_MIN_THUMB.min(track.height()), track.height());
+        let travel = (track.height() - thumb_h).max(1.0);
+        let resp = ui.interact(bar, id.with("scrollbar"), Sense::click_and_drag());
+        let pressed = resp.is_pointer_button_down_on() || resp.clicked();
+        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()).filter(|_| pressed) {
+            // The thumb's middle follows the pointer; the top of the track is
+            // the oldest line, the bottom the live screen.
+            let t = ((pos.y - track.top() - thumb_h / 2.0) / travel).clamp(0.0, 1.0);
+            let target = ((1.0 - t) * history as f32).round() as i32;
+            let mut term = self.term.lock();
+            let delta = target - term.grid().display_offset() as i32;
+            if delta != 0 {
+                term.scroll_display(Scroll::Delta(delta));
+            }
+        }
+        let offset = self.term.lock().grid().display_offset();
+        let top = track.top() + travel * (1.0 - offset as f32 / history as f32);
+        let thumb = Rect::from_min_size(
+            Pos2::new(track.left(), top),
+            Vec2::new(track.width(), thumb_h),
+        );
+        let active = resp.hovered() || resp.dragged();
+        let painter = ui.painter();
+        if active {
+            painter.rect_filled(track, 3.0, crate::theme::RAISED());
+        }
+        let color = if active {
+            crate::theme::TEXT_2()
+        } else {
+            crate::theme::LINE_FIELD()
+        };
+        painter.rect_filled(thumb, 3.0, color);
     }
 
     /// The grid cell under `pos`, and which half of it.
