@@ -133,7 +133,14 @@ fn is_machine(prompt: &str) -> bool {
     let goal_echo = ["Goal set: ", "Goal cleared: ", "No goal set"]
         .iter()
         .any(|p| first.starts_with(p));
-    tagged || goal_echo || (first.contains("plugin sent a message") && first.starts_with("The "))
+    // hook-n-hooks submits the agent's own next prompt after a compaction;
+    // the hook sees it bare, without the "plugin sent a message" header the
+    // transcript shows, and it must reach Claude to resume the work.
+    let hk = first.starts_with("[hk] ");
+    tagged
+        || goal_echo
+        || hk
+        || (first.contains("plugin sent a message") && first.starts_with("The "))
 }
 
 /// Present in Relay's runtime folder while the user has turned stacking off:
@@ -235,6 +242,15 @@ mod tests {
         assert!(stacked_text("<system-reminder>x</system-reminder>", true).is_empty());
         assert!(stacked_text("The hook-n-hooks plugin sent a message:\nhi", true).is_empty());
         assert!(stacked_text("Goal set: como va?", true).is_empty());
+        assert!(
+            stacked_text(
+                "[hk] your own prompt to yourself, written before the compaction: install DBreaker",
+                true
+            )
+            .is_empty(),
+            "hk's post-compaction prompt resumes the work"
+        );
+        assert_eq!(stacked_text("[hkx] not hk", true).len(), 1);
         assert!(stacked_text("como va?", true).is_empty());
         assert!(stacked_text("<< look at the log too", true).is_empty());
         assert_eq!(
