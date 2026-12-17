@@ -1,7 +1,9 @@
 //! Updates from GitHub releases: check the latest release, and install it in
-//! place. Linux swaps the running binary for the release's (the old one keeps
-//! running until Relay restarts); macOS downloads the dmg and opens it, since
-//! replacing a signed app bundle from inside it breaks its signature.
+//! place. Linux swaps the running binary for the release's; macOS swaps the
+//! whole Relay.app for the one in the release's dmg (already signed, so the
+//! signature stays whole). Either way the running process keeps the old files
+//! until Relay restarts. A Mac build that does not run from a bundle, or
+//! cannot write it, falls back to opening the dmg.
 //! Relay never restarts itself: that would end every terminal it hosts.
 
 use eframe::egui;
@@ -193,7 +195,14 @@ fn install(tag: &str, url: &str) -> Result<Status, String> {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let result = if cfg!(target_os = "macos") {
-        open_dmg(tag, url)
+        let bundle = std::env::current_exe().ok().and_then(|e| bundle_of(&e));
+        match bundle {
+            Some(app) => replace_bundle(tag, url, &dir, &app).or_else(|e| {
+                log::warn!("in-place update failed, opening the dmg: {e}");
+                open_dmg(tag, url)
+            }),
+            None => open_dmg(tag, url),
+        }
     } else {
         std::env::current_exe()
             .map_err(|e| e.to_string())
@@ -201,6 +210,65 @@ fn install(tag: &str, url: &str) -> Result<Status, String> {
     };
     let _ = std::fs::remove_dir_all(&dir);
     result
+}
+
+/// The `.app` bundle an executable at `X.app/Contents/MacOS/bin` runs from.
+fn bundle_of(exe: &Path) -> Option<PathBuf> {
+    let app = exe.parent()?.parent()?.parent()?;
+    let is_app = app.extension().is_some_and(|e| e == "app")
+        && exe.parent()?.file_name()? == "MacOS"
+        && exe.parent()?.parent()?.file_name()? == "Contents";
+    is_app.then(|| app.to_path_buf())
+}
+
+/// Mounts the dmg, copies its Relay.app beside `app`, then swaps the two by
+/// rename so `app` is never half written. The old bundle is removed last.
+fn replace_bundle(tag: &str, url: &str, dir: &Path, app: &Path) -> Result<Status, String> {
+    let dmg = dir.join("relay.dmg");
+    curl(&["-o", &dmg.to_string_lossy(), url])?;
+    let mount = dir.join("mnt");
+    run(Command::new("hdiutil")
+        .args(["attach", "-nobrowse", "-readonly", "-quiet", "-mountpoint"])
+        .arg(&mount)
+        .arg(&dmg))?;
+    let staged = app.with_extension("app-new");
+    let _ = std::fs::remove_dir_all(&staged);
+    // ditto keeps the bundle's signature, extended attributes and symlinks.
+    let copied = run(Command::new("ditto")
+        .arg(mount.join("Relay.app"))
+        .arg(&staged));
+    let _ = run(Command::new("hdiutil")
+        .args(["detach", "-quiet"])
+        .arg(&mount));
+    copied?;
+    let checked = run(Command::new("codesign")
+        .args(["--verify", "--deep"])
+        .arg(&staged));
+    if let Err(e) = checked {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(format!("the new Relay.app failed its signature check: {e}"));
+    }
+    let old = app.with_extension("app-old");
+    let _ = std::fs::remove_dir_all(&old);
+    std::fs::rename(app, &old).map_err(|e| format!("could not move {}: {e}", app.display()))?;
+    if let Err(e) = std::fs::rename(&staged, app) {
+        let _ = std::fs::rename(&old, app);
+        return Err(format!("could not install the new Relay.app: {e}"));
+    }
+    let _ = std::fs::remove_dir_all(&old);
+    Ok(Status::Installed { tag: tag.into() })
+}
+
+/// Runs a command and turns a failure into its stderr.
+fn run(cmd: &mut Command) -> Result<(), String> {
+    let out = cmd
+        .output()
+        .map_err(|e| format!("could not run {cmd:?}: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
 }
 
 fn open_dmg(tag: &str, url: &str) -> Result<Status, String> {
@@ -366,6 +434,45 @@ mod tests {
         swap(&new, &exe).unwrap();
         assert_eq!(std::fs::read(&exe).unwrap(), b"v2");
         assert!(!exe.with_extension("new").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn finds_the_bundle_of_an_app_executable() {
+        assert_eq!(
+            bundle_of(Path::new("/Applications/Relay.app/Contents/MacOS/relay")),
+            Some(PathBuf::from("/Applications/Relay.app"))
+        );
+        assert_eq!(bundle_of(Path::new("/home/u/.local/bin/relay")), None);
+        assert_eq!(
+            bundle_of(Path::new("/x/Relay.app/Contents/Resources/relay")),
+            None
+        );
+    }
+
+    /// Installs the real latest release's dmg over a scratch Relay.app.
+    #[test]
+    #[cfg(target_os = "macos")]
+    #[ignore = "downloads the latest release from GitHub; run by hand or in CI"]
+    fn installs_the_latest_release_into_a_bundle() {
+        let (tag, url) = latest().unwrap();
+        let dir = std::env::temp_dir().join(format!("relay-bundle-{}", std::process::id()));
+        let app = dir.join("Relay.app");
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        std::fs::write(app.join("Contents/MacOS/relay"), b"old").unwrap();
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let status = replace_bundle(&tag, &url, &work, &app).unwrap();
+        assert_eq!(status, Status::Installed { tag });
+        let bin = app.join("Contents/MacOS/relay");
+        assert!(std::fs::metadata(&bin).unwrap().len() > 1_000_000);
+        assert!(!dir.join("Relay.app-old").exists());
+        assert!(
+            run(Command::new("codesign")
+                .args(["--verify", "--deep"])
+                .arg(&app))
+            .is_ok()
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
