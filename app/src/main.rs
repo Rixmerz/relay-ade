@@ -770,6 +770,16 @@ impl App {
         ) {
             self.needs_you.remove(&session_id);
         }
+        // Claude took the prompt Relay typed: pressing Enter on it again
+        // would submit whatever sits in the box as a second prompt.
+        if let E::UserPrompt(p) = &ev
+            && self
+                .unsent
+                .get(&session_id)
+                .is_some_and(|(t, _, _)| t.trim() == p.trim())
+        {
+            self.unsent.remove(&session_id);
+        }
         let board = self.board(session_id);
         let before = board.goals().to_vec();
         let actions = board.on_event(ev);
