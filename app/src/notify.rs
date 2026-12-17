@@ -1,5 +1,5 @@
 //! Desktop notifications when a leg finishes, so the user need not watch the
-//! window. Sent through `notify-send`; nothing happens where it is missing.
+//! window. Sent through `notify-send` (osascript on macOS); nothing happens where it is missing.
 
 use relay_core::engine::{Goal, GoalStatus};
 
@@ -36,9 +36,7 @@ pub fn send(title: &str, body: &str) {
     if cfg!(test) || std::env::var_os(QUIET_ENV).is_some() {
         return;
     }
-    let r = std::process::Command::new("notify-send")
-        .args(["--app-name=Relay", "--icon=relay-ade", title, body])
-        .spawn();
+    let r = command(title, body).spawn();
     match r {
         // Wait on a thread, or each notification leaves a zombie process.
         Ok(mut child) => {
@@ -46,6 +44,31 @@ pub fn send(title: &str, body: &str) {
         }
         Err(e) => log::debug!("no desktop notification: {e}"),
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn command(title: &str, body: &str) -> std::process::Command {
+    let mut c = std::process::Command::new("notify-send");
+    c.args(["--app-name=Relay", "--icon=relay-ade", title, body]);
+    c
+}
+
+/// macOS: Notification Center through AppleScript. Title and body travel as
+/// arguments, never inside the script, so no text can change what it runs.
+#[cfg(target_os = "macos")]
+fn command(title: &str, body: &str) -> std::process::Command {
+    let mut c = std::process::Command::new("osascript");
+    c.args([
+        "-e",
+        "on run argv",
+        "-e",
+        "display notification (item 2 of argv) with title (item 1 of argv)",
+        "-e",
+        "end run",
+        title,
+        body,
+    ]);
+    c
 }
 
 #[cfg(test)]

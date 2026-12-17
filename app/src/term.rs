@@ -804,7 +804,10 @@ fn regex_escape(s: &str) -> String {
 
 /// Hands a URL or path to the desktop's opener, without waiting for it.
 fn open(target: &str) {
-    if let Err(e) = std::process::Command::new("xdg-open").arg(target).spawn() {
+    if let Err(e) = std::process::Command::new(crate::OPENER)
+        .arg(target)
+        .spawn()
+    {
         log::warn!("cannot open link: {e}");
     }
 }
@@ -841,8 +844,24 @@ fn run_link_action(ctx: &egui::Context, link: &Link, action: LinkAction) {
     }
 }
 
+/// Shows a file selected in Finder.
+#[cfg(target_os = "macos")]
+fn reveal(target: String) {
+    let path = target
+        .strip_prefix("file://")
+        .unwrap_or(&target)
+        .to_string();
+    if let Err(e) = std::process::Command::new("open")
+        .args(["-R", &path])
+        .spawn()
+    {
+        log::warn!("cannot show {path} in Finder: {e}");
+    }
+}
+
 /// Shows a file selected in the file manager (the FileManager1 D-Bus call
 /// Nautilus, Dolphin, Thunar and Nemo answer); without one, opens its folder.
+#[cfg(not(target_os = "macos"))]
 fn reveal(target: String) {
     std::thread::spawn(move || {
         let path = target
