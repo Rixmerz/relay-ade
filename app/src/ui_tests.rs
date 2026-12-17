@@ -1852,3 +1852,28 @@ fn render_update_available() {
         .unwrap();
     let _ = std::fs::remove_file(&db);
 }
+
+/// Hovering a project's name shows its "⋯", without clicking anything first.
+#[test]
+fn project_dots_show_on_hover() {
+    let db = std::env::temp_dir().join(format!("relay-dots-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&db);
+    {
+        let store = Store::open(&db).unwrap();
+        let p = store.add_project("dotsproject").unwrap();
+        let r = store.add_route(p, "/usr").unwrap();
+        store.add_session(r, "shell", None).unwrap();
+    }
+    let path = db.clone();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1300.0, 600.0))
+        .with_context_setup(crate::theme::install)
+        .build_eframe(move |_| App::new(Store::open(&path).unwrap()));
+    h.run_steps(2);
+    let before = h.query_all_by_label("⋯").count();
+    h.get_by_label("dotsproject").hover();
+    h.run_steps(3);
+    let after = h.query_all_by_label("⋯").count();
+    assert_eq!(after, before + 1, "hovering the project row shows its ⋯");
+    let _ = std::fs::remove_file(&db);
+}
