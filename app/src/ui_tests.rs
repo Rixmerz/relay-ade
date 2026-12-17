@@ -1813,3 +1813,42 @@ fn ctrl_shift_k_focuses_the_sidebar_filter() {
     assert_eq!(inputs(&h), 1);
     assert!(h.get_by_role(egui::accesskit::Role::TextInput).is_focused());
 }
+
+/// Renders the update button in the top bar and the update row in the
+/// sidebar menu while a newer release waits.
+#[test]
+#[ignore = "writes a screenshot to target/; run by hand"]
+fn render_update_available() {
+    let db = std::env::temp_dir().join(format!("relay-update-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&db);
+    let sid = {
+        let store = Store::open(&db).unwrap();
+        let p = store.add_project("relay").unwrap();
+        let r = store
+            .add_route(p, &std::env::temp_dir().to_string_lossy())
+            .unwrap();
+        store.add_session(r, "shell", None).unwrap()
+    };
+    let path = db.clone();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1200.0, 520.0))
+        .with_context_setup(crate::theme::install)
+        .build_eframe(move |_| App::new(Store::open(&path).unwrap()));
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    app.open_session(&ctx, sid);
+    app.update.set(crate::update::Status::Available {
+        tag: "v0.2.2".into(),
+        url: String::new(),
+    });
+    h.run_steps(3);
+    assert!(h.query_by_label("Update to v0.2.2").is_some());
+    h.get_all_by_label("⋯").next().unwrap().click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Install v0.2.2").is_some());
+    h.render()
+        .expect("render")
+        .save("../target/update-available.png")
+        .unwrap();
+    let _ = std::fs::remove_file(&db);
+}
