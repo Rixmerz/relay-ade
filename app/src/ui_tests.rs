@@ -2036,3 +2036,36 @@ fn claude_starts_classic_unless_a_variable_says_otherwise() {
         None
     );
 }
+
+/// The Projects ⋯ settings menu stays open while it is used, so "Check for
+/// updates" and then "Install" take two clicks, not a reopen in between.
+#[test]
+fn settings_menu_stays_open_on_clicks_inside() {
+    let db = std::env::temp_dir().join(format!("relay-menu-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&db);
+    {
+        let store = Store::open(&db).unwrap();
+        store.add_project("menuproject").unwrap();
+    }
+    let path = db.clone();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1300.0, 600.0))
+        .with_context_setup(crate::theme::install)
+        .build_eframe(move |_| App::new(Store::open(&path).unwrap()));
+    h.run_steps(2);
+    h.get_all_by_label("⋯").next().unwrap().click();
+    h.run_steps(3);
+    h.get_by_label("Check for updates daily").click();
+    h.run_steps(3);
+    assert!(
+        h.query_by_label("Check for updates daily").is_some(),
+        "the menu closed after a click inside it"
+    );
+    h.get_by_label("menuproject").click();
+    h.run_steps(3);
+    assert!(
+        h.query_by_label("Check for updates daily").is_none(),
+        "a click outside closes it"
+    );
+    let _ = std::fs::remove_file(&db);
+}
