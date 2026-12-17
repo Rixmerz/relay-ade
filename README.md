@@ -23,7 +23,10 @@ babysitting it. It rests on six rules.
 2. **One leg, one verifiable goal.** Each leg is sent as `/goal <condition>`,
    so Claude's own evaluator decides when it is met. Write legs as outcomes
    you could check ("the login redirect returns to the page you came from"),
-   not as activities ("work on login").
+   not as activities ("work on login"). A short leg is fine: Relay adds a
+   fixed clause to what it sends, so the evaluator marks the leg met only
+   when Claude's closing message names the checks it ran and their results.
+   The card keeps your text as typed.
 3. **Milestones follow the kind of project.** Legs are grouped into the usual
    path for the folder: Spec → Core → Tests → Release for Rust, Sections →
    Responsive → Performance → Publish for a Shopify theme, Outline → Draft →

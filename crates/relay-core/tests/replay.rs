@@ -1,6 +1,6 @@
 //! Replays a real transcript (trimmed) recorded while relay drove two goals.
 
-use relay_core::engine::{Action, Engine, GoalStatus};
+use relay_core::engine::{Action, Engine, GOAL_PROOF, GoalStatus};
 use relay_core::transcript::parse_line;
 
 const FIXTURE: &str = include_str!("fixtures/two_goals_then_clear.jsonl");
@@ -23,11 +23,13 @@ fn real_transcript_drives_board_and_queue_stays_usable() {
             _ => None,
         })
         .collect();
+    // The fixture predates the proof clause: its conditions echo back without
+    // it, as a session started by an older relay would, and still match.
     assert_eq!(
         texts,
         [
-            "/goal Run: echo alpha. Goal met when alpha printed.",
-            "/goal Run: echo beta. Goal met when beta printed.",
+            &format!("/goal Run: echo alpha. Goal met when alpha printed.{GOAL_PROOF}"),
+            &format!("/goal Run: echo beta. Goal met when beta printed.{GOAL_PROOF}"),
             "/goal clear",
         ]
     );
@@ -43,6 +45,6 @@ fn real_transcript_drives_board_and_queue_stays_usable() {
     );
     assert_eq!(
         e.add_goal("third"),
-        vec![Action::Send("/goal third".into())]
+        vec![Action::Send(format!("/goal third{GOAL_PROOF}"))]
     );
 }
