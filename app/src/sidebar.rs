@@ -27,7 +27,12 @@ pub struct SidebarState {
     pub armed: Option<(Target, Instant)>,
     /// A project whose name is being edited in place, and the draft.
     pub(crate) renaming: Option<(i64, String)>,
+    /// Text typed in the sidebar's filter; empty shows everything.
+    pub(crate) filter: String,
 }
+
+/// The filter field appears once the sidebar holds this many sessions.
+const FILTER_FROM: usize = 6;
 
 /// The "New project" dialog: a name and the folder its sessions run in.
 #[derive(Default)]
@@ -180,6 +185,39 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 if toggle.changed() {
                     app.set_stacking(stacking);
                 }
+                let mut quiet = app.notify_needs_only();
+                let toggle = theme::with_marks(ui, |ui| {
+                    ui.checkbox(&mut quiet, "Notify only when Claude needs you")
+                })
+                .on_hover_text("Finished legs stay silent; a permission or a question still notifies");
+                if toggle.changed() {
+                    let r = app
+                        .store
+                        .set_setting(crate::NOTIFY_NEEDS_ONLY, if quiet { "1" } else { "0" });
+                    app.report(r);
+                }
+                let mut phone = app.phone_enabled();
+                let toggle = theme::with_marks(ui, |ui| ui.checkbox(&mut phone, "Phone page"))
+                    .on_hover_text(
+                        "A page with each queue and a Pass now button. It listens on this computer only \
+                         (127.0.0.1) and needs its secret link; reach it from a phone through a tunnel \
+                         such as Tailscale or SSH. Turning it off stops it at once.",
+                    );
+                if toggle.changed() {
+                    let r = app.store.set_setting(crate::phone::ENABLED, if phone { "1" } else { "0" });
+                    app.report(r);
+                    if phone {
+                        app.start_phone();
+                    } else {
+                        crate::phone::ON.store(false, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                if phone
+                    && let Some(link) = app.phone_addr.clone()
+                    && ui.button("Copy the phone link").on_hover_text(&link).clicked()
+                {
+                    ui.ctx().copy_text(link);
+                }
                 let mut light = theme::is_light();
                 if theme::with_marks(ui, |ui| ui.checkbox(&mut light, "Light theme")).changed() {
                     theme::set_light(ui.ctx(), light);
@@ -206,6 +244,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 open_new_project(app);
             }
         });
+        return;
+    }
+    filter_field(app, ui);
+    let q = app.ui_state.filter.trim().to_string();
+    let projects: Vec<_> = projects
+        .into_iter()
+        .filter(|p| q.is_empty() || project_matches(app, p, &q))
+        .collect();
+    if projects.is_empty() {
+        theme::empty_state(ui, "No project or session matches.");
         return;
     }
     egui::ScrollArea::vertical()
@@ -517,6 +565,33 @@ fn rename_field(app: &mut App, ui: &mut egui::Ui, project_id: i64) -> bool {
     true
 }
 
+/// The filter field, shown once the sidebar is long enough to need it.
+/// Ctrl+Shift+P searches the same sessions from anywhere.
+fn filter_field(app: &mut App, ui: &mut egui::Ui) {
+    let total = app.all_sessions().len();
+    if total < FILTER_FROM && app.ui_state.filter.is_empty() {
+        return;
+    }
+    ui.add(
+        egui::TextEdit::singleline(&mut app.ui_state.filter)
+            .hint_text("Filter projects and sessions")
+            .desired_width(f32::INFINITY),
+    );
+    ui.add_space(4.0);
+}
+
+/// A project stays when its name or one of its sessions' names matches.
+fn project_matches(app: &App, p: &relay_store::Project, q: &str) -> bool {
+    crate::palette::matches(&p.name, q)
+        || app
+            .store
+            .routes(p.id)
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|r| app.store.sessions(r.id).unwrap_or_default())
+            .any(|s| crate::palette::matches(&s.name, q))
+}
+
 fn session_ids_of_project(app: &App, project_id: i64) -> Vec<i64> {
     let routes = app.store.routes(project_id).unwrap_or_default();
     routes
@@ -541,10 +616,24 @@ fn routes(app: &mut App, ui: &mut egui::Ui, project_id: i64) {
         if !single {
             route_row(app, ui, &r);
         }
+        let q = app.ui_state.filter.trim().to_string();
+        let whole = q.is_empty() || crate::palette::matches(&project_name(app, project_id), &q);
         for s in app.store.sessions(r.id).unwrap_or_default() {
-            session_row(app, ui, &s);
+            if whole || crate::palette::matches(&s.name, &q) {
+                session_row(app, ui, &s);
+            }
         }
     }
+}
+
+fn project_name(app: &App, project_id: i64) -> String {
+    app.store
+        .projects()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|p| p.id == project_id)
+        .map(|p| p.name)
+        .unwrap_or_default()
 }
 
 /// What a folder's menu offers besides removing it; a project with one

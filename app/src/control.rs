@@ -168,6 +168,26 @@ fn handle(app: &mut App, verb: &str, c: &Value) -> Answer {
             Ok(json!({"ok": true}))
         }
         "card" => card(app, c),
+        "plan" => {
+            let sid = session_arg(app, c)?;
+            app.plan = Some(crate::plan::parse(sid, c)?);
+            Ok(
+                json!({"ok": true, "note": "shown to the user as a draft; nothing is queued until they approve it"}),
+            )
+        }
+        "shift" => match str_arg(c, "do")? {
+            "start" => Ok(json!({"running": app.start_shift()})),
+            "end" => {
+                app.end_shift();
+                Ok(json!({"ok": true}))
+            }
+            other => Err(format!("unknown shift {other:?}; use do=start|end")),
+        },
+        "plan_approve" => {
+            let d = app.plan.take().ok_or("no plan is waiting")?;
+            app.approve_plan(&d);
+            Ok(json!({"ok": true}))
+        }
         "autorun" => {
             let sid = session_arg(app, c)?;
             let on = c["on"].as_bool().ok_or("missing \"on\"")?;
@@ -236,6 +256,13 @@ fn card(app: &mut App, c: &Value) -> Answer {
         "edit" => CardAction::Edit(need()?, str_arg(c, "text")?.to_string()),
         "prompt" => CardAction::AsPrompt(need()?, true),
         "goal" => CardAction::AsPrompt(need()?, false),
+        "rewind" => CardAction::Rewind(need()?),
+        "handoff" => {
+            let to = c["to"]
+                .as_i64()
+                .ok_or("missing \"to\": the session to hand off to")?;
+            CardAction::HandOff(need()?, to)
+        }
         other => return Err(format!("unknown card action {other:?}")),
     };
     let refused = matches!(action, CardAction::SendNow(_)) && app.dialog_open(sid);
@@ -363,14 +390,31 @@ Commands (session defaults to the selected one):
   open session=N | select session=N
   add session=N text=T                  a leg added in Relay
   stack session=N text=T                a leg as the hook writes it
-  card session=N action=pass|delete|retry|halt|move|edit|prompt|goal id=N [to=N] [text=T]
+  card session=N action=pass|delete|retry|halt|move|edit|prompt|goal|rewind|handoff id=N [to=N] [text=T]
   autorun session=N on=true|false
   type session=N text=T [enter=false]   typed into the terminal like a person
   key session=N key=esc|enter|ctrl-c|ctrl-u|up|down
   screen session=N                      the terminal's visible text
+  --json '{"cmd":"plan","goal":G,"milestones":[{"name":N,"gate":CMD,"legs":[...]}]}'
+                                        propose a plan; the user approves it
+  plan_approve                          approve the waiting plan (tests)
+  shift do=start|end                    night shift; end shows its report
+
+Inside a Relay session, session defaults to that session.
 
 Run a test instance apart from your own with RELAY_DATA_DIR and
 RELAY_RUNTIME_DIR, and point --socket at its runtime folder."#;
+
+/// Inside a Relay session, a request without "session" means that session.
+fn with_own_session(mut request: Value) -> Value {
+    let own = std::env::var("RELAY_SESSION_ID")
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok());
+    if let (Some(id), Some(map)) = (own, request.as_object_mut()) {
+        map.entry("session").or_insert(json!(id));
+    }
+    request
+}
 
 /// The `relay ctl` client. Returns the process exit code.
 pub fn client(args: &[String]) -> i32 {
@@ -416,6 +460,7 @@ pub fn client(args: &[String]) -> i32 {
             Value::Object(req)
         }
     };
+    let request = with_own_session(request);
     let mut stream = match UnixStream::connect(&socket) {
         Ok(s) => s,
         Err(e) => {

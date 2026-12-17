@@ -110,7 +110,8 @@ milestones view lists them as not installed. Relay never changes either.
   on the milestone); after 2 fixes it stops adding them and marks the milestone "Needs you". A
   check that cannot run (missing tool, 10 min timeout) marks it "Not checked".
 - **Earlier conversations**: adding a folder Claude already worked in lists
-  its conversations by Claude's title; the ones you tick become sessions,
+  its conversations by Claude's title, with how long ago and how many
+  prompts each had; the ones you tick become sessions,
   and none launches until you click it ("Earlier conversations…" in the
   folder's ⋯ menu opens the list again).
 - **Split view**: a second terminal beside the first ("Open beside").
@@ -133,7 +134,37 @@ milestones view lists them as not installed. Relay never changes either.
   underline under the pointer; a click offers "Open in browser" or "Open" /
   "Show in file manager" / "Copy", Ctrl+click opens at once.
 - **Desktop notifications** when a leg finishes while Relay is in the
-  background.
+  background, and once when Claude waits on you. "Notify only when Claude
+  needs you" (Projects ⋯) silences finished legs.
+- **Plans for large goals**: type one under Milestones ("migrate the API to
+  Axum") and Claude splits it into milestones, checkable legs and the check
+  of each, following the good-practices rules. It arrives as a draft
+  (`relay ctl plan`): untick what to leave out, then approve. Nothing queues
+  before that, so the agent never signs off on its own definition of done.
+  "Use the migration path" starts from Spec of current behavior → Port 1:1 →
+  UI parity → Backend parity → Test coverage → Real-world tests → Load tests
+  → Local deploy.
+- **Night shift** (palette): open sessions with queued legs run them on
+  their own. Back at the window, "While you were away" lists what finished,
+  which milestones failed their check twice and which sessions wait on you.
+- **Undo a leg**: when a leg starts in a git folder, Relay notes HEAD and a
+  snapshot of uncommitted work. "Undo this leg" in a finished card's ⋯ menu
+  resets the folder there and queues the leg again; what the folder held is
+  stashed first (`git stash list`).
+- **Hand off**: a finished card's ⋯ → "Hand off to" queues its outcome and
+  changed files in another session as a prompt.
+- **Same-file warning**: the legs panel warns when another session in the
+  folder edited the same files in the last 6 hours; All sessions lists the
+  files touched in the last day and by which sessions.
+- **Stack templates**: "Save as one stack" in Add legs keeps several legs as
+  one template (`run the tests → fix what fails → commit`) that queues them
+  in order.
+- **Phone page** (Projects ⋯): each queue with a Pass now button. It listens
+  on 127.0.0.1 only (port 8765, or the next free one) and needs its secret
+  link ("Copy the phone link"); reach it through a tunnel such as Tailscale
+  or SSH. Turning it off stops it at once.
+- The sidebar gets a filter once it holds six sessions; finished legs past
+  the latest three fold under "N earlier".
 
 ## Keys
 

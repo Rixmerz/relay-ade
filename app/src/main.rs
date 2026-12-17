@@ -9,8 +9,12 @@ mod milestones;
 mod notify;
 mod overview;
 mod palette;
+mod phone;
+mod plan;
 mod resume;
+mod rewind;
 mod session;
+mod shift;
 mod sidebar;
 mod term;
 mod theme;
@@ -34,6 +38,8 @@ const LAST_SESSION: &str = "last_session";
 const OPEN_SESSIONS: &str = "open_sessions";
 /// "1" when sessions that were running at exit relaunch on start.
 pub(crate) const REOPEN: &str = "reopen_sessions";
+/// "1": desktop notices only when Claude waits on the user.
+pub(crate) const NOTIFY_NEEDS_ONLY: &str = "notify_needs_only";
 /// "light" or "dark".
 pub(crate) const THEME: &str = "theme";
 /// "off" when the user turned prompt stacking off; on by default.
@@ -141,6 +147,12 @@ pub struct App {
     pub(crate) split: Option<i64>,
     /// The milestones view replaces the terminal while open.
     pub(crate) milestones_view: milestones::ViewState,
+    /// A plan Claude proposed, waiting for the user's approval.
+    pub(crate) plan: Option<plan::Draft>,
+    /// The night shift's report, while it is shown.
+    pub(crate) shift_report: Option<shift::Report>,
+    /// The phone page's link, once it listens.
+    pub(crate) phone_addr: Option<String>,
     /// For worker threads (gates) to wake the UI when they answer.
     pub(crate) egui_ctx: Option<egui::Context>,
     pub(crate) intro: intro::IntroState,
@@ -254,6 +266,9 @@ impl App {
             overview: false,
             split: None,
             milestones_view: Default::default(),
+            plan: None,
+            shift_report: None,
+            phone_addr: None,
             egui_ctx: None,
             intro: Default::default(),
             control: None,
@@ -354,6 +369,71 @@ impl App {
             .checked_add(jiff::SignedDuration::try_from(left).ok()?)
             .ok()?;
         Some(when.strftime("%H:%M").to_string())
+    }
+
+    fn any_leg_running(&mut self) -> bool {
+        self.live_ids()
+            .into_iter()
+            .any(|id| self.board(id).doing().is_some())
+    }
+
+    /// Records where the running leg started in git, once per leg, so it can
+    /// be undone later.
+    fn note_leg_start(&mut self, session_id: i64) {
+        let Some(gid) = self.board(session_id).doing().map(|g| g.id) else {
+            return;
+        };
+        let key = rewind::key(session_id, gid);
+        if self.store.setting(&key).ok().flatten().is_some() {
+            return;
+        }
+        let Some((_, dir)) = self.store.session_place(session_id).ok().flatten() else {
+            return;
+        };
+        if let Some(snap) = rewind::snapshot(std::path::Path::new(&dir)) {
+            let r = self.store.set_setting(&key, &snap);
+            self.report(r);
+        }
+    }
+
+    /// Undoes a finished leg in its folder and queues it again.
+    pub(crate) fn rewind_leg(&mut self, session_id: i64, goal_id: i64) {
+        let snap = self
+            .store
+            .setting(&rewind::key(session_id, goal_id))
+            .ok()
+            .flatten();
+        let place = self.store.session_place(session_id).ok().flatten();
+        let (Some(snap), Some((_, dir))) = (snap, place) else {
+            self.error = Some("No starting point was recorded for this leg (not a git folder, or it ran before Relay kept them)".into());
+            return;
+        };
+        let leg = self
+            .board(session_id)
+            .goals()
+            .iter()
+            .find(|g| g.id == goal_id)
+            .map(|g| g.text.clone())
+            .unwrap_or_default();
+        match rewind::rewind(std::path::Path::new(&dir), &snap, &leg) {
+            Ok(note) => {
+                self.trace
+                    .push(session_id, format!("rewound leg {goal_id}: {note}"));
+                let actions = self.board(session_id).retry(goal_id);
+                self.apply(session_id, actions);
+            }
+            Err(e) => self.error = Some(format!("Could not undo the leg: {e}")),
+        }
+    }
+
+    /// "Notify only when Claude needs you": finished legs stay silent.
+    pub(crate) fn notify_needs_only(&self) -> bool {
+        self.store
+            .setting(NOTIFY_NEEDS_ONLY)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("1")
     }
 
     /// Notifies on the desktop unless the user is already looking at it.
@@ -537,6 +617,7 @@ impl App {
         if let Some(l) = self.live.get(&session_id) {
             l.input.actions(actions);
         }
+        self.note_leg_start(session_id);
         self.persist(session_id);
     }
 
@@ -569,7 +650,10 @@ impl App {
                     continue;
                 }
                 Incoming::NeedsYou(msg) => {
-                    self.notify_unless_seen(session_id, "Relay: Claude needs you", &msg);
+                    // One notice per wait: Claude repeats its idle prompt.
+                    if !self.needs_you.contains_key(&session_id) {
+                        self.notify_unless_seen(session_id, "Relay: Claude needs you", &msg);
+                    }
                     self.needs_you.insert(session_id, msg);
                     Vec::new()
                 }
@@ -667,7 +751,8 @@ impl App {
             .iter()
             .any(|g| g.status == done && !before.iter().any(|b| b.id == g.id && b.status == done));
         let limited = board.rate_limited().map(str::to_string);
-        if let Some((title, body)) = note.filter(|_| !self.window_focused) {
+        let quiet = self.notify_needs_only();
+        if let Some((title, body)) = note.filter(|_| !self.window_focused && !quiet) {
             notify::send(&title, &body);
         }
         if let Some(msg) = limited.filter(|_| !self.limit_until.contains_key(&session_id)) {
@@ -1210,7 +1295,16 @@ impl eframe::App for App {
         if self.egui_ctx.is_none() {
             self.egui_ctx = Some(ui.ctx().clone());
         }
-        self.window_focused = ui.input(|i| i.viewport().focused.unwrap_or(true));
+        let focused = ui.input(|i| i.viewport().focused.unwrap_or(true));
+        // Back at the window after a shift whose queues all stopped: report.
+        if focused
+            && !self.window_focused
+            && self.shift_since().is_some()
+            && !self.any_leg_running()
+        {
+            self.end_shift();
+        }
+        self.window_focused = focused;
         self.last_frame = std::time::Instant::now();
         self.shortcuts(ui);
         control::drain(self);
@@ -1271,6 +1365,8 @@ impl eframe::App for App {
                     .show(ui, |ui| self.center(ui));
             });
         palette::show(self, ui.ctx());
+        plan::dialog(self, ui.ctx());
+        shift::dialog(self, ui.ctx());
         intro::show(self, ui.ctx());
         if self.flag_pending {
             ui.ctx()
@@ -1346,6 +1442,9 @@ fn main() -> eframe::Result {
             app.wl_dropped = wayland_drop(cc);
             app.egui_ctx = Some(cc.egui_ctx.clone());
             app.sync_stacking();
+            if app.phone_enabled() {
+                app.start_phone();
+            }
             app.reopen(&cc.egui_ctx);
             if !matches!(app.store.setting(intro::SEEN), Ok(Some(_))) {
                 intro::open(&mut app);

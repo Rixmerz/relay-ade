@@ -70,6 +70,19 @@ impl Kind {
     }
 }
 
+/// The path for moving a system to a new stack: each step proves the new one
+/// behaves like the old before the next starts.
+pub const MIGRATION: [&str; 8] = [
+    "Spec of current behavior",
+    "Port 1:1",
+    "UI parity",
+    "Backend parity",
+    "Test coverage",
+    "Real-world tests",
+    "Load tests",
+    "Local deploy",
+];
+
 /// Rule files that load in every project.
 pub const ALWAYS_RULES: [&str; 4] = ["general.md", "repo.md", "secrets.md", "workflow.md"];
 
