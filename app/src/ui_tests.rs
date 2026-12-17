@@ -1877,3 +1877,89 @@ fn project_dots_show_on_hover() {
     assert_eq!(after, before + 1, "hovering the project row shows its ⋯");
     let _ = std::fs::remove_file(&db);
 }
+
+/// A terminal printing 500 lines, for the scroll tests.
+fn scrolled_terminal() -> egui_kittest::Harness<'static, crate::term::Terminal> {
+    use crate::term::{Launch, Terminal};
+    let launch = Launch {
+        cwd: std::env::temp_dir(),
+        program: Some(("sh".into(), vec!["-c".into(), "seq 1 500; sleep 30".into()])),
+        env: Default::default(),
+    };
+    let ctx = egui::Context::default();
+    let term = Terminal::spawn(&ctx, launch, 98).unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(400.0, 300.0))
+        .with_context_setup(crate::theme::install)
+        .build_ui_state(
+            |ui, t: &mut Terminal| {
+                t.show(ui);
+            },
+            term,
+        );
+    h.run_steps(2);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    h.run_steps(2);
+    h
+}
+
+/// A trackpad sends a fraction of a line per event (macOS): those add up
+/// to a scroll instead of each rounding to nothing.
+#[test]
+fn small_trackpad_scrolls_add_up() {
+    let mut h = scrolled_terminal();
+    h.event(egui::Event::PointerMoved(egui::pos2(150.0, 150.0)));
+    for _ in 0..30 {
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 3.0),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Trackpad,
+        });
+        h.step();
+    }
+    h.run_steps(20);
+    assert!(
+        h.state().display_offset() >= 3,
+        "offset {}",
+        h.state().display_offset()
+    );
+}
+
+/// Clicking the top of the scroll bar jumps to the oldest lines; the bottom
+/// returns to the live screen.
+#[test]
+fn scrollbar_click_jumps() {
+    let mut h = scrolled_terminal();
+    // The harness Ui has an 8 px margin; the bar is the last 10 px inside it.
+    let x = 400.0 - 8.0 - 5.0;
+    h.event(egui::Event::PointerMoved(egui::pos2(x, 10.0)));
+    h.step();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos: egui::pos2(x, 10.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+    }
+    h.run_steps(2);
+    let top = h.state().display_offset();
+    assert!(top > 400, "offset after clicking the top: {top}");
+    let y = 300.0 - 10.0;
+    h.event(egui::Event::PointerMoved(egui::pos2(x, y)));
+    h.step();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos: egui::pos2(x, y),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+    }
+    h.run_steps(2);
+    assert_eq!(h.state().display_offset(), 0);
+}
