@@ -1,30 +1,63 @@
-//! "Resume a conversation?": before a session's first launch, lists the Claude
-//! conversations already saved for its folder so one can be picked up.
+//! A folder's earlier Claude conversations. When a folder joins Relay, the
+//! ones it already has show up as sessions in the sidebar, so a click picks
+//! one up (`claude --resume`) instead of starting from nothing.
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
-
-use eframe::egui::{self, RichText};
+use std::time::SystemTime;
 
 use crate::App;
-use crate::theme::{self, MUTED, TEXT, TEXT_2};
 
-/// How many past conversations the dialog offers, newest first.
+/// How many earlier conversations a folder brings in, newest first.
 const MAX_SHOWN: usize = 8;
-/// Lines read from a transcript looking for its first prompt.
+/// Lines read from a transcript looking for its title and first prompt.
 const MAX_LINES: usize = 400;
+/// Session names longer than this are cut with an ellipsis.
+const NAME_MAX: usize = 40;
 
 /// A conversation Claude saved for the folder.
 pub struct Past {
     pub uuid: String,
     pub prompt: String,
-    pub branch: Option<String>,
-    pub age: Duration,
+    /// The title Claude gave the conversation, when it named one.
+    pub title: Option<String>,
 }
 
-pub fn asked_key(session_id: i64) -> String {
-    format!("resume_asked:{session_id}")
+impl Past {
+    /// The sidebar name: Claude's title, else the first prompt, cut short.
+    pub fn name(&self) -> String {
+        let full = self.title.as_deref().unwrap_or(&self.prompt);
+        if full.chars().count() <= NAME_MAX {
+            return full.to_string();
+        }
+        let cut: String = full.chars().take(NAME_MAX - 1).collect();
+        format!("{}…", cut.trim_end())
+    }
+}
+
+impl App {
+    /// Adds the folder's earlier conversations that no session of it holds
+    /// yet, newest first. Returns how many were added.
+    pub(crate) fn import_past(&mut self, route_id: i64, dir: &Path) -> usize {
+        let held: Vec<String> = self
+            .store
+            .sessions(route_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|s| s.claude_id)
+            .collect();
+        let mut added = 0;
+        for p in past_sessions(dir) {
+            if held.contains(&p.uuid) {
+                continue;
+            }
+            let r = self.store.add_session(route_id, &p.name(), Some(&p.uuid));
+            if self.report(r).is_some() {
+                added += 1;
+            }
+        }
+        added
+    }
 }
 
 /// Claude keeps a folder's transcripts under `~/.claude/projects/<slug>`,
@@ -38,11 +71,10 @@ fn project_dir(dir: &Path) -> Option<PathBuf> {
     Some(dirs::home_dir()?.join(".claude/projects").join(slug))
 }
 
-pub fn past_sessions(dir: &Path, skip: Option<&str>) -> Vec<Past> {
+pub fn past_sessions(dir: &Path) -> Vec<Past> {
     let Some(root) = project_dir(dir) else {
         return Vec::new();
     };
-    let now = SystemTime::now();
     let mut found: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(root)
         .into_iter()
         .flatten()
@@ -54,33 +86,50 @@ pub fn past_sessions(dir: &Path, skip: Option<&str>) -> Vec<Past> {
     found.sort_by_key(|f| std::cmp::Reverse(f.0));
     found
         .into_iter()
-        .filter_map(|(when, path)| {
+        .filter_map(|(_, path)| {
             let uuid = path.file_stem()?.to_string_lossy().into_owned();
-            if Some(uuid.as_str()) == skip {
-                return None;
-            }
-            let (prompt, branch) = first_prompt(&path)?;
-            let age = now.duration_since(when).unwrap_or_default();
+            let (prompt, title) = first_prompt(&path)?;
             Some(Past {
                 uuid,
                 prompt,
-                branch,
-                age,
+                title,
             })
         })
         .take(MAX_SHOWN)
         .collect()
 }
 
-/// The first thing the user typed; transcripts without one (a session that was
-/// opened and left) are not worth resuming.
+/// The first thing the user typed, and Claude's title for the conversation
+/// if it gave one; transcripts without a prompt (a session that was opened
+/// and left) are not worth resuming.
 fn first_prompt(path: &Path) -> Option<(String, Option<String>)> {
     let file = std::fs::File::open(path).ok()?;
-    BufReader::new(file)
+    let (mut prompt, mut title) = (None, None);
+    for line in BufReader::new(file)
         .lines()
         .take(MAX_LINES)
         .map_while(Result::ok)
-        .find_map(|line| prompt_of(&line))
+    {
+        if title.is_none() {
+            title = title_of(&line);
+        }
+        if prompt.is_none() {
+            prompt = prompt_of(&line).map(|(p, _)| p);
+        }
+        if prompt.is_some() && title.is_some() {
+            break;
+        }
+    }
+    Some((prompt?, title))
+}
+
+fn title_of(line: &str) -> Option<String> {
+    if !line.contains("\"ai-title\"") {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    let t = v["aiTitle"].as_str()?.trim();
+    (v["type"] == "ai-title" && !t.is_empty()).then(|| t.to_string())
 }
 
 fn prompt_of(line: &str) -> Option<(String, Option<String>)> {
@@ -123,173 +172,6 @@ fn clean(text: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-fn ago(d: Duration) -> String {
-    let m = d.as_secs() / 60;
-    match m {
-        0 => "just now".into(),
-        1..60 => format!("{m} min ago"),
-        60..1440 => format!("{} h ago", m / 60),
-        _ => format!("{} d ago", m / 1440),
-    }
-}
-
-/// Under a minute since Claude last wrote it: probably open in a terminal now.
-const ACTIVE: Duration = Duration::from_secs(60);
-
-/// One conversation as a two-line row: the prompt, then age and branch.
-fn row(ui: &mut egui::Ui, p: &Past) -> egui::Response {
-    let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 48.0), egui::Sense::click());
-    let resp = resp.on_hover_text(&p.prompt);
-    let fill = if resp.hovered() || resp.has_focus() {
-        theme::SELECTED()
-    } else {
-        theme::SURFACE()
-    };
-    let painter = ui.painter();
-    painter.rect_filled(rect, theme::R_CONTROL, fill);
-    if resp.has_focus() {
-        painter.rect_stroke(
-            rect,
-            theme::R_CONTROL,
-            egui::Stroke::new(1.0, theme::BATON()),
-            egui::StrokeKind::Inside,
-        );
-    }
-    let inner = rect.shrink2(egui::vec2(12.0, 7.0));
-    let title = ui.fonts_mut(|f| {
-        f.layout(
-            p.prompt.clone(),
-            egui::FontId::proportional(14.0),
-            TEXT(),
-            f32::INFINITY,
-        )
-    });
-    let title = elide(ui, &p.prompt, inner.width(), title);
-    painter.galley(inner.left_top(), title, TEXT());
-    let active = p.age < ACTIVE;
-    let mut meta = if active {
-        "active now".to_string()
-    } else {
-        ago(p.age)
-    };
-    if let Some(b) = &p.branch {
-        meta.push_str(&format!("  ·  {b}"));
-    }
-    let color = if active { theme::BATON() } else { MUTED() };
-    painter.text(
-        inner.left_bottom(),
-        egui::Align2::LEFT_BOTTOM,
-        meta,
-        egui::FontId::proportional(12.0),
-        color,
-    );
-    resp
-}
-
-/// Cuts a title that does not fit, ending it with an ellipsis.
-fn elide(
-    ui: &egui::Ui,
-    text: &str,
-    width: f32,
-    full: std::sync::Arc<egui::Galley>,
-) -> std::sync::Arc<egui::Galley> {
-    if full.size().x <= width {
-        return full;
-    }
-    let mut job = egui::text::LayoutJob::single_section(
-        text.to_owned(),
-        egui::TextFormat::simple(egui::FontId::proportional(14.0), TEXT()),
-    );
-    job.wrap = egui::text::TextWrapping::truncate_at_width(width);
-    ui.fonts_mut(|f| f.layout_job(job))
-}
-
-pub fn dialog(app: &mut App, ui: &mut egui::Ui) {
-    let Some((sid, past)) = &app.ui_state.resume else {
-        return;
-    };
-    let sid = *sid;
-    let mut picked: Option<Option<String>> = None;
-    let mut cancel = false;
-    let modal = egui::Modal::new(ui.scope_id().with("resume"))
-        .frame(theme::dialog_frame())
-        .show(ui.ctx(), |ui| {
-            ui.set_width(520.0);
-            ui.label(RichText::new("Resume a conversation?").font(theme::title(17.0)).color(TEXT()));
-            ui.add_space(2.0);
-            ui.label(RichText::new("Claude has worked in this folder before. Pick one to continue it.").color(TEXT_2()));
-            ui.add_space(14.0);
-            ui.spacing_mut().item_spacing.y = 6.0;
-            for p in past {
-                if row(ui, p).clicked() {
-                    picked = Some(Some(p.uuid.clone()));
-                }
-            }
-            if past.iter().any(|p| p.age < ACTIVE) {
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new("\u{26A0} \"active now\" is likely open in another terminal; resuming it twice mixes both.")
-                        .small()
-                        .color(TEXT_2()),
-                );
-            }
-            ui.add_space(16.0);
-            ui.horizontal(|ui| {
-                if ui.add(theme::primary_button("Start new")).clicked()
-                    || ui.input(|i| i.key_pressed(egui::Key::Enter))
-                {
-                    picked = Some(None);
-                }
-                cancel = ui.button("Not now").clicked();
-            });
-        });
-    if cancel || modal.should_close() {
-        app.ui_state.resume = None;
-        return;
-    }
-    let Some(choice) = picked else {
-        return;
-    };
-    app.ui_state.resume = None;
-    if let Some(uuid) = choice {
-        let r = app.store.set_claude_id(sid, &uuid);
-        if app.report(r).is_none() {
-            return;
-        }
-    }
-    let r = app.store.set_setting(&asked_key(sid), "1");
-    app.report(r);
-    app.open_session(ui.ctx(), sid);
-}
-
-/// Shows the dialog with made-up conversations, for the render test.
-#[cfg(test)]
-pub fn sample(sid: i64) -> (i64, Vec<Past>) {
-    let p = |prompt: &str, branch: Option<&str>, secs| Past {
-        uuid: prompt.into(),
-        prompt: prompt.into(),
-        branch: branch.map(Into::into),
-        age: Duration::from_secs(secs),
-    };
-    (
-        sid,
-        vec![
-            p(
-                "fix the login redirect after the session expires",
-                Some("main"),
-                20,
-            ),
-            p(
-                "add a dark theme toggle to settings, keep the current tokens and make sure both modes pass contrast",
-                Some("feature/theme"),
-                7200,
-            ),
-            p("clone the pascal repo from gh", None, 12 * 86400),
-        ],
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,6 +203,23 @@ mod tests {
             prompt_of(r#"{"type":"assistant","message":{"content":"hi"}}"#),
             None
         );
+    }
+
+    #[test]
+    fn a_conversation_is_named_by_its_title() {
+        assert_eq!(
+            title_of(r#"{"type":"ai-title","aiTitle":"Entregas INACAP","sessionId":"x"}"#)
+                .as_deref(),
+            Some("Entregas INACAP")
+        );
+        let p = |title: Option<&str>| Past {
+            uuid: "u".into(),
+            prompt: "revisa mi correo parece que maria eugenia nos comento de una evaluacion"
+                .into(),
+            title: title.map(Into::into),
+        };
+        assert_eq!(p(Some("Entregas INACAP")).name(), "Entregas INACAP");
+        assert_eq!(p(None).name(), "revisa mi correo parece que maria eugen…");
     }
 
     #[test]

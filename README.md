@@ -85,7 +85,7 @@ milestones view lists them as not installed. Relay never changes either.
   the context size. *Stop* puts it back in the queue.
 - **Needs you.** A Notification hook marks a session with a "!" badge (and a
   desktop notification) when Claude asks for permission or a decision.
-  Sidebar rows, tabs and the rail show each session's state and
+  Sidebar rows and the rail show each session's state and
   finished/total legs.
 - **Review stops** halt auto-pass at a chosen point. A per-session **leg
   time limit** stops a leg that runs too long. A **usage limit** holds the
@@ -108,6 +108,9 @@ milestones view lists them as not installed. Relay never changes either.
   failure adds one fix leg at the end of the queue (the failing output stays
   on the milestone); after 2 fixes it stops adding them and marks the milestone "Needs you". A
   check that cannot run (missing tool, 10 min timeout) marks it "Not checked".
+- **Earlier conversations**: a folder Claude already worked in brings its
+  conversations as sessions, named by Claude's title, ready to resume with a
+  click (also "Add earlier conversations" in the folder's ⋯ menu).
 - **Split view**: a second terminal beside the first ("Open beside").
 - **Per-session settings**: model, permission mode and extra `claude` flags.
 - Legs move between sessions ("Move to session"); finished legs copy as
@@ -157,9 +160,11 @@ and tails its transcript (`~/.claude/projects/*/<id>.jsonl`):
 The `Stop` hook is not enough on its own: it fires per turn, and the `/goal`
 evaluator writes its verdict about two seconds after it.
 
-A `/goal` typed by hand while Claude is busy is applied by Claude at once and
-replaces the running goal; the hook never sees it. To queue, type the text
-without `/goal`.
+A `/goal` typed by hand is applied by Claude at once and replaces the
+running goal; the hook never sees it. Relay reads it from the transcript and
+shows it as the running leg (the leg it replaced goes back to the head of the
+queue), so the board always says what Claude works on. To queue instead, type
+the text without `/goal`.
 
 ## Install
 

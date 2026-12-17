@@ -202,11 +202,21 @@ fn add_project(app: &mut App, c: &Value) -> Answer {
     let dir = str_arg(c, "dir")?;
     let p = app.store.add_project(name).map_err(|e| e.to_string())?;
     let r = app.store.add_route(p, dir).map_err(|e| e.to_string())?;
-    let s = app
+    // Same as the New project form: earlier conversations, else a fresh one.
+    let imported = app.import_past(r, std::path::Path::new(dir));
+    if imported == 0 {
+        app.store
+            .add_session(r, "claude 1", Some(&uuid::Uuid::new_v4().to_string()))
+            .map_err(|e| e.to_string())?;
+    }
+    let sessions: Vec<Value> = app
         .store
-        .add_session(r, "claude 1", Some(&uuid::Uuid::new_v4().to_string()))
-        .map_err(|e| e.to_string())?;
-    Ok(json!({"project": p, "route": r, "session": s}))
+        .sessions(r)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|s| json!({"id": s.id, "name": s.name, "claude_id": s.claude_id}))
+        .collect();
+    Ok(json!({"project": p, "route": r, "imported": imported, "sessions": sessions}))
 }
 
 fn card(app: &mut App, c: &Value) -> Answer {
@@ -259,6 +269,16 @@ fn terminal_input(app: &mut App, verb: &str, c: &Value) -> Answer {
             }
             "ctrl-u" => {
                 live.input.raw(&[0x15]);
+                Vec::new()
+            }
+            // Arrows pick an option in Claude's dialogs (folder trust, permissions).
+            "up" | "down" => {
+                let arrow: &[u8] = if c["key"] == "up" {
+                    b"\x1b[A"
+                } else {
+                    b"\x1b[B"
+                };
+                live.input.raw(arrow);
                 Vec::new()
             }
             other => return Err(format!("unknown key {other:?}")),
@@ -345,7 +365,7 @@ Commands (session defaults to the selected one):
   card session=N action=pass|delete|retry|halt|move|edit|prompt|goal id=N [to=N] [text=T]
   autorun session=N on=true|false
   type session=N text=T [enter=false]   typed into the terminal like a person
-  key session=N key=esc|enter|ctrl-c|ctrl-u
+  key session=N key=esc|enter|ctrl-c|ctrl-u|up|down
   screen session=N                      the terminal's visible text
 
 Run a test instance apart from your own with RELAY_DATA_DIR and

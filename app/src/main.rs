@@ -40,7 +40,7 @@ pub(crate) const THEME: &str = "theme";
 pub(crate) const STACKING: &str = "stacking";
 const HOOK_FLAG_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// What a session is doing, as the sidebar, tabs and top bar show it.
+/// What a session is doing, as the sidebar and top bar show it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SessionState {
     Stopped,
@@ -369,22 +369,6 @@ impl App {
             .is_some_and(|l| !l.terminal.exited())
     }
 
-    /// Before a session's first launch, asks whether to pick up one of the
-    /// folder's earlier Claude conversations. Asked once per session.
-    fn offer_resume(&mut self, session_id: i64, claude_id: Option<&str>, dir: &str) -> bool {
-        let key = resume::asked_key(session_id);
-        let started = claude_id.is_none_or(|u| session::find_transcript(u).is_some());
-        if started || matches!(self.store.setting(&key), Ok(Some(_))) {
-            return false;
-        }
-        let past = resume::past_sessions(std::path::Path::new(dir), claude_id);
-        if past.is_empty() {
-            return false;
-        }
-        self.ui_state.resume = Some((session_id, past));
-        true
-    }
-
     /// Selecting a session is the only thing that launches it.
     pub(crate) fn open_session(&mut self, ctx: &egui::Context, session_id: i64) {
         self.selected = Some(session_id);
@@ -403,9 +387,6 @@ impl App {
         let Some(route) = self.report(self.store.route(s.route_id)) else {
             return;
         };
-        if self.offer_resume(session_id, s.claude_id.as_deref(), &route.path) {
-            return;
-        }
         // Claude only writes a transcript after the first prompt; resuming an
         // id without one exits at once, so a fresh id is started instead.
         let program = s.claude_id.as_ref().map(|uuid| {
@@ -1006,51 +987,6 @@ impl App {
         }
     }
 
-    /// Tabs for every running terminal, so switching does not need the sidebar.
-    fn tabs(&mut self, ui: &mut egui::Ui) {
-        let mut ids: Vec<i64> = self.live.keys().copied().collect();
-        ids.sort_unstable();
-        if ids.is_empty() {
-            return;
-        }
-        let mut open = None;
-        ui.horizontal(|ui| {
-            ui.add_space(8.0);
-            for id in ids {
-                let name = self
-                    .breadcrumb(id)
-                    .map(|(_, f, s)| format!("{f} · {s}"))
-                    .unwrap_or_default();
-                let selected = self.selected == Some(id);
-                let state = self.state(id);
-                let (dot, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-                sidebar::paint_state(ui.painter(), dot.center(), state);
-                let text = egui::RichText::new(name).color(if selected {
-                    theme::TEXT()
-                } else {
-                    theme::TEXT_2()
-                });
-                let r = ui.add(egui::Button::selectable(selected, text));
-                if selected {
-                    let rr = r.rect;
-                    ui.painter().line_segment(
-                        [
-                            egui::pos2(rr.left(), rr.bottom()),
-                            egui::pos2(rr.right(), rr.bottom()),
-                        ],
-                        egui::Stroke::new(2.0, theme::BATON()),
-                    );
-                }
-                if r.clicked() {
-                    open = Some(id);
-                }
-            }
-        });
-        if let Some(id) = open {
-            self.open_session(ui.ctx(), id);
-        }
-    }
-
     fn center(&mut self, ui: &mut egui::Ui) {
         if self.milestones_view.open {
             milestones::show(self, ui);
@@ -1329,15 +1265,6 @@ impl eframe::App for App {
         egui::CentralPanel::no_frame()
             .frame(egui::Frame::new().fill(theme::CANVAS()))
             .show(ui, |ui| {
-                if !self.live.is_empty() && !self.overview {
-                    egui::Panel::top("tabs")
-                        .frame(
-                            egui::Frame::new()
-                                .fill(theme::CANVAS())
-                                .inner_margin(egui::Margin::symmetric(0, 4)),
-                        )
-                        .show(ui, |ui| self.tabs(ui));
-                }
                 egui::CentralPanel::no_frame()
                     .frame(
                         egui::Frame::new()
