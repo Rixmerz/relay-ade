@@ -1963,3 +1963,84 @@ fn scrollbar_click_jumps() {
     h.run_steps(2);
     assert_eq!(h.state().display_offset(), 0);
 }
+
+/// A full-screen program that asked for the mouse (Claude Code's fullscreen
+/// view) gets wheel events, not arrow keys it would read as prompt history.
+#[test]
+fn wheel_reaches_a_mouse_aware_program() {
+    use crate::term::{Launch, Terminal};
+    let out = std::env::temp_dir().join(format!("relay-wheel-{}", std::process::id()));
+    let _ = std::fs::remove_file(&out);
+    let script = format!(
+        "stty raw -echo; printf '\\033[?1049h\\033[?1000h\\033[?1006h'; cat > {}",
+        out.display()
+    );
+    let launch = Launch {
+        cwd: std::env::temp_dir(),
+        program: Some(("sh".into(), vec!["-c".into(), script])),
+        env: Default::default(),
+    };
+    let ctx = egui::Context::default();
+    let term = Terminal::spawn(&ctx, launch, 97).unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(400.0, 300.0))
+        .with_context_setup(crate::theme::install)
+        .build_ui_state(
+            |ui, t: &mut Terminal| {
+                t.show(ui);
+            },
+            term,
+        );
+    h.run_steps(2);
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    h.run_steps(2);
+    h.event(egui::Event::PointerMoved(egui::pos2(100.0, 100.0)));
+    for _ in 0..10 {
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 20.0),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Trackpad,
+        });
+        h.step();
+    }
+    h.run_steps(20);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut got = String::new();
+    while std::time::Instant::now() < deadline {
+        got = std::fs::read_to_string(&out).unwrap_or_default();
+        if !got.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = std::fs::remove_file(&out);
+    assert!(got.starts_with("\x1b[<64;"), "got {got:?}");
+    assert!(!got.contains("\x1b[A"), "no arrow keys: {got:?}");
+}
+
+/// Sessions start in Claude Code's classic renderer, whose output reaches
+/// the scrollback, unless the user picked a renderer themselves.
+#[test]
+fn claude_starts_classic_unless_the_user_chose() {
+    use crate::classic_renderer;
+    let none = |_: &str| false;
+    assert_eq!(
+        classic_renderer(none, ""),
+        Some(("CLAUDE_CODE_NO_FLICKER", "0"))
+    );
+    assert_eq!(
+        classic_renderer(none, r#"{"model":"opus"}"#),
+        Some(("CLAUDE_CODE_NO_FLICKER", "0"))
+    );
+    assert_eq!(classic_renderer(none, r#"{"tui":"fullscreen"}"#), None);
+    assert_eq!(
+        classic_renderer(|k| k == "CLAUDE_CODE_NO_FLICKER", ""),
+        None
+    );
+    assert_eq!(
+        classic_renderer(|k| k == "CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN", ""),
+        None
+    );
+}

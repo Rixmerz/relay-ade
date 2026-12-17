@@ -44,6 +44,34 @@ pub(crate) const REOPEN: &str = "reopen_sessions";
 pub(crate) const NOTIFY_NEEDS_ONLY: &str = "notify_needs_only";
 /// "light" or "dark".
 pub(crate) const THEME: &str = "theme";
+
+/// The variable that picks Claude Code's renderer; "0" is the classic one.
+const NO_FLICKER: &str = "CLAUDE_CODE_NO_FLICKER";
+
+/// Claude Code's fullscreen renderer (the default for installs first used
+/// from May 2026) keeps the conversation off the terminal's scrollback, so
+/// Relay's scroll bar, search and links would see nothing. Sessions start in
+/// the classic renderer unless the user chose one: through either variable,
+/// or a saved `tui` setting (`/tui fullscreen`).
+fn classic_renderer(
+    has_env: impl Fn(&str) -> bool,
+    settings: &str,
+) -> Option<(&'static str, &'static str)> {
+    let chose_env = has_env(NO_FLICKER) || has_env("CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN");
+    let chose_tui = serde_json::from_str::<serde_json::Value>(settings)
+        .ok()
+        .is_some_and(|v| v.get("tui").is_some());
+    (!chose_env && !chose_tui).then_some((NO_FLICKER, "0"))
+}
+
+/// The user's Claude Code settings.json, or "" when there is none.
+fn claude_settings_text() -> String {
+    let dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude")));
+    dir.and_then(|d| std::fs::read_to_string(d.join("settings.json")).ok())
+        .unwrap_or_default()
+}
 /// "off" when the user turned prompt stacking off; on by default.
 pub(crate) const STACKING: &str = "stacking";
 const HOOK_FLAG_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
@@ -511,6 +539,11 @@ impl App {
         let bin = std::env::var("RELAY_BIN").ok().or_else(current_exe_path);
         if let Some(bin) = bin {
             env.insert("RELAY_BIN".into(), bin);
+        }
+        if let Some((k, v)) =
+            classic_renderer(|k| std::env::var_os(k).is_some(), &claude_settings_text())
+        {
+            env.insert(k.into(), v.into());
         }
         let launch = Launch {
             cwd: PathBuf::from(&route.path),

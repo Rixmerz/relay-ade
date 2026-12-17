@@ -171,6 +171,11 @@ milestones view lists them as not installed. Relay never changes either.
   On Linux it swaps its own binary in place; on macOS it downloads the dmg
   to Downloads and opens it. It never restarts itself: the new version runs
   the next time you start Relay.
+- Claude sessions start in Claude Code's classic renderer, so the
+  conversation stays in the terminal's scrollback (scroll bar, search,
+  links). A renderer you chose yourself (`/tui fullscreen`, or
+  `CLAUDE_CODE_NO_FLICKER`) is kept; in fullscreen the mouse wheel goes to
+  Claude Code, which scrolls on its own.
 - The sidebar gets a filter once it holds six sessions (Ctrl+Shift+K shows
   and focuses it at any size); finished legs past
   the latest three fold under "N earlier".
