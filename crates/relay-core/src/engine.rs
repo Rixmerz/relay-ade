@@ -139,6 +139,16 @@ pub enum Action {
 }
 
 const GOAL_CLEAR: &str = "/goal clear";
+/// Added to every leg sent as `/goal`. Legs are typed short ("fix the
+/// footer"), and the evaluator only reads the conversation: without this it
+/// can mark a leg met on a bare "done". The card keeps the text as typed.
+pub const GOAL_PROOF: &str = " (Met only when the closing message names each check that was run with its real result, and any check that could not be run.)";
+
+/// The leg's text as typed, from a condition that may carry `GOAL_PROOF`.
+fn as_typed(condition: &str) -> &str {
+    let c = condition.trim();
+    c.strip_suffix(GOAL_PROOF.trim()).unwrap_or(c).trim()
+}
 /// Time for the TUI to settle after Ctrl+B / Esc before the next input.
 const SETTLE_SHORT_MS: u64 = 400;
 const SETTLE_LONG_MS: u64 = 1200;
@@ -498,7 +508,7 @@ impl Engine {
             return Action::Send(text);
         }
         self.plain = None;
-        Action::Send(format!("/goal {text}"))
+        Action::Send(format!("/goal {text}{GOAL_PROOF}"))
     }
 
     fn pump(&mut self) -> Vec<Action> {
@@ -661,7 +671,7 @@ impl Engine {
     fn goal_met(&mut self, condition: &str, reason: Option<String>) {
         let Some(d) = self.doing_index() else { return };
         // Only a goal relay sent may move the board; correlate by its text.
-        if self.goals[d].text.trim() != condition.trim() {
+        if self.goals[d].text.trim() != as_typed(condition) {
             return;
         }
         let g = &mut self.goals[d];
@@ -679,7 +689,7 @@ impl Engine {
     /// copied.
     fn goal_typed(&mut self, condition: &str) {
         let words = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
-        let text = words(condition);
+        let text = words(as_typed(condition));
         if text.is_empty() || text == "clear" {
             return;
         }
@@ -752,6 +762,24 @@ mod tests {
     use super::*;
     use TranscriptEvent as E;
 
+    /// What relay types for a leg sent as `/goal`.
+    fn sent(leg: &str) -> String {
+        format!("/goal {leg}{GOAL_PROOF}")
+    }
+
+    #[test]
+    fn proof_clause_is_sent_but_the_card_keeps_the_text_as_typed() {
+        let mut e = running(&["fix the footer"]);
+        let echo = sent("fix the footer");
+        assert!(echo.ends_with(GOAL_PROOF) && !echo.contains('\n'));
+        // Relay's own /goal echoes back with the clause: still the same leg.
+        e.on_event(E::UserPrompt(echo.clone()));
+        assert_eq!(e.goals().len(), 1);
+        assert_eq!(e.goals()[0].text, "fix the footer");
+        e.on_event(met(echo.strip_prefix("/goal ").unwrap()));
+        assert_eq!(e.goals()[0].status, GoalStatus::Done);
+    }
+
     fn met(c: &str) -> E {
         E::GoalStatus {
             met: true,
@@ -806,7 +834,7 @@ mod tests {
         e.goals[0].status = GoalStatus::Done;
         e.busy = false;
         e.plain = None;
-        assert_eq!(e.pump(), vec![Action::Send("/goal does it build?".into())]);
+        assert_eq!(e.pump(), vec![Action::Send(sent("does it build?"))]);
     }
 
     #[test]
@@ -882,7 +910,7 @@ mod tests {
         let mut e = Engine::default();
         assert!(e.add_goal("a").is_empty());
         assert_eq!(e.goals()[0].status, GoalStatus::Queued);
-        assert_eq!(e.set_autorun(true), vec![Action::Send("/goal a".into())]);
+        assert_eq!(e.set_autorun(true), vec![Action::Send(sent("a"))]);
     }
 
     #[test]
@@ -891,7 +919,7 @@ mod tests {
         assert_eq!(e.goals()[0].status, GoalStatus::Doing);
         e.on_event(E::AssistantText("did a".into()));
         assert!(e.on_event(met("a")).is_empty(), "wait for the turn to end");
-        assert_eq!(e.on_event(E::TurnEnd), vec![Action::Send("/goal b".into())]);
+        assert_eq!(e.on_event(E::TurnEnd), vec![Action::Send(sent("b"))]);
         assert_eq!(e.goals()[0].summary.as_deref(), Some("did a"));
         e.on_event(met("b"));
         assert_eq!(
@@ -967,7 +995,7 @@ mod tests {
         );
         // The running leg still finishes on its own goal.
         e.on_event(met("a"));
-        assert_eq!(e.on_event(E::TurnEnd), vec![Action::Send("/goal c".into())]);
+        assert_eq!(e.on_event(E::TurnEnd), vec![Action::Send(sent("c"))]);
     }
 
     #[test]
@@ -977,14 +1005,10 @@ mod tests {
         e.send_goal_now(b);
         // The keys went into a dialog: no UserPrompt ever comes.
         e.on_event(met("a"));
-        assert_eq!(e.on_event(E::TurnEnd), vec![Action::Send("/goal c".into())]);
+        assert_eq!(e.on_event(E::TurnEnd), vec![Action::Send(sent("c"))]);
         e.on_event(met("c"));
         let next = e.on_event(E::TurnEnd);
-        assert_eq!(
-            next,
-            vec![Action::Send("/goal b".into())],
-            "b runs, not lost"
-        );
+        assert_eq!(next, vec![Action::Send(sent("b"))], "b runs, not lost");
     }
 
     #[test]
@@ -994,7 +1018,7 @@ mod tests {
         e.send_goal_now(b);
         e.on_event(met("a"));
         // Claude Code submits the queued prompt as the next turn.
-        assert_eq!(e.on_event(E::TurnEnd), vec![Action::Send("/goal c".into())]);
+        assert_eq!(e.on_event(E::TurnEnd), vec![Action::Send(sent("c"))]);
         e.on_event(E::UserPrompt("b".into()));
         let b_goal = e.goals().iter().find(|g| g.id == b).unwrap();
         assert_eq!(b_goal.status, GoalStatus::Done);
@@ -1039,7 +1063,7 @@ mod tests {
             (b_goal.status, b_goal.summary.as_deref()),
             (GoalStatus::Done, Some("did b"))
         );
-        assert_eq!(next, vec![Action::Send("/goal a".into())]);
+        assert_eq!(next, vec![Action::Send(sent("a"))]);
     }
 
     #[test]
@@ -1054,7 +1078,7 @@ mod tests {
         e.add_goal("fix the footer");
         let next = e.on_event(E::TurnEnd);
         assert_eq!(e.goals()[0].status, GoalStatus::Done);
-        assert_eq!(next, vec![Action::Send("/goal fix the footer".into())]);
+        assert_eq!(next, vec![Action::Send(sent("fix the footer"))]);
         assert!(is_question("¿listo"));
         assert!(!is_question("fix why it fails"));
     }
@@ -1123,7 +1147,7 @@ mod tests {
         e.detach();
         assert!(!e.is_busy());
         assert_eq!(e.goals()[0].status, GoalStatus::Queued);
-        assert_eq!(e.set_autorun(true), vec![Action::Send("/goal a".into())]);
+        assert_eq!(e.set_autorun(true), vec![Action::Send(sent("a"))]);
     }
 
     #[test]
@@ -1217,7 +1241,7 @@ mod tests {
         assert_eq!(e.goals()[2].status, GoalStatus::Queued);
         // Turning auto-pass on again runs the leg after the stop.
         e.on_event(E::CommandDone);
-        assert_eq!(e.set_autorun(true), vec![Action::Send("/goal b".into())]);
+        assert_eq!(e.set_autorun(true), vec![Action::Send(sent("b"))]);
     }
 
     #[test]
