@@ -285,6 +285,17 @@ impl Terminal {
             };
             return true;
         }
+        // Ctrl+Shift+C is how Linux terminals copy. egui only turns a bare
+        // Ctrl+C into a Copy event, so this one reached Claude as Ctrl+C:
+        // nothing was copied and the running turn was interrupted.
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::C)) {
+            let text = self.term.lock().selection_to_string();
+            if let Some(text) = text.filter(|t| !t.is_empty()) {
+                ui.ctx().copy_text(text);
+                self.term.lock().selection = None;
+            }
+            return true;
+        }
         let find = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::F));
         if find {
             self.search = Some(Search {
