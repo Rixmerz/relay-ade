@@ -759,6 +759,8 @@ fn render_full_window() {
     for (w, ht, file) in [
         (1440.0, 900.0, "window-wide"),
         (900.0, 640.0, "window-narrow"),
+        (700.0, 500.0, "window-tight"),
+        (640.0, 420.0, "window-tiny"),
         (1440.0, 900.0, "window-light"),
         (1440.0, 900.0, "window-split"),
     ] {

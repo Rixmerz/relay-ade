@@ -871,24 +871,23 @@ impl App {
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         use egui::RichText;
-        use theme::{MUTED, TEXT, TEXT_2};
+        use theme::{TEXT, TEXT_2};
         ui.horizontal(|ui| {
             ui.set_height(40.0);
             theme::paint_baton(ui, 22.0);
-            ui.label(
-                RichText::new("Relay")
-                    .font(theme::title(15.0))
-                    .color(TEXT()),
-            );
+            // Narrow windows keep the baton mark and give the wordmark's room
+            // to the view buttons.
+            let compact = ui.available_width() < 760.0;
+            if !compact {
+                ui.label(
+                    RichText::new("Relay")
+                        .font(theme::title(15.0))
+                        .color(TEXT()),
+                );
+            }
             ui.add_space(12.0);
             let Some(sid) = self.selected else { return };
-            if let Some((p, f, s)) = self.breadcrumb(sid) {
-                ui.label(RichText::new(p).color(TEXT_2()));
-                ui.label(RichText::new("/").color(MUTED()));
-                ui.label(RichText::new(f).monospace().color(TEXT_2()));
-                ui.label(RichText::new("/").color(MUTED()));
-                ui.label(RichText::new(s).color(TEXT()));
-            }
+            let crumb = self.breadcrumb(sid);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let state = self.state(sid);
                 let legs = self
@@ -907,16 +906,32 @@ impl App {
                     pill.on_hover_text(msg);
                 }
                 ui.add_space(8.0);
-                leg_progress(ui, &legs);
-                ui.add_space(16.0);
-                self.view_switch(ui);
+                // The leg dots give way first when the window narrows.
+                if ui.available_width() > 560.0 {
+                    leg_progress(ui, &legs);
+                    ui.add_space(16.0);
+                }
+                self.view_switch(ui, compact);
+                // The path takes what is left and elides, so it never runs
+                // under the view buttons.
+                ui.add_space(12.0);
+                if let Some((p, f, s)) = crumb {
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("{p} / {f} / {s}")).color(TEXT_2()),
+                            )
+                            .truncate(),
+                        );
+                    });
+                }
             });
         });
     }
 
     /// Terminal, Milestones or All sessions: the views of the center, always
     /// in sight so none hides behind a shortcut. Laid out right to left.
-    fn view_switch(&mut self, ui: &mut egui::Ui) {
+    fn view_switch(&mut self, ui: &mut egui::Ui, compact: bool) {
         let current = if self.milestones_view.open {
             1
         } else if self.overview {
@@ -929,10 +944,11 @@ impl App {
             (1, "Milestones", "Ctrl+Shift+M"),
             (0, "Terminal", ""),
         ];
-        if ui
-            .button("?")
-            .on_hover_text("What Relay does, and the stacking hook setup")
-            .clicked()
+        if !compact
+            && ui
+                .button("?")
+                .on_hover_text("What Relay does, and the stacking hook setup")
+                .clicked()
         {
             intro::open(self);
         }
@@ -1347,7 +1363,9 @@ impl eframe::App for App {
         // Side panels scale with the window so the terminal keeps most of it.
         let w = ui.available_width();
         let side_max = (w * 0.24).max(180.0);
-        let board_max = (w * 0.32).max(260.0);
+        // The board never takes the room the terminal needs: a board wider
+        // than what is left would be drawn under the terminal and off the edge.
+        let board_max = (w * 0.32).max(260.0).min((w - 56.0 - 320.0).max(200.0));
         // Narrow windows fold the sidebar into a rail of session buttons.
         let rail = w < NARROW || self.hide_sidebar;
         if rail {
@@ -1368,7 +1386,7 @@ impl eframe::App for App {
             egui::Panel::right("board")
                 .frame(side)
                 .resizable(true)
-                .size_range(260.0..=board_max)
+                .size_range(200.0_f32.min(board_max)..=board_max)
                 .default_size(320.0_f32.min(board_max))
                 .show(ui, |ui| board::show(self, ui));
         }
@@ -1469,6 +1487,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1400.0, 860.0])
+            .with_min_inner_size([640.0, 420.0])
             .with_title("Relay")
             .with_app_id("relay")
             .with_icon(std::sync::Arc::new(theme::window_icon())),
