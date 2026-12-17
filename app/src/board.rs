@@ -126,6 +126,10 @@ pub(crate) enum CardAction {
     SetMilestone(i64, Option<i64>),
     /// Send a queued leg as a plain prompt (true) or as `/goal` (false).
     AsPrompt(i64, bool),
+    /// Put the folder back where a finished leg started, and queue it again.
+    Rewind(i64),
+    /// Send a finished leg's outcome to another session as context.
+    HandOff(i64, i64),
 }
 
 /// Carries out a card action. The board and `relay ctl` both come here, so a
@@ -135,6 +139,14 @@ pub(crate) fn run_action(app: &mut App, sid: i64, a: CardAction) {
     // instead of reaching Claude as a prompt.
     if matches!(a, CardAction::SendNow(_)) && app.dialog_open(sid) {
         app.error = Some(WAITING_HINT.into());
+        return;
+    }
+    if let CardAction::Rewind(id) = a {
+        app.rewind_leg(sid, id);
+        return;
+    }
+    if let CardAction::HandOff(id, to) = a {
+        hand_off(app, sid, id, to);
         return;
     }
     let b = app.board(sid);
@@ -192,6 +204,7 @@ pub(crate) fn run_action(app: &mut App, sid: i64, a: CardAction) {
             b.set_as_prompt(id, plain);
             Vec::new()
         }
+        CardAction::Rewind(_) | CardAction::HandOff(..) => Vec::new(),
     };
     app.apply(sid, actions);
 }
@@ -247,6 +260,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(4.0);
     undo_toast(app, ui, sid);
     stacked_toast(app, ui, sid);
+    overlap_warning(app, ui, sid, &goals);
     if goals.is_empty() {
         theme::empty_state(
             ui,
@@ -319,8 +333,24 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 ui.add_space(14.0);
                 ui.separator();
                 section(ui, "Finished", done.len());
-                for g in done {
-                    done_card(ui, g, &mut action);
+                // The list runs newest first: the first few stay open and
+                // older ones fold under "N earlier".
+                let (recent, older) = done.split_at(done.len().min(DONE_SHOWN));
+                for g in recent {
+                    done_card(ui, g, &others, &mut action);
+                }
+                if !older.is_empty() {
+                    egui::CollapsingHeader::new(
+                        RichText::new(format!("{} earlier", older.len()))
+                            .small()
+                            .color(MUTED()),
+                    )
+                    .id_salt(("older-done", sid))
+                    .show(ui, |ui| {
+                        for g in older {
+                            done_card(ui, g, &others, &mut action);
+                        }
+                    });
                 }
             }
             ui.add_space(12.0);
@@ -434,6 +464,84 @@ fn other_sessions(app: &App, sid: i64) -> Vec<(i64, String)> {
     out
 }
 
+/// "1 leg", "3 legs".
+pub(crate) fn legs(n: usize) -> String {
+    if n == 1 {
+        "1 leg".into()
+    } else {
+        format!("{n} legs")
+    }
+}
+
+/// Legs finished this long ago no longer count as overlapping work.
+const OVERLAP_WINDOW_SECS: i64 = 6 * 3600;
+
+/// Files this session's recent legs touched, for overlap checks.
+fn recent_files(goals: &[Goal], now: i64) -> Vec<String> {
+    goals
+        .iter()
+        .filter(|g| match g.status {
+            GoalStatus::Doing => true,
+            GoalStatus::Done => g.finished_at.is_some_and(|t| now - t < OVERLAP_WINDOW_SECS),
+            _ => false,
+        })
+        .flat_map(|g| g.files.iter().cloned())
+        .collect()
+}
+
+/// Files this session and another session in the same folder both edited
+/// lately: two Claudes on one file overwrite each other.
+pub(crate) fn overlaps(app: &mut App, sid: i64, goals: &[Goal]) -> Vec<(String, String)> {
+    let now = relay_core::engine::now_secs();
+    let mine = recent_files(goals, now);
+    if mine.is_empty() {
+        return Vec::new();
+    }
+    let Some((_, dir)) = app.store.session_place(sid).ok().flatten() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (other, name) in other_sessions(app, sid) {
+        let same_dir =
+            app.store.session_place(other).ok().flatten().map(|p| p.1) == Some(dir.clone());
+        if !same_dir {
+            continue;
+        }
+        let theirs = recent_files(app.board(other).goals(), now);
+        for f in mine.iter().filter(|f| theirs.contains(f)) {
+            if !out.iter().any(|(x, _): &(String, String)| x == f) {
+                out.push((f.clone(), name.clone()));
+            }
+        }
+    }
+    out
+}
+
+fn overlap_warning(app: &mut App, ui: &mut egui::Ui, sid: i64, goals: &[Goal]) {
+    let shared = overlaps(app, sid, goals);
+    if shared.is_empty() {
+        return;
+    }
+    let names: Vec<String> = shared
+        .iter()
+        .take(3)
+        .map(|(f, s)| format!("{} (also {s})", file_name(f)))
+        .collect();
+    let more = shared.len().saturating_sub(3);
+    let tail = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
+    ui.label(
+        RichText::new(format!("⚠ Same files as another session: {}{tail}", names.join(", ")))
+            .small()
+            .color(BRICK()),
+    )
+    .on_hover_text("Two sessions editing one file overwrite each other's work. Finish one, or hand its outcome off to the other.");
+    ui.add_space(4.0);
+}
+
 /// "Leg deleted · Undo" for a few seconds after a delete.
 fn undo_toast(app: &mut App, ui: &mut egui::Ui, sid: i64) {
     if app
@@ -532,6 +640,9 @@ fn files_changed(n: usize) -> String {
 fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
+
+/// Finished legs shown open; older ones fold under "N earlier".
+const DONE_SHOWN: usize = 3;
 
 fn section(ui: &mut egui::Ui, name: &str, n: usize) {
     ui.add_space(12.0);
@@ -1153,7 +1264,45 @@ fn plain(s: &str) -> String {
     s.replace("**", "").replace('`', "")
 }
 
-fn done_card(ui: &mut egui::Ui, g: &Goal, action: &mut Option<CardAction>) {
+/// The relay between sessions: the finished leg's outcome reaches another
+/// session as a prompt, so its work starts from what this one learned.
+fn hand_off(app: &mut App, from: i64, id: i64, to: i64) {
+    let Some(g) = app.board(from).goals().iter().find(|g| g.id == id).cloned() else {
+        return;
+    };
+    let name = app
+        .all_sessions()
+        .into_iter()
+        .find(|(s, _)| *s == from)
+        .map(|(_, n)| n)
+        .unwrap_or_default();
+    let mut text = format!(
+        "Context from session \"{name}\", which finished \"{}\"",
+        g.text
+    );
+    if let Some(sum) = g.summary.as_deref().filter(|s| !s.trim().is_empty()) {
+        text.push_str(&format!(": {sum}"));
+    }
+    if !g.files.is_empty() {
+        text.push_str(&format!(" Files it changed: {}.", g.files.join(", ")));
+    }
+    text.push_str(
+        " Take it into account in your next work; no reply needed beyond a short acknowledgment.",
+    );
+    let b = app.board(to);
+    let actions = b.add_goal(&text);
+    if let Some(new) = b.goals().last().map(|g| g.id) {
+        b.set_as_prompt(new, true);
+    }
+    app.apply(to, actions);
+}
+
+fn done_card(
+    ui: &mut egui::Ui,
+    g: &Goal,
+    others: &[(i64, String)],
+    action: &mut Option<CardAction>,
+) {
     if g.checkpoint {
         ui.horizontal(|ui| {
             ui.label(RichText::new("‖ Stopped for review").small().color(MUTED()));
@@ -1182,6 +1331,36 @@ fn done_card(ui: &mut egui::Ui, g: &Goal, action: &mut Option<CardAction>) {
                         {
                             *action = Some(CardAction::Retry(g.id));
                         }
+                        if !others.is_empty() {
+                            ui.menu_button("Hand off to", |ui| {
+                                for (id, name) in others {
+                                    if ui
+                                        .button(name)
+                                        .on_hover_text("Queue this leg's outcome there as context")
+                                        .clicked()
+                                    {
+                                        *action = Some(CardAction::HandOff(g.id, *id));
+                                    }
+                                }
+                            });
+                        }
+                        ui.menu_button("Undo this leg", |ui| {
+                            ui.label(
+                                RichText::new(
+                                    "Puts the folder back where this leg started (git reset to that point) \
+                                     and queues the leg again. Later legs are undone too. \
+                                     What the folder holds now is stashed first.",
+                                )
+                                .small()
+                                .color(TEXT_2()),
+                            );
+                            if ui
+                                .button(RichText::new("Undo the folder to before this leg").color(BRICK()))
+                                .clicked()
+                            {
+                                *action = Some(CardAction::Rewind(g.id));
+                            }
+                        });
                         ui.separator();
                         if ui
                             .button(RichText::new("Delete card").color(BRICK()))

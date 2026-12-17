@@ -17,3 +17,25 @@ current one met, so:
 - If the goal cannot be met, say why in the first line. Do not mark it done.
 - A message that arrives mid-goal without `/goal` is a complement from the user:
   fold it into the current goal; it does not replace it.
+
+## Proposing a plan for a large goal
+
+When asked to plan a large goal (a migration, a rewrite, a new feature that
+spans the stack), do not implement it. Propose milestones to Relay, which
+shows them to the user as a draft; nothing queues until they approve.
+
+- Follow the good-practices rules for what "done" means: a spec of current
+  behavior, 1:1 logic, UI and backend parity, test coverage, real and load
+  tests, a local deploy, as they apply to this project.
+- Each milestone has legs written as checkable outcomes and, when the
+  project has one, the command that checks it (`cargo test`, `npm test`).
+  Leave `gate` out to use the project's usual check or `hk verify`.
+
+```sh
+"$RELAY_BIN" ctl --json '{"cmd":"plan","goal":"Migrate the API to Axum","milestones":[
+  {"name":"Spec of current behavior","legs":["every endpoint has a recorded request and response"]},
+  {"name":"Port 1:1","gate":"cargo test --workspace","legs":["each endpoint answers the recorded requests the same"]}
+]}'
+```
+
+Then end the turn saying the plan waits for the user's approval.

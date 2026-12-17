@@ -24,6 +24,10 @@ pub struct Past {
     pub prompt: String,
     /// The title Claude gave the conversation, when it named one.
     pub title: Option<String>,
+    /// When the transcript last changed.
+    pub modified: SystemTime,
+    /// Prompts the user typed in it.
+    pub prompts: usize,
 }
 
 impl Past {
@@ -35,6 +39,24 @@ impl Past {
         }
         let cut: String = full.chars().take(NAME_MAX - 1).collect();
         format!("{}…", cut.trim_end())
+    }
+
+    /// "2 days ago · 14 prompts", to tell conversations apart in the picker.
+    pub fn detail(&self, now: SystemTime) -> String {
+        let age = now.duration_since(self.modified).unwrap_or_default();
+        let plural = if self.prompts == 1 { "" } else { "s" };
+        format!("{} · {} prompt{plural}", ago(age.as_secs()), self.prompts)
+    }
+}
+
+/// A coarse age: "just now", "5 min ago", "3 h ago", "2 days ago".
+pub fn ago(secs: u64) -> String {
+    match secs {
+        0..60 => "just now".into(),
+        60..3600 => format!("{} min ago", secs / 60),
+        3600..86_400 => format!("{} h ago", secs / 3600),
+        86_400..172_800 => "yesterday".into(),
+        _ => format!("{} days ago", secs / 86_400),
     }
 }
 
@@ -55,6 +77,8 @@ impl Picker {
             uuid: uuid.into(),
             prompt: prompt.into(),
             title: Some(title.into()),
+            modified: SystemTime::now() - std::time::Duration::from_secs(2 * 86_400),
+            prompts: 14,
         };
         let past = vec![
             p(
@@ -172,9 +196,13 @@ pub fn picker(app: &mut App, ui: &mut egui::Ui) {
                 .color(TEXT_2()),
             );
             ui.add_space(12.0);
+            let now = SystemTime::now();
             for (past, on) in p.past.iter().zip(p.chosen.iter_mut()) {
-                theme::with_marks(ui, |ui| ui.checkbox(on, past.name()))
-                    .on_hover_text(&past.prompt);
+                ui.horizontal(|ui| {
+                    theme::with_marks(ui, |ui| ui.checkbox(on, past.name()))
+                        .on_hover_text(&past.prompt);
+                    ui.label(RichText::new(past.detail(now)).color(TEXT_2()));
+                });
             }
             ui.add_space(14.0);
             let n = p.chosen.iter().filter(|c| **c).count();
@@ -234,13 +262,15 @@ pub fn past_sessions(dir: &Path) -> Vec<Past> {
     found.sort_by_key(|f| std::cmp::Reverse(f.0));
     found
         .into_iter()
-        .filter_map(|(_, path)| {
+        .filter_map(|(modified, path)| {
             let uuid = path.file_stem()?.to_string_lossy().into_owned();
             let (prompt, title) = first_prompt(&path)?;
             Some(Past {
                 uuid,
                 prompt,
                 title,
+                modified,
+                prompts: count_prompts(&path),
             })
         })
         .take(MAX_SHOWN)
@@ -269,6 +299,20 @@ fn first_prompt(path: &Path) -> Option<(String, Option<String>)> {
         }
     }
     Some((prompt?, title))
+}
+
+/// Prompts typed in a transcript. Only lines that look like user turns are
+/// parsed, so a long transcript costs one pass of string search.
+fn count_prompts(path: &Path) -> usize {
+    let Ok(file) = std::fs::File::open(path) else {
+        return 0;
+    };
+    BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .filter(|l| l.contains("\"type\":\"user\""))
+        .filter(|l| prompt_of(l).is_some())
+        .count()
 }
 
 fn title_of(line: &str) -> Option<String> {
@@ -365,9 +409,20 @@ mod tests {
             prompt: "revisa mi correo parece que maria eugenia nos comento de una evaluacion"
                 .into(),
             title: title.map(Into::into),
+            modified: SystemTime::UNIX_EPOCH,
+            prompts: 1,
         };
         assert_eq!(p(Some("Weekly reports")).name(), "Weekly reports");
         assert_eq!(p(None).name(), "revisa mi correo parece que maria eugen…");
+    }
+
+    #[test]
+    fn ages_read_coarsely() {
+        assert_eq!(ago(5), "just now");
+        assert_eq!(ago(300), "5 min ago");
+        assert_eq!(ago(7200), "2 h ago");
+        assert_eq!(ago(90_000), "yesterday");
+        assert_eq!(ago(3 * 86_400), "3 days ago");
     }
 
     #[test]

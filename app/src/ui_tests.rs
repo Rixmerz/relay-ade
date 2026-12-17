@@ -1575,3 +1575,204 @@ fn a_long_finished_leg_keeps_the_legs_panel_on_screen() {
         "the terminal area runs under the legs panel: {launch:?} vs {auto:?}"
     );
 }
+
+/// A store with a busy day: two sessions in one folder that edited the same
+/// file, five finished legs, and enough sessions for the sidebar filter.
+fn busy_day() -> (Store, i64) {
+    use relay_core::engine::{Goal, GoalStatus, now_secs};
+    let mut store = Store::in_memory().unwrap();
+    let p = store.add_project("relay").unwrap();
+    let r = store.add_route(p, "/tmp").unwrap();
+    let a = store.add_session(r, "backend", Some("u-a")).unwrap();
+    let b = store.add_session(r, "frontend", Some("u-b")).unwrap();
+    let q = store.add_project("notes").unwrap();
+    let r2 = store.add_route(q, "/home").unwrap();
+    for n in ["notes", "reviews", "mail", "docs"] {
+        store.add_session(r2, n, Some(n)).unwrap();
+    }
+    let now = now_secs();
+    let done = |id: i64, text: &str, files: &[&str]| Goal {
+        id,
+        text: text.into(),
+        status: GoalStatus::Done,
+        started_at: Some(now - 3600 + id * 300),
+        finished_at: Some(now - 3000 + id * 300),
+        files: files.iter().map(|f| f.to_string()).collect(),
+        summary: Some("Done and tested.".into()),
+        ..Goal::default()
+    };
+    let legs: Vec<Goal> = (1..=5)
+        .map(|i| {
+            done(
+                i,
+                &format!("leg number {i} of the day"),
+                &["/tmp/src/api.rs", "/tmp/src/db.rs"],
+            )
+        })
+        .chain([Goal {
+            id: 6,
+            text: "add the login endpoint".into(),
+            status: GoalStatus::Queued,
+            ..Goal::default()
+        }])
+        .collect();
+    store.save_goals(a, &legs).unwrap();
+    store
+        .save_goals(
+            b,
+            &[done(
+                1,
+                "wire the login form",
+                &["/tmp/src/api.rs", "/tmp/web/login.tsx"],
+            )],
+        )
+        .unwrap();
+    store
+        .set_setting(crate::LAST_SESSION, &a.to_string())
+        .unwrap();
+    (store, a)
+}
+
+fn big_window(app: App) -> Harness<'static, App> {
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1400.0, 800.0))
+        .build_eframe(|cc| {
+            crate::theme::install(&cc.egui_ctx);
+            app
+        });
+    h.run();
+    h
+}
+
+#[test]
+#[ignore = "renders with wgpu; run by hand"]
+fn render_new_improvements() {
+    let (store, a) = busy_day();
+    let mut app = App::new(store);
+    app.selected = Some(a);
+    let mut h = big_window(app);
+    h.render().unwrap().save("../target/busy-day.png").unwrap();
+
+    h.state_mut().overview = true;
+    h.run();
+    h.render().unwrap().save("../target/heat.png").unwrap();
+    h.state_mut().overview = false;
+
+    let plan = serde_json::json!({"goal": "Migrate the API to Axum", "milestones": [
+        {"name": "Spec of current behavior", "legs": ["every endpoint has a recorded request and response"]},
+        {"name": "Port 1:1", "gate": "cargo test --workspace", "legs": ["each endpoint answers the recorded requests the same", "errors keep their status codes"]},
+        {"name": "Load tests", "legs": ["p95 under 50 ms at 200 rps"]}
+    ]});
+    h.state_mut().plan = Some(crate::plan::parse(a, &plan).unwrap());
+    h.run();
+    h.render().unwrap().save("../target/plan.png").unwrap();
+    h.state_mut().plan = None;
+
+    let rep = h.state_mut().build_report(0);
+    h.state_mut().shift_report = Some(rep);
+    h.run();
+    h.render().unwrap().save("../target/shift.png").unwrap();
+}
+
+#[test]
+fn a_plan_is_queued_only_after_approval() {
+    let (store, a) = busy_day();
+    let mut app = App::new(store);
+    let before = app.board(a).goals().len();
+    let plan = serde_json::json!({"milestones": [{"name": "Spec", "legs": ["x one", "x two"]}]});
+    let mut d = crate::plan::parse(a, &plan).unwrap();
+    assert_eq!(app.board(a).goals().len(), before, "a draft queues nothing");
+    d.steps[0].legs[1].1 = false;
+    app.approve_plan(&d);
+    let goals = app.board(a).goals();
+    assert_eq!(goals.len(), before + 1, "only the kept leg is queued");
+    assert_eq!(goals.last().unwrap().text, "x one");
+}
+
+#[test]
+fn sessions_sharing_a_file_are_flagged() {
+    let (store, a) = busy_day();
+    let mut app = App::new(store);
+    let goals = app.board(a).goals().to_vec();
+    let shared = crate::board::overlaps(&mut app, a, &goals);
+    assert_eq!(shared.len(), 1);
+    assert!(shared[0].0.ends_with("api.rs"));
+}
+
+#[test]
+fn a_hand_off_reaches_the_other_session_as_a_prompt() {
+    let (store, a) = busy_day();
+    let mut app = App::new(store);
+    let b = a + 1;
+    crate::board::run_action(&mut app, a, crate::board::CardAction::HandOff(5, b));
+    let last = app.board(b).goals().last().unwrap().clone();
+    assert!(
+        last.text.contains("leg number 5 of the day"),
+        "{}",
+        last.text
+    );
+    assert!(last.text.contains("Done and tested."));
+    assert!(last.sends_as_prompt());
+}
+
+#[test]
+fn undoing_a_leg_resets_its_folder_and_queues_it_again() {
+    use relay_core::engine::{Goal, GoalStatus};
+    let dir = std::env::temp_dir().join(format!("relay-undo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let git = |args: &[&str]| {
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    git(&["init", "-q"]);
+    std::fs::write(dir.join("a.txt"), "before").unwrap();
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.email=t@e",
+        "-c",
+        "user.name=t",
+        "commit",
+        "-qm",
+        "one",
+    ]);
+    let mut store = Store::in_memory().unwrap();
+    let p = store.add_project("p").unwrap();
+    let r = store.add_route(p, dir.to_str().unwrap()).unwrap();
+    let sid = store.add_session(r, "s", None).unwrap();
+    let leg = Goal {
+        id: 1,
+        text: "change a".into(),
+        status: GoalStatus::Done,
+        ..Goal::default()
+    };
+    store.save_goals(sid, &[leg]).unwrap();
+    let snap = crate::rewind::snapshot(&dir).unwrap();
+    store
+        .set_setting(&crate::rewind::key(sid, 1), &snap)
+        .unwrap();
+    std::fs::write(dir.join("a.txt"), "after").unwrap();
+    let mut app = App::new(store);
+    crate::board::run_action(&mut app, sid, crate::board::CardAction::Rewind(1));
+    assert_eq!(app.error, None);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+        "before"
+    );
+    let queued = app
+        .board(sid)
+        .goals()
+        .iter()
+        .filter(|g| g.status == GoalStatus::Queued)
+        .count();
+    assert_eq!(queued, 1, "the leg is queued again");
+    let _ = std::fs::remove_dir_all(&dir);
+}
