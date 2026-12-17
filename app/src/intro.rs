@@ -315,7 +315,7 @@ mod tests {
     #[test]
     fn the_bundled_plugin_runs_the_same_command() {
         let plugin: Value =
-            serde_json::from_str(include_str!("../../plugin/stacking/hooks/hooks.json")).unwrap();
+            serde_json::from_str(include_str!("../../plugin/relay/hooks/hooks.json")).unwrap();
         assert!(is_installed(&plugin));
     }
 }

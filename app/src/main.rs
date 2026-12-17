@@ -511,7 +511,7 @@ impl App {
                 Ok((dir, false)) => {
                     args.extend(["--plugin-dir".into(), dir.to_string_lossy().into_owned()])
                 }
-                Err(e) => log::warn!("stacking plugin not loaded, `>>` will not stack: {e}"),
+                Err(e) => log::warn!("relay plugin not loaded, `>>` will not stack: {e}"),
             }
             ("claude".to_string(), args)
         });

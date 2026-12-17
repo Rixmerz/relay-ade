@@ -140,7 +140,7 @@ milestones view lists them as not installed. Relay never changes either.
   background, and once when Claude waits on you. "Notify only when Claude
   needs you" (Projects ⋯) silences finished legs.
 - **Plans for large goals**: type one under Milestones ("migrate the API to
-  Axum"), or `/stacking:plan <goal>` in a Claude session, and Claude splits it into milestones, checkable legs and the check
+  Axum"), or `/relay:plan <goal>` in a Claude session, and Claude splits it into milestones, checkable legs and the check
   of each, following the good-practices rules. It arrives as a draft
   (`relay ctl plan`): untick what to leave out, then approve. Nothing queues
   before that, so the agent never signs off on its own definition of done.
@@ -295,7 +295,7 @@ are bundled Noto (SIL OFL 1.1, `app/assets/fonts`).
 - `crates/relay-core`: transcript parser and leg queue engine (pure, tested).
 - `crates/relay-store`: SQLite persistence.
 - `app`: the egui app (terminal widget, sidebar, relay track, hook).
-- `plugin/stacking`: the Claude Code plugin bundled into the binary.
+- `plugin/relay`: the Claude Code plugin bundled into the binary.
 - `packaging`: desktop entry, icon and PKGBUILD.
 
 ## License

@@ -1,4 +1,4 @@
-//! `relay hook`: the Claude Code UserPromptSubmit hook shipped by the stacking
+//! `relay hook`: the Claude Code UserPromptSubmit hook shipped by the relay
 //! plugin. A prompt typed as `>> text` in Claude's own input is diverted to the
 //! relay queue of the session instead of reaching Claude. The hook fires as soon
 //! as the prompt is submitted, even while Claude is busy, so the text never
@@ -44,28 +44,28 @@ fn append(inbox: &str, lines: &[String]) -> std::io::Result<()> {
 /// Set by relay in each session terminal: the file the hook appends goals to.
 pub const INBOX_ENV: &str = "RELAY_INBOX";
 
-/// Writes the stacking plugin bundled in the binary to the data dir and returns
+/// Writes the relay plugin bundled in the binary to the data dir and returns
 /// its folder, so every session loads it with `--plugin-dir` and no install.
 pub fn bundled_plugin() -> std::io::Result<std::path::PathBuf> {
     let root = dirs::data_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join("relay/plugin/stacking");
+        .join("relay/plugin/relay");
     let files: [(&str, &str); 4] = [
         (
             ".claude-plugin/plugin.json",
-            include_str!("../../plugin/stacking/.claude-plugin/plugin.json"),
+            include_str!("../../plugin/relay/.claude-plugin/plugin.json"),
         ),
         (
             "hooks/hooks.json",
-            include_str!("../../plugin/stacking/hooks/hooks.json"),
+            include_str!("../../plugin/relay/hooks/hooks.json"),
         ),
         (
             "skills/goal-stacking/SKILL.md",
-            include_str!("../../plugin/stacking/skills/goal-stacking/SKILL.md"),
+            include_str!("../../plugin/relay/skills/goal-stacking/SKILL.md"),
         ),
         (
             "commands/plan.md",
-            include_str!("../../plugin/stacking/commands/plan.md"),
+            include_str!("../../plugin/relay/commands/plan.md"),
         ),
     ];
     for (rel, body) in files {
