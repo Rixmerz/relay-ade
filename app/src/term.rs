@@ -568,6 +568,14 @@ impl Terminal {
             let at = at.unwrap_or_default();
             let wheel = wheel_report(lines, at, mode.contains(TermMode::SGR_MOUSE));
             self.write(wheel.repeat(lines.unsigned_abs() as usize));
+        } else if self.term.lock().grid().display_offset() == 0
+            && btw_panel_open(&self.screen_text())
+        {
+            // Claude Code's /btw panel scrolls its answer on SGR wheel
+            // events even though Claude never asks for the mouse; arrows do
+            // nothing there. Reading back through history keeps the wheel.
+            let at = at.unwrap_or_default();
+            self.write(wheel_report(lines, at, true).repeat(lines.unsigned_abs() as usize));
         } else if mode.contains(TermMode::ALT_SCREEN) {
             let seq = if lines > 0 { "\x1b[A" } else { "\x1b[B" };
             self.write(seq.repeat(lines.unsigned_abs() as usize));
@@ -1057,6 +1065,12 @@ fn link_target(
     };
     full.exists()
         .then(|| (full.to_string_lossy().into_owned(), cols))
+}
+
+/// Whether Claude Code's /btw side-question panel is on the live screen,
+/// known by the footer it always draws.
+fn btw_panel_open(screen: &str) -> bool {
+    screen.contains("Ask a side question") || screen.contains("esc to go back \u{b7} ctrl+x")
 }
 
 /// One mouse-wheel notch as the terminal reports it: up for positive
