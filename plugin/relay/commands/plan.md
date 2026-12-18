@@ -11,7 +11,13 @@ Plan this goal for Relay, without implementing any of it: $ARGUMENTS
 2. If the goal above is empty, ask the user for it in one line and stop.
 3. Read only what the plan needs: the project's manifest and README, its test
    and build commands, and the code the goal touches. Do not change files.
-4. Split the goal into 3 to 7 milestones in order. Each has:
+4. Size it first, as the goal-stacking skill's "Sizing a request" says. If
+   it is small (one outcome, one check, up to about five legs), do not send
+   a plan: say in one line that it fits as one goal or a few legs, list
+   them, and stop. If later steps depend on what an early step finds out,
+   make that measurement the first milestone and write the rest as outcomes.
+   Otherwise split the goal into 2 to 7 milestones in order, fewer for a
+   smaller goal. Each has:
    - `name`: a short outcome.
    - `legs`: 1 to 5 checkable outcomes, each small enough for one `/goal`.
    - `gate` (optional): the command that proves the milestone is done
