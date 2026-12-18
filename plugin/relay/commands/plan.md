@@ -19,7 +19,10 @@ Plan this goal for Relay, without implementing any of it: $ARGUMENTS
    Otherwise split the goal into 2 to 7 milestones in order, fewer for a
    smaller goal. Each has:
    - `name`: a short outcome.
-   - `legs`: 1 to 5 checkable outcomes, each small enough for one `/goal`.
+   - `legs`: 1 to 5 checkable outcomes, each small enough for one `/goal`
+     and met by Claude alone. Anything that needs the user (a decision,
+     production access, credentials, a purchase, a device, real people)
+     goes in its own leg starting with "User:".
    - `gate` (optional): the command that proves the milestone is done
      (`cargo test --workspace`, `npm test`). Leave it out to use the
      project's usual check.
