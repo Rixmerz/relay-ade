@@ -781,6 +781,13 @@ impl App {
         let board = self.board(session_id);
         let before = board.goals().to_vec();
         let actions = board.on_event(ev);
+        if let Some(leg) = board.take_stalled() {
+            let msg = format!("Paused a leg Claude can only wait on: {leg}");
+            // Not kept as a "needs you" notice: the `/goal clear` that follows
+            // would clear it at once. The card keeps the reason.
+            self.notify_unless_seen(session_id, "Relay: Claude needs you", &msg);
+        }
+        let board = self.board(session_id);
         let note = notify::finished(&before, board.goals());
         let done = relay_core::engine::GoalStatus::Done;
         let any_done = board
