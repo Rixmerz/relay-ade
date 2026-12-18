@@ -48,6 +48,12 @@ pub struct Goal {
 }
 
 impl Goal {
+    /// Whether Relay set this leg aside because Claude could only wait on
+    /// the user; auto-pass skips it until the user moves it.
+    pub fn is_stalled(&self) -> bool {
+        self.reason.as_deref().is_some_and(|r| r.starts_with(STALLED))
+    }
+
     /// Whether starting this leg types it as a plain prompt instead of `/goal`.
     pub fn sends_as_prompt(&self) -> bool {
         self.as_prompt.unwrap_or_else(|| is_question(&self.text))
@@ -386,7 +392,11 @@ impl Engine {
         else {
             return;
         };
-        let goal = self.goals.remove(from);
+        let mut goal = self.goals.remove(from);
+        // Moving a paused leg is the user saying it can go on.
+        if goal.is_stalled() {
+            goal.reason = None;
+        }
         let queued: Vec<usize> = (0..self.goals.len())
             .filter(|&i| self.goals[i].status == GoalStatus::Queued)
             .collect();
@@ -551,7 +561,9 @@ impl Engine {
             return Vec::new();
         }
         if let Some(i) = self.goals.iter().position(|g| {
-            g.status == GoalStatus::Queued && !self.along.iter().any(|(a, _, _)| *a == g.id)
+            g.status == GoalStatus::Queued
+                && !g.is_stalled()
+                && !self.along.iter().any(|(a, _, _)| *a == g.id)
         }) {
             if self.goals[i].checkpoint {
                 return self.reach_checkpoint(i);
@@ -699,9 +711,10 @@ impl Engine {
         Vec::new()
     }
 
-    /// Stops a leg Claude can only wait on: clears its `/goal`, puts it back
-    /// at the head of the queue with the evaluator's last reason, and turns
-    /// auto-pass off so the queue waits for the user.
+    /// Sets aside a leg Claude can only wait on: clears its `/goal` and puts
+    /// it back at the head of the queue with the evaluator's last reason.
+    /// Auto-pass stays on and skips it, so the legs after it keep running
+    /// without the user; moving the paused card lets it run again.
     fn pause_stalled(&mut self) -> Vec<Action> {
         let why = self.pending_reason.take();
         self.stalls = 0;
@@ -714,7 +727,6 @@ impl Engine {
             });
             self.stalled = Some(g.text.clone());
         }
-        self.autorun = false;
         self.own_clears += 1;
         self.busy = true;
         vec![Action::Send(GOAL_CLEAR.into())]
@@ -1192,13 +1204,32 @@ mod tests {
         let head = &e.goals()[0];
         assert_eq!((head.text.as_str(), head.status), ("a", GoalStatus::Queued));
         assert!(head.reason.as_deref().unwrap().starts_with(STALLED));
-        assert!(!e.autorun, "b does not start on its own");
+        assert!(e.autorun, "auto-pass stays on");
         assert_eq!(e.take_stalled().as_deref(), Some("a"));
         assert_eq!(e.take_stalled(), None);
-        // The clear's echo and end start nothing.
+        // Once the clear is through, the next leg starts and the paused one
+        // is skipped, so the queue goes on without the user.
         e.on_event(E::UserPrompt(GOAL_CLEAR.into()));
         e.on_event(E::GoalCleared);
-        assert_eq!(e.on_event(E::CommandDone), Vec::new());
+        assert_eq!(e.on_event(E::CommandDone), vec![Action::Send(sent("b"))]);
+        e.on_event(E::UserPrompt(sent("b")));
+        e.on_event(E::GoalStatus {
+            met: true,
+            condition: "b".into(),
+            reason: None,
+        });
+        assert_eq!(
+            e.on_event(E::TurnEnd),
+            vec![Action::Send(GOAL_CLEAR.into())]
+        );
+        e.on_event(E::UserPrompt(GOAL_CLEAR.into()));
+        e.on_event(E::GoalCleared);
+        assert_eq!(e.on_event(E::CommandDone), Vec::new(), "a is not sent again");
+        // Moving the paused card is the user letting it run again.
+        let a = e.goals()[0].id;
+        e.reorder(a, 0);
+        assert!(!e.goals()[0].is_stalled());
+        assert_eq!(e.set_autorun(true), vec![Action::Send(sent("a"))]);
     }
 
     #[test]

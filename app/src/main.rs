@@ -782,7 +782,7 @@ impl App {
         let before = board.goals().to_vec();
         let actions = board.on_event(ev);
         if let Some(leg) = board.take_stalled() {
-            let msg = format!("Paused a leg Claude can only wait on: {leg}");
+            let msg = format!("Set aside a leg Claude can only wait on; the queue goes on: {leg}");
             // Not kept as a "needs you" notice: the `/goal clear` that follows
             // would clear it at once. The card keeps the reason.
             self.notify_unless_seen(session_id, "Relay: Claude needs you", &msg);
