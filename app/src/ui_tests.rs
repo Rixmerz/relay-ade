@@ -2125,17 +2125,13 @@ fn scrollbar_click_jumps() {
     assert_eq!(h.state().display_offset(), 0);
 }
 
-/// A full-screen program that asked for the mouse (Claude Code's fullscreen
-/// view) gets wheel events, not arrow keys it would read as prompt history.
-#[test]
-fn wheel_reaches_a_mouse_aware_program() {
+/// Runs `setup` in a raw shell that records its input, scrolls the wheel
+/// up over the terminal and returns what the program received.
+fn wheel_input(setup: &str, tag: &str) -> String {
     use crate::term::{Launch, Terminal};
-    let out = std::env::temp_dir().join(format!("relay-wheel-{}", std::process::id()));
+    let out = std::env::temp_dir().join(format!("relay-wheel-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_file(&out);
-    let script = format!(
-        "stty raw -echo; printf '\\033[?1049h\\033[?1000h\\033[?1006h'; cat > {}",
-        out.display()
-    );
+    let script = format!("stty raw -echo; {setup}; cat > {}", out.display());
     let launch = Launch {
         cwd: std::env::temp_dir(),
         program: Some(("sh".into(), vec!["-c".into(), script])),
@@ -2177,6 +2173,24 @@ fn wheel_reaches_a_mouse_aware_program() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     let _ = std::fs::remove_file(&out);
+    got
+}
+
+/// A full-screen program that asked for the mouse (Claude Code's fullscreen
+/// view) gets wheel events, not arrow keys it would read as prompt history.
+#[test]
+fn wheel_reaches_a_mouse_aware_program() {
+    let got = wheel_input("printf '\\033[?1049h\\033[?1000h\\033[?1006h'", "mouse");
+    assert!(got.starts_with("\x1b[<64;"), "got {got:?}");
+    assert!(!got.contains("\x1b[A"), "no arrow keys: {got:?}");
+}
+
+/// Claude Code's /btw panel never asks for the mouse, yet scrolls its answer
+/// on SGR wheel events: with the panel on screen the wheel goes to Claude,
+/// not to Relay's scrollback.
+#[test]
+fn wheel_scrolls_the_btw_panel() {
+    let got = wheel_input("printf 'Ask a side question\\r\\n'", "btw");
     assert!(got.starts_with("\x1b[<64;"), "got {got:?}");
     assert!(!got.contains("\x1b[A"), "no arrow keys: {got:?}");
 }
