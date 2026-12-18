@@ -175,14 +175,14 @@ impl Terminal {
         })
     }
 
-    /// Lines scrolled back from the live screen; 0 is the bottom.
-    #[cfg(test)]
     /// Scrolls the view back through history, as a user reading back does.
     #[cfg(test)]
     pub fn scroll_back(&self, lines: i32) {
         self.term.lock().scroll_display(Scroll::Delta(lines));
     }
 
+    /// Lines scrolled back from the live screen; 0 is the bottom.
+    #[cfg(test)]
     pub fn display_offset(&self) -> usize {
         self.term.lock().grid().display_offset()
     }
