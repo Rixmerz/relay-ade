@@ -2036,6 +2036,18 @@ fn project_dots_show_on_hover() {
     h.run_steps(3);
     let after = h.query_all_by_label("⋯").count();
     assert_eq!(after, before + 1, "hovering the project row shows its ⋯");
+    // The empty right side of the row, where the ⋯ sits, shows it too.
+    h.event(egui::Event::PointerMoved(egui::pos2(0.0, 590.0)));
+    h.run_steps(3);
+    assert_eq!(h.query_all_by_label("⋯").count(), before);
+    let name = h.get_by_label("dotsproject").rect();
+    h.event(egui::Event::PointerMoved(egui::pos2(name.right() + 90.0, name.center().y)));
+    h.run_steps(3);
+    assert_eq!(
+        h.query_all_by_label("⋯").count(),
+        before + 1,
+        "hovering the row's right side shows its ⋯"
+    );
     let _ = std::fs::remove_file(&db);
 }
 
@@ -2270,4 +2282,45 @@ fn a_passed_card_shows_sent_instead_of_pass_now() {
             .is_some()
     );
     assert!(h.query_by_label("Pass now").is_none());
+}
+
+/// Renders the sidebar scrolled to its end to `target/sidebar-end.png`, to
+/// see the room under the last session.
+#[test]
+#[ignore = "renders with wgpu; run by hand"]
+fn render_sidebar_scrolled_to_end() {
+    let db = std::env::temp_dir().join(format!("relay-end-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&db);
+    {
+        let store = Store::open(&db).unwrap();
+        for n in 0..12 {
+            let p = store.add_project(&format!("project-{n}")).unwrap();
+            let r = store.add_route(p, "/usr").unwrap();
+            store.add_session(r, "shell", None).unwrap();
+        }
+    }
+    let path = db.clone();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1300.0, 500.0))
+        .with_context_setup(crate::theme::install)
+        .wgpu()
+        .build_eframe(move |_| App::new(Store::open(&path).unwrap()));
+    h.run_steps(2);
+    h.event(egui::Event::PointerMoved(egui::pos2(120.0, 300.0)));
+    for _ in 0..40 {
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -200.0),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Trackpad,
+        });
+        h.step();
+    }
+    h.run_steps(10);
+    h.render()
+        .expect("render")
+        .save("../target/sidebar-end.png")
+        .unwrap();
+    let _ = std::fs::remove_file(&db);
 }
