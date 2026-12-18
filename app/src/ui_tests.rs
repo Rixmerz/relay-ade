@@ -2139,7 +2139,7 @@ fn scrollbar_click_jumps() {
 
 /// Runs `setup` in a raw shell that records its input, scrolls the wheel
 /// up over the terminal and returns what the program received.
-fn wheel_input(setup: &str, tag: &str) -> String {
+fn wheel_input(setup: &str, tag: &str, back: i32) -> String {
     use crate::term::{Launch, Terminal};
     let out = std::env::temp_dir().join(format!("relay-wheel-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_file(&out);
@@ -2162,6 +2162,8 @@ fn wheel_input(setup: &str, tag: &str) -> String {
         );
     h.run_steps(2);
     std::thread::sleep(std::time::Duration::from_millis(400));
+    h.run_steps(2);
+    h.state().scroll_back(back);
     h.run_steps(2);
     h.event(egui::Event::PointerMoved(egui::pos2(100.0, 100.0)));
     for _ in 0..10 {
@@ -2192,9 +2194,21 @@ fn wheel_input(setup: &str, tag: &str) -> String {
 /// view) gets wheel events, not arrow keys it would read as prompt history.
 #[test]
 fn wheel_reaches_a_mouse_aware_program() {
-    let got = wheel_input("printf '\\033[?1049h\\033[?1000h\\033[?1006h'", "mouse");
+    let got = wheel_input("printf '\\033[?1049h\\033[?1000h\\033[?1006h'", "mouse", 0);
     assert!(got.starts_with("\x1b[<64;"), "got {got:?}");
     assert!(!got.contains("\x1b[A"), "no arrow keys: {got:?}");
+}
+
+/// A view left scrolled back through history does not keep the wheel from
+/// an open /btw panel: the wheel still goes to Claude.
+#[test]
+fn wheel_scrolls_the_btw_panel_from_a_view_scrolled_back() {
+    let got = wheel_input(
+        "seq 1 200 | tr '\\n' ' ' | fold -w 30 | sed 's/$/\\r/'; printf 'esc to go back\\r\\n'",
+        "btw-back",
+        5,
+    );
+    assert!(got.starts_with("\x1b[<64;"), "got {got:?}");
 }
 
 /// Claude Code's /btw panel never asks for the mouse, yet scrolls its answer
@@ -2202,7 +2216,7 @@ fn wheel_reaches_a_mouse_aware_program() {
 /// not to Relay's scrollback.
 #[test]
 fn wheel_scrolls_the_btw_panel() {
-    let got = wheel_input("printf 'Ask a side question\\r\\n'", "btw");
+    let got = wheel_input("printf 'Ask a side question\\r\\n'", "btw", 0);
     assert!(got.starts_with("\x1b[<64;"), "got {got:?}");
     assert!(!got.contains("\x1b[A"), "no arrow keys: {got:?}");
 }
@@ -2323,4 +2337,68 @@ fn render_sidebar_scrolled_to_end() {
         .save("../target/sidebar-end.png")
         .unwrap();
     let _ = std::fs::remove_file(&db);
+}
+
+/// With a real Claude Code: ask a long /btw question, then the wheel over
+/// the terminal must scroll the panel's answer.
+#[test]
+#[ignore = "runs a real claude session; run by hand"]
+fn wheel_scrolls_a_real_btw_panel() {
+    use crate::term::{Launch, Terminal};
+    let dir = std::env::var("RELAY_BTW_DIR").map_or_else(|_| std::env::temp_dir(), Into::into);
+    let mut env = std::collections::HashMap::new();
+    env.insert("CLAUDE_CODE_NO_FLICKER".to_string(), "0".to_string());
+    let launch = Launch {
+        cwd: dir,
+        program: Some(("claude".into(), vec![])),
+        env,
+    };
+    let ctx = egui::Context::default();
+    let term = Terminal::spawn(&ctx, launch, 98).unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1000.0, 600.0))
+        .with_context_setup(crate::theme::install)
+        .build_ui_state(
+            |ui, t: &mut Terminal| {
+                t.show(ui);
+            },
+            term,
+        );
+    let wait_for = |h: &mut Harness<'_, Terminal>, what: &str, secs: u64| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        while std::time::Instant::now() < deadline {
+            h.run_steps(2);
+            if h.state().screen_text().contains(what) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        false
+    };
+    assert!(wait_for(&mut h, "❯", 30), "{}", h.state().screen_text());
+    h.state().write(b"/btw list 60 numbered one-line facts about the sea, nothing else");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    h.state().write(b"\r");
+    assert!(wait_for(&mut h, " more", 120), "{}", h.state().screen_text());
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    h.run_steps(3);
+    let before = h.state().screen_text();
+    eprintln!("BEFORE\n{before}");
+    h.event(egui::Event::PointerMoved(egui::pos2(300.0, 300.0)));
+    for _ in 0..10 {
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -40.0),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Trackpad,
+        });
+        h.step();
+    }
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    h.run_steps(5);
+    let after = h.state().screen_text();
+    eprintln!("AFTER\n{after}");
+    h.state().write(b"\x1b");
+    assert_ne!(before, after, "the wheel scrolled the /btw answer");
 }
