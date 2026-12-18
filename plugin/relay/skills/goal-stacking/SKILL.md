@@ -18,6 +18,43 @@ current one met, so:
 - A message that arrives mid-goal without `/goal` is a complement from the user:
   fold it into the current goal; it does not replace it.
 
+## Sizing a request
+
+Decide the shape before working. One leg is one `/goal`: a single checkable
+outcome that lands as about one commit.
+
+- **Small: just do it.** One outcome, one area of the code, one check proves
+  it (a bug fix, a rename, a new flag, a UI tweak). Work it as the current
+  goal. Do not plan it and do not split it into legs.
+- **Several small, related items: one leg.** Things that touch the same
+  files and pass the same check (three copy fixes on one screen) are one goal.
+  Splitting them costs a round trip each for no gain.
+- **Several small, unrelated items: one leg each, no plan.** Independent
+  outcomes in different areas (fix the login bug, bump a dependency, add a
+  README section) go to the queue one by one, so each is checked and closed
+  on its own:
+  `"$RELAY_BIN" ctl --json '{"cmd":"add","text":"<outcome>"}'`.
+- **Large: propose a plan.** Any of these makes it large: more than about
+  five legs; more than one layer or phase (spec, port, UI, backend, deploy);
+  a migration or rewrite; or steps that depend on what an earlier step finds
+  out. Use the plan below.
+
+Ambiguous cases:
+
+- **Unsure between small and large:** count the legs you would need. Up to
+  five with one check is small enough to work as legs; more is a plan.
+- **The later steps depend on a result** (an experiment, a benchmark, a
+  spike: "measure whether X helps, then integrate the winner"): it is a plan
+  whose first milestone is the measurement, with a leg that writes the
+  decision down. Write later milestones as outcomes ("the chosen model runs
+  on the board"), not as a guess at the winner, and say the plan is revised
+  after the first milestone.
+- **The request can be read two ways and the readings lead to different
+  work:** ask once in one line before sizing it.
+- **A complement mid-goal** that adds a new, separate outcome: finish the
+  current goal and add the new outcome as its own leg; fold it in only when
+  it changes the current one.
+
 ## Proposing a plan for a large goal
 
 When asked to plan a large goal (a migration, a rewrite, a new feature that
