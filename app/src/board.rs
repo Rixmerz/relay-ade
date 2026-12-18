@@ -901,6 +901,17 @@ fn queued_card(
                 .selectable(false),
         )
         .on_hover_text(why);
+        if let Some(r) = g
+            .reason
+            .as_deref()
+            .filter(|r| r.starts_with(relay_core::engine::STALLED))
+        {
+            ui.add(
+                egui::Label::new(RichText::new(plain(r)).small().color(BATON_TEXT()))
+                    .selectable(false),
+            )
+            .on_hover_text("Relay stopped this leg: Claude kept answering that it waits for you. Pass it again when it can go on.");
+        }
         ui.horizontal(|ui| {
             if q.passing {
                 ui.label(RichText::new("Sent · waiting for Claude to take it").small().color(TEXT_2()))

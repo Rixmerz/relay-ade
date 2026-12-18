@@ -723,12 +723,19 @@ fn render_track_states() {
             checkpoint: true,
             ..goal(7, "Stop here for review", GoalStatus::Queued, None)
         },
-        goal(
-            6,
-            "Cut a release build and smoke-test it",
-            GoalStatus::Queued,
-            None,
-        ),
+        Goal {
+            // A leg Relay paused because Claude could only wait on the user.
+            reason: Some(format!(
+                "{}. No adapter is connected, so no real car test ran.",
+                relay_core::engine::STALLED
+            )),
+            ..goal(
+                6,
+                "Cut a release build and smoke-test it",
+                GoalStatus::Queued,
+                None,
+            )
+        },
     ]);
     {
         let b = app.board(sid);
