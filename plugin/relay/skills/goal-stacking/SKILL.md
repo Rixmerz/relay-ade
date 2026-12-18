@@ -59,7 +59,8 @@ Ambiguous cases:
   real people): the `/goal` evaluator would keep Claude looping on it.
   Write the leg so Claude can meet it alone ("verified end to end locally
   against the deployed code"), and put what needs the user in a leg of its
-  own that starts with "User:" and says what they must do.
+  own that starts with "User:" and says what they must do. Relay never
+  sends a "User:" leg to Claude; the queue runs past it.
 - **A complement mid-goal** that adds a new, separate outcome: finish the
   current goal and add the new outcome as its own leg; fold it in only when
   it changes the current one.

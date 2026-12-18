@@ -48,6 +48,14 @@ pub struct Goal {
 }
 
 impl Goal {
+    /// Whether the leg is the user's own to do ("User: create the tenant"):
+    /// auto-pass never sends it to Claude, whose `/goal` would loop on it.
+    pub fn is_for_user(&self) -> bool {
+        self.text
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("user:"))
+    }
+
     /// Whether Relay set this leg aside because Claude could only wait on
     /// the user; auto-pass skips it until the user moves it.
     pub fn is_stalled(&self) -> bool {
@@ -563,6 +571,7 @@ impl Engine {
         if let Some(i) = self.goals.iter().position(|g| {
             g.status == GoalStatus::Queued
                 && !g.is_stalled()
+                && !g.is_for_user()
                 && !self.along.iter().any(|(a, _, _)| *a == g.id)
         }) {
             if self.goals[i].checkpoint {
@@ -1230,6 +1239,15 @@ mod tests {
         e.reorder(a, 0);
         assert!(!e.goals()[0].is_stalled());
         assert_eq!(e.set_autorun(true), vec![Action::Send(sent("a"))]);
+    }
+
+    #[test]
+    fn a_leg_for_the_user_is_never_sent_to_claude() {
+        let mut e = Engine::default();
+        e.add_goal("User: create the tenant");
+        e.add_goal("b");
+        assert_eq!(e.set_autorun(true), vec![Action::Send(sent("b"))]);
+        assert_eq!(e.goals()[0].status, GoalStatus::Queued);
     }
 
     #[test]
