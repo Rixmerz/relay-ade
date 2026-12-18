@@ -177,6 +177,12 @@ impl Terminal {
 
     /// Lines scrolled back from the live screen; 0 is the bottom.
     #[cfg(test)]
+    /// Scrolls the view back through history, as a user reading back does.
+    #[cfg(test)]
+    pub fn scroll_back(&self, lines: i32) {
+        self.term.lock().scroll_display(Scroll::Delta(lines));
+    }
+
     pub fn display_offset(&self) -> usize {
         self.term.lock().grid().display_offset()
     }
@@ -190,7 +196,7 @@ impl Terminal {
         PtyWriter(self.writer.clone())
     }
 
-    fn write(&self, bytes: impl Into<Vec<u8>>) {
+    pub(crate) fn write(&self, bytes: impl Into<Vec<u8>>) {
         let _ = self.writer.send(Msg::Input(Cow::Owned(bytes.into())));
     }
 
@@ -568,12 +574,12 @@ impl Terminal {
             let at = at.unwrap_or_default();
             let wheel = wheel_report(lines, at, mode.contains(TermMode::SGR_MOUSE));
             self.write(wheel.repeat(lines.unsigned_abs() as usize));
-        } else if self.term.lock().grid().display_offset() == 0
-            && btw_panel_open(&self.screen_text())
-        {
+        } else if btw_panel_open(&self.screen_text()) {
             // Claude Code's /btw panel scrolls its answer on SGR wheel
             // events even though Claude never asks for the mouse; arrows do
-            // nothing there. Reading back through history keeps the wheel.
+            // nothing there. The view jumps to the live screen first: a view
+            // left scrolled back would hide the panel and keep the wheel.
+            self.term.lock().scroll_display(Scroll::Bottom);
             let at = at.unwrap_or_default();
             self.write(wheel_report(lines, at, true).repeat(lines.unsigned_abs() as usize));
         } else if mode.contains(TermMode::ALT_SCREEN) {
@@ -1070,7 +1076,7 @@ fn link_target(
 /// Whether Claude Code's /btw side-question panel is on the live screen,
 /// known by the footer it always draws.
 fn btw_panel_open(screen: &str) -> bool {
-    screen.contains("Ask a side question") || screen.contains("esc to go back \u{b7} ctrl+x")
+    screen.contains("Ask a side question") || screen.contains("esc to go back")
 }
 
 /// One mouse-wheel notch as the terminal reports it: up for positive
