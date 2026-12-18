@@ -59,7 +59,9 @@ impl Goal {
     /// Whether Relay set this leg aside because Claude could only wait on
     /// the user; auto-pass skips it until the user moves it.
     pub fn is_stalled(&self) -> bool {
-        self.reason.as_deref().is_some_and(|r| r.starts_with(STALLED))
+        self.reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with(STALLED) || r.starts_with(CLEARED))
     }
 
     /// Whether starting this leg types it as a plain prompt instead of `/goal`.
@@ -211,6 +213,14 @@ pub struct Engine {
     stalls: u8,
     /// Set when the running leg was paused for stalling; the app shows it once.
     stalled: Option<String>,
+    /// Turns in a row that ended with no verdict on the running leg after
+    /// Claude had confirmed its `/goal`: Claude lost the goal (a resumed or
+    /// restarted session), and the card would stay Doing forever.
+    silent_turns: u8,
+    /// The running leg's lost `/goal` was already typed again once.
+    revived: bool,
+    /// A verdict on the goal came in the turn under way.
+    verdict_this_turn: bool,
 }
 
 /// Idle "not met" verdicts in a row before Relay pauses the leg. Claude Code
@@ -219,6 +229,10 @@ pub struct Engine {
 const STALL_LIMIT: u8 = 3;
 /// The reason a paused leg shows on its card.
 pub const STALLED: &str = "Paused: Claude was only waiting on you";
+/// The reason on a leg whose `/goal` the user cleared by hand.
+pub const CLEARED: &str = "Set aside: you cleared its /goal";
+/// Turns with no verdict before a confirmed `/goal` counts as lost.
+const SILENT_LIMIT: u8 = 2;
 
 /// Times a lost `/goal` is typed again before Relay stops trying.
 const GOAL_RESENDS: u8 = 2;
@@ -560,6 +574,8 @@ impl Engine {
         self.plain = None;
         self.unconfirmed = Some(0);
         self.stalls = 0;
+        self.silent_turns = 0;
+        self.revived = false;
         Action::Send(format!("/goal {text}{GOAL_PROOF}"))
     }
 
@@ -666,11 +682,17 @@ impl Engine {
                 met: true,
                 condition,
                 reason,
-            } => self.goal_met(&condition, reason),
+            } => {
+                self.silent_turns = 0;
+                self.verdict_this_turn = true;
+                self.goal_met(&condition, reason);
+            }
             E::GoalStatus {
                 reason, condition, ..
             } => {
                 self.goal_seen(&condition);
+                self.silent_turns = 0;
+                self.verdict_this_turn = true;
                 if self.doing_index().is_some() {
                     self.stalls = if self.turn_tools == 0 {
                         self.stalls.saturating_add(1)
@@ -710,6 +732,13 @@ impl Engine {
                 self.turn_tools = 0;
                 if self.stalls >= STALL_LIMIT && self.doing_index().is_some() {
                     return self.pause_stalled();
+                }
+                if self.goal_went_silent(&end) {
+                    if self.revived {
+                        return self.pause_stalled();
+                    }
+                    self.revived = true;
+                    self.unconfirmed = Some(0);
                 }
                 if let Some(again) = self.resend_lost_goal(&end) {
                     return again;
@@ -754,6 +783,26 @@ impl Engine {
         {
             self.unconfirmed = None;
         }
+    }
+
+    /// Counts a turn that ended with no verdict on a running leg whose
+    /// `/goal` Claude had confirmed; true once that happened SILENT_LIMIT
+    /// times in a row, when Claude no longer has the goal.
+    fn goal_went_silent(&mut self, end: &TranscriptEvent) -> bool {
+        if std::mem::take(&mut self.verdict_this_turn)
+            || !matches!(end, TranscriptEvent::TurnEnd)
+            || self.doing_index().is_none()
+            || self.unconfirmed.is_some()
+            || self.plain.is_some()
+        {
+            return false;
+        }
+        self.silent_turns = self.silent_turns.saturating_add(1);
+        if self.silent_turns < SILENT_LIMIT {
+            return false;
+        }
+        self.silent_turns = 0;
+        true
     }
 
     /// A turn ended and the running leg's `/goal` never showed up: type it
@@ -847,6 +896,8 @@ impl Engine {
         g.status = GoalStatus::Doing;
         g.started_at = Some(now_secs());
         g.as_prompt = Some(false);
+        self.silent_turns = 0;
+        self.revived = false;
         let at = self
             .goals
             .iter()
@@ -859,13 +910,19 @@ impl Engine {
     }
 
     /// The user cleared the goal by hand: the running card goes back to the
-    /// queue and autorun stops so relay does not fight the user.
+    /// head of the queue, set aside so relay does not type it again, and
+    /// auto-pass goes on with the next leg instead of waiting for the user.
     fn goal_cleared(&mut self) {
         if std::mem::take(&mut self.clearing_own) {
             return;
         }
+        if self.doing_index().is_none() {
+            return;
+        }
         self.requeue_doing();
-        self.autorun = false;
+        if let Some(g) = self.goals.first_mut() {
+            g.reason = Some(CLEARED.to_string());
+        }
     }
 
     /// Puts the running goal back at the head of the queue.
@@ -1380,12 +1437,40 @@ mod tests {
     }
 
     #[test]
-    fn manual_clear_requeues_and_stops_autorun() {
-        let mut e = running(&["a"]);
+    fn manual_clear_sets_the_leg_aside_and_goes_on() {
+        let mut e = running(&["a", "b"]);
+        e.on_event(E::UserPrompt(GOAL_CLEAR.into()));
         e.on_event(E::GoalCleared);
-        assert!(!e.autorun);
-        assert_eq!(e.goals()[0].status, GoalStatus::Queued);
-        assert!(e.on_event(E::TurnEnd).is_empty());
+        assert!(e.autorun, "auto-pass stays on");
+        let head = &e.goals()[0];
+        assert_eq!((head.text.as_str(), head.status), ("a", GoalStatus::Queued));
+        assert!(head.is_stalled(), "a is not typed again");
+        assert_eq!(e.on_event(E::CommandDone), vec![Action::Send(sent("b"))]);
+    }
+
+    #[test]
+    fn a_goal_claude_lost_is_typed_again_then_set_aside() {
+        let mut e = running(&["a", "b"]);
+        e.on_event(E::UserPrompt(sent("a")));
+        e.on_event(not_met("a"));
+        e.on_event(E::ToolStart {
+            id: "t".into(),
+            name: "Bash".into(),
+            detail: None,
+        });
+        assert_eq!(e.on_event(E::TurnEnd), Vec::new());
+        // The session was resumed: turns end and no verdict comes any more.
+        assert_eq!(e.on_event(E::TurnEnd), Vec::new());
+        assert_eq!(e.on_event(E::TurnEnd), vec![Action::Send(sent("a"))]);
+        // Typing it again did not bring the evaluator back either.
+        e.on_event(E::UserPrompt(sent("a")));
+        assert_eq!(e.on_event(E::TurnEnd), Vec::new());
+        assert_eq!(
+            e.on_event(E::TurnEnd),
+            vec![Action::Send(GOAL_CLEAR.into())]
+        );
+        assert!(e.goals()[0].is_stalled());
+        assert!(e.autorun);
     }
 
     #[test]
@@ -1414,7 +1499,8 @@ mod tests {
         assert_eq!(e.goals()[1].status, GoalStatus::Doing);
         e.on_event(E::UserPrompt(GOAL_CLEAR.into()));
         e.on_event(E::GoalCleared);
-        assert!(!e.autorun, "a clear typed by the user stops the queue");
+        assert!(e.autorun, "a clear typed by the user sets b aside");
+        assert!(e.goals().iter().any(|g| g.text == "b" && g.is_stalled()));
     }
 
     #[test]

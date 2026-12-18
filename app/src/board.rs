@@ -901,16 +901,12 @@ fn queued_card(
                 .selectable(false),
         )
         .on_hover_text(why);
-        if let Some(r) = g
-            .reason
-            .as_deref()
-            .filter(|r| r.starts_with(relay_core::engine::STALLED))
-        {
+        if let Some(r) = g.reason.as_deref().filter(|_| g.is_stalled()) {
             ui.add(
                 egui::Label::new(RichText::new(plain(r)).small().color(BATON_TEXT()))
                     .selectable(false),
             )
-            .on_hover_text("Relay set this leg aside: Claude kept answering that it waits for you, so the legs after it run first. Drag it when it can go on, and it runs again.");
+            .on_hover_text("Relay set this leg aside (Claude kept waiting on you, or you cleared its /goal), so the legs after it run first. Drag it when it can go on, and it runs again.");
         }
         ui.horizontal(|ui| {
             if q.passing {
