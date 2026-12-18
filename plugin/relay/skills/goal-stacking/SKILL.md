@@ -15,6 +15,9 @@ current one met, so:
   - First line: one sentence with the outcome.
   - Then what changed (files, commands), what was checked, and anything left open.
 - If the goal cannot be met, say why in the first line. Do not mark it done.
+  If only the user can unblock it, say what they must decide and stop
+  working on it; Relay sets the leg aside after a few idle turns and runs
+  the next one.
 - A message that arrives mid-goal without `/goal` is a complement from the user:
   fold it into the current goal; it does not replace it.
 
@@ -51,6 +54,12 @@ Ambiguous cases:
   after the first milestone.
 - **The request can be read two ways and the readings lead to different
   work:** ask once in one line before sizing it.
+- **A leg needs something only the user can give** (a decision, a
+  production permission, credentials, money, a purchase, a physical device,
+  real people): the `/goal` evaluator would keep Claude looping on it.
+  Write the leg so Claude can meet it alone ("verified end to end locally
+  against the deployed code"), and put what needs the user in a leg of its
+  own that starts with "User:" and says what they must do.
 - **A complement mid-goal** that adds a new, separate outcome: finish the
   current goal and add the new outcome as its own leg; fold it in only when
   it changes the current one.
