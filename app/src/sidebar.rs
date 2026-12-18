@@ -152,6 +152,16 @@ fn row_more_button(ui: &mut egui::Ui, row_hovered: bool, add: impl FnOnce(&mut e
     }
 }
 
+/// Whether the pointer is anywhere on a row, its empty right side included:
+/// the row's Ui so far spans only the name, so `ui_contains_pointer` missed
+/// the spot where the "⋯" appears.
+fn row_hovered(ui: &egui::Ui) -> bool {
+    let full = ui.max_rect();
+    let drawn = ui.min_rect();
+    let row = egui::Rect::from_x_y_ranges(full.x_range(), drawn.y_range());
+    ui.rect_contains_pointer(row)
+}
+
 pub fn more_button(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     menu_button(ui, egui::PopupCloseBehavior::CloseOnClick, add);
 }
@@ -295,6 +305,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 project_row(app, ui, &projects, i);
                 routes(app, ui, projects[i].id);
             }
+            // Room under the last session, so it does not sit on the
+            // window's edge when scrolled to the end.
+            ui.add_space(16.0);
         });
 }
 
@@ -504,7 +517,7 @@ fn project_row(app: &mut App, ui: &mut egui::Ui, projects: &[relay_store::Projec
         if name.double_clicked() {
             app.ui_state.renaming = Some((p.id, p.name.clone()));
         }
-        let hovered = ui.ui_contains_pointer();
+        let hovered = row_hovered(ui);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if confirm_delete(ui, &mut app.ui_state.armed, target) {
                 for sid in session_ids_of_project(app, p.id) {
@@ -707,7 +720,7 @@ fn route_row(app: &mut App, ui: &mut egui::Ui, r: &relay_store::Route) {
         ui.add_space(4.0);
         ui.label(RichText::new(name).monospace().color(TEXT_2()))
             .on_hover_text(&r.path);
-        let hovered = ui.ui_contains_pointer();
+        let hovered = row_hovered(ui);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if confirm_delete(ui, &mut app.ui_state.armed, target) {
                 for s in app.store.sessions(r.id).unwrap_or_default() {
