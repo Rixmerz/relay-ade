@@ -190,7 +190,21 @@ pub struct Engine {
     /// compacts its context are lost: the leg then waited for a verdict on a
     /// goal Claude never had, and the queue stopped.
     unconfirmed: Option<u8>,
+    /// Tools Claude started in the turn under way.
+    turn_tools: u32,
+    /// Verdicts in a row that found the running leg not met after a turn in
+    /// which Claude used no tool: it is only saying it waits for something.
+    stalls: u8,
+    /// Set when the running leg was paused for stalling; the app shows it once.
+    stalled: Option<String>,
 }
+
+/// Idle "not met" verdicts in a row before Relay pauses the leg. Claude Code
+/// keeps a `/goal` going for as long as it is unmet, so a goal that needs
+/// the user (hardware, a decision) otherwise loops every few seconds.
+const STALL_LIMIT: u8 = 3;
+/// The reason a paused leg shows on its card.
+pub const STALLED: &str = "Paused: Claude was only waiting on you";
 
 /// Times a lost `/goal` is typed again before Relay stops trying.
 const GOAL_RESENDS: u8 = 2;
@@ -527,6 +541,7 @@ impl Engine {
         }
         self.plain = None;
         self.unconfirmed = Some(0);
+        self.stalls = 0;
         Action::Send(format!("/goal {text}{GOAL_PROOF}"))
     }
 
@@ -576,6 +591,7 @@ impl Engine {
         {
             self.goals[d].files.push(file.clone());
         }
+        self.turn_tools += 1;
         self.activity = Some((name.clone(), detail));
         self.running_tools.insert(id, name);
     }
@@ -635,6 +651,11 @@ impl Engine {
             } => {
                 self.goal_seen(&condition);
                 if self.doing_index().is_some() {
+                    self.stalls = if self.turn_tools == 0 {
+                        self.stalls.saturating_add(1)
+                    } else {
+                        0
+                    };
                     self.pending_reason = reason;
                 }
             }
@@ -665,6 +686,10 @@ impl Engine {
                 self.busy = false;
                 self.running_tools.clear();
                 self.activity = None;
+                self.turn_tools = 0;
+                if self.stalls >= STALL_LIMIT && self.doing_index().is_some() {
+                    return self.pause_stalled();
+                }
                 if let Some(again) = self.resend_lost_goal(&end) {
                     return again;
                 }
@@ -672,6 +697,32 @@ impl Engine {
             }
         }
         Vec::new()
+    }
+
+    /// Stops a leg Claude can only wait on: clears its `/goal`, puts it back
+    /// at the head of the queue with the evaluator's last reason, and turns
+    /// auto-pass off so the queue waits for the user.
+    fn pause_stalled(&mut self) -> Vec<Action> {
+        let why = self.pending_reason.take();
+        self.stalls = 0;
+        self.unconfirmed = None;
+        self.requeue_doing();
+        if let Some(g) = self.goals.first_mut() {
+            g.reason = Some(match &why {
+                Some(w) => format!("{STALLED}. {w}"),
+                None => STALLED.to_string(),
+            });
+            self.stalled = Some(g.text.clone());
+        }
+        self.autorun = false;
+        self.own_clears += 1;
+        self.busy = true;
+        vec![Action::Send(GOAL_CLEAR.into())]
+    }
+
+    /// The text of a leg just paused for stalling, once.
+    pub fn take_stalled(&mut self) -> Option<String> {
+        self.stalled.take()
     }
 
     /// Claude showed a goal; if it is the running leg's, its `/goal` arrived.
@@ -1104,6 +1155,50 @@ mod tests {
             reason: None,
         });
         assert_eq!(e.on_event(E::TurnEnd), Vec::new());
+    }
+
+    fn not_met(c: &str) -> E {
+        E::GoalStatus {
+            met: false,
+            condition: c.into(),
+            reason: Some("needs the adapter".into()),
+        }
+    }
+
+    #[test]
+    fn a_leg_claude_can_only_wait_on_is_paused_after_three_idle_verdicts() {
+        let mut e = running(&["a", "b"]);
+        e.on_event(E::UserPrompt(sent("a")));
+        // Turns with work never count, however many are not met.
+        for _ in 0..5 {
+            e.on_event(E::ToolStart {
+                id: "t".into(),
+                name: "Bash".into(),
+                detail: None,
+            });
+            e.on_event(not_met("a"));
+            assert_eq!(e.on_event(E::TurnEnd), Vec::new());
+        }
+        // "Still waiting for the adapter", with no tool: two are tolerated.
+        for _ in 0..2 {
+            e.on_event(not_met("a"));
+            assert_eq!(e.on_event(E::TurnEnd), Vec::new());
+        }
+        e.on_event(not_met("a"));
+        assert_eq!(
+            e.on_event(E::TurnEnd),
+            vec![Action::Send(GOAL_CLEAR.into())]
+        );
+        let head = &e.goals()[0];
+        assert_eq!((head.text.as_str(), head.status), ("a", GoalStatus::Queued));
+        assert!(head.reason.as_deref().unwrap().starts_with(STALLED));
+        assert!(!e.autorun, "b does not start on its own");
+        assert_eq!(e.take_stalled().as_deref(), Some("a"));
+        assert_eq!(e.take_stalled(), None);
+        // The clear's echo and end start nothing.
+        e.on_event(E::UserPrompt(GOAL_CLEAR.into()));
+        e.on_event(E::GoalCleared);
+        assert_eq!(e.on_event(E::CommandDone), Vec::new());
     }
 
     #[test]
