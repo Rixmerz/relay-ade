@@ -39,6 +39,9 @@ pub enum TranscriptEvent {
         reason: Option<String>,
     },
     GoalCleared,
+    /// Claude Code finished compacting the conversation (`/compact` or on its
+    /// own); the context the next call carries, when the transcript says.
+    Compacted(Option<u64>),
     /// A local slash command (like `/goal clear`) printed its output. These
     /// run without a turn, so no `TurnEnd` follows.
     CommandDone,
@@ -84,6 +87,9 @@ pub fn parse_line(line: &str) -> Vec<TranscriptEvent> {
         }
         Some("system") => match v["subtype"].as_str() {
             Some("stop_hook_summary") => out.push(TranscriptEvent::TurnEnd),
+            Some("compact_boundary") => out.push(TranscriptEvent::Compacted(
+                v["compactMetadata"]["postTokens"].as_u64(),
+            )),
             // `/goal clear` sent while no goal runs is recorded here, not as a user line.
             Some("local_command") => {
                 parse_user_string(v["content"].as_str().unwrap_or_default(), &mut out)
@@ -112,6 +118,8 @@ pub fn parse_line(line: &str) -> Vec<TranscriptEvent> {
                 }
             }
         }
+        // The summary a compaction leaves reads as a user line; nobody typed it.
+        Some("user") if v["isCompactSummary"].as_bool() == Some(true) => {}
         Some("user") => match &v["message"]["content"] {
             Value::String(s) => parse_user_string(s, &mut out),
             Value::Array(items) => {
@@ -234,6 +242,9 @@ fn parse_user_string(s: &str, out: &mut Vec<TranscriptEvent>) {
         if !rest.starts_with("Goal set") {
             out.push(TranscriptEvent::CommandDone);
         }
+    } else if s.starts_with("<local-command-stderr>") {
+        // A failed command (such as "Error during compaction") is over too.
+        out.push(TranscriptEvent::CommandDone);
     } else if s.starts_with("<command-name>") {
         // Slash commands are recorded as markup; rebuild "/cmd args".
         let name = between(s, "<command-name>", "</command-name>").unwrap_or_default();
@@ -396,6 +407,21 @@ mod tests {
             parse_line(&queued),
             vec![TranscriptEvent::PromptQueued(sent)]
         );
+    }
+
+    #[test]
+    fn a_compaction_and_its_command_read_as_compacted_then_done() {
+        let b = r#"{"type":"system","subtype":"compact_boundary","content":"Conversation compacted","compactMetadata":{"trigger":"manual","preTokens":156439,"postTokens":24989}}"#;
+        assert_eq!(parse_line(b), vec![E::Compacted(Some(24989))]);
+        let summary = r#"{"type":"user","message":{"role":"user","content":"This session is being continued from a previous conversation."},"isVisibleInTranscriptOnly":true,"isCompactSummary":true}"#;
+        assert!(
+            parse_line(summary).is_empty(),
+            "the summary is not a prompt"
+        );
+        let ok = r#"{"type":"user","message":{"role":"user","content":"<local-command-stdout>\u001b[2mCompacted (ctrl+o to see full summary)\u001b[22m</local-command-stdout>"}}"#;
+        assert_eq!(parse_line(ok), vec![E::CommandDone]);
+        let failed = r#"{"type":"user","message":{"role":"user","content":"<local-command-stderr>Error during compaction: API Error</local-command-stderr>"}}"#;
+        assert_eq!(parse_line(failed), vec![E::CommandDone]);
     }
 
     #[test]

@@ -121,6 +121,68 @@ fn has_docs(dir: &Path) -> bool {
         })
 }
 
+/// An organization standards layer: a marked block in a `CLAUDE.md` of a
+/// folder above the project, so it applies to every repository under that
+/// folder and is never committed with any of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrgStandards {
+    pub name: String,
+    /// Lines of the block that start with `- `: one requirement each.
+    pub requirements: usize,
+    /// The `CLAUDE.md` that holds the block.
+    pub path: std::path::PathBuf,
+}
+
+const ORG_OPEN: &str = "<!-- good-practices:org-standards";
+const ORG_CLOSE: &str = "<!-- /good-practices:org-standards -->";
+
+/// The name and requirement count of the first org-standards block in
+/// `text`. A block without its closing marker is not counted: a half-written
+/// file must not show a number that will change.
+pub fn parse_org_standards(text: &str) -> Option<(String, usize)> {
+    let mut lines = text.lines();
+    let open = lines.find(|l| l.trim_start().starts_with(ORG_OPEN))?;
+    let name = open
+        .split_once("name=\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(n, _)| n.trim().to_string())
+        .unwrap_or_default();
+    let mut requirements = 0;
+    for l in lines {
+        if l.trim() == ORG_CLOSE {
+            return Some((name, requirements));
+        }
+        if l.starts_with("- ") {
+            requirements += 1;
+        }
+    }
+    None
+}
+
+/// The nearest org-standards block above `project`: each `CLAUDE.md` from the
+/// project's parent up to `home` (included) or the filesystem root. The
+/// project's own folder is skipped, since a file there would be committed.
+pub fn find_org_standards(project: &Path, home: Option<&Path>) -> Option<OrgStandards> {
+    for dir in project.ancestors().skip(1) {
+        let path = dir.join("CLAUDE.md");
+        if let Some((name, requirements)) = std::fs::read_to_string(&path)
+            .ok()
+            .as_deref()
+            .and_then(parse_org_standards)
+        {
+            return Some(OrgStandards {
+                name,
+                requirements,
+                path,
+            });
+        }
+        if home.is_some_and(|h| h == dir) {
+            break;
+        }
+    }
+    None
+}
+
 /// The command that checks the whole project, or `None` when there is no
 /// usual one and the gate falls back to `hk verify`.
 pub fn default_check(kind: Kind, dir: &Path) -> Option<String> {
@@ -333,6 +395,45 @@ mod tests {
     fn fix_leg_drops_control_bytes() {
         let (_, _, leg) = after_gate(0, &Outcome::Failed("x".into()), "Co\x1bre", "cargo\ttest");
         assert_eq!(leg.unwrap().chars().filter(|c| c.is_control()).count(), 0);
+    }
+
+    const ORG: &str = "# Team notes\n\n<!-- good-practices:org-standards name=\"acme\" -->\n# Organization standards: acme\n\n- Every service logs as JSON (source: log-lint)\n- Migrations are reversible (source: migrate check)\n  - an indented detail is not a requirement\nNot a - requirement\n<!-- /good-practices:org-standards -->\n- after the block\n";
+
+    #[test]
+    fn org_standards_block_counts_its_requirement_lines() {
+        assert_eq!(parse_org_standards(ORG), Some(("acme".into(), 2)));
+        let open_only = "<!-- good-practices:org-standards name=\"x\" -->\n- a\n";
+        assert_eq!(parse_org_standards(open_only), None, "no closing marker");
+        assert_eq!(parse_org_standards("# nothing here\n- a\n"), None);
+        let unnamed = "<!-- good-practices:org-standards -->\n- a\r\n<!-- /good-practices:org-standards -->\r\n";
+        assert_eq!(parse_org_standards(unnamed), Some((String::new(), 1)));
+    }
+
+    #[test]
+    fn org_standards_come_from_the_nearest_folder_above_the_project() {
+        let home = dir_with(&[]);
+        let project = home.join("work/team/repo");
+        std::fs::create_dir_all(&project).unwrap();
+        // The project's own CLAUDE.md is committed with it: never read.
+        std::fs::write(project.join("CLAUDE.md"), ORG).unwrap();
+        assert_eq!(find_org_standards(&project, Some(&home)), None);
+
+        std::fs::write(home.join("CLAUDE.md"), ORG.replace("acme", "outer")).unwrap();
+        let found = find_org_standards(&project, Some(&home)).unwrap();
+        assert_eq!((found.name.as_str(), found.requirements), ("outer", 2));
+        assert_eq!(found.path, home.join("CLAUDE.md"));
+
+        // A nearer folder wins; a CLAUDE.md without a block is passed over.
+        std::fs::write(home.join("work/team/CLAUDE.md"), "# plain notes\n").unwrap();
+        std::fs::write(home.join("work/CLAUDE.md"), ORG).unwrap();
+        let found = find_org_standards(&project, Some(&home)).unwrap();
+        assert_eq!(found.name, "acme");
+        assert_eq!(found.path, home.join("work/CLAUDE.md"));
+
+        // The walk stops at home: a block above it is not this user's.
+        let inner_home = home.join("work/team");
+        assert_eq!(find_org_standards(&project, Some(&inner_home)), None);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

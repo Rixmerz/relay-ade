@@ -230,6 +230,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         .set_setting(crate::NOTIFY_NEEDS_ONLY, if quiet { "1" } else { "0" });
                     app.report(r);
                 }
+                let mut compact = app.compact_above().is_some();
+                let toggle = theme::with_marks(ui, |ui| {
+                    ui.checkbox(&mut compact, "Compact between legs")
+                })
+                .on_hover_text(format!(
+                    "Before the next leg, when the context passed {}k tokens, Relay sends /compact \
+                     keeping what that leg needs, and waits for it to finish",
+                    app.compact_above()
+                        .unwrap_or(relay_core::engine::COMPACT_ABOVE)
+                        / 1000
+                ));
+                if toggle.changed() {
+                    app.set_compact(compact);
+                }
                 let mut phone = app.phone_enabled();
                 let toggle = theme::with_marks(ui, |ui| ui.checkbox(&mut phone, "Phone page"))
                     .on_hover_text(

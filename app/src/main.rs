@@ -44,6 +44,9 @@ pub(crate) const REOPEN: &str = "reopen_sessions";
 pub(crate) const NOTIFY_NEEDS_ONLY: &str = "notify_needs_only";
 /// "light" or "dark".
 pub(crate) const THEME: &str = "theme";
+/// Context tokens above which Relay sends `/compact` before the next leg;
+/// "0" turns it off. Unset means `engine::COMPACT_ABOVE`.
+pub(crate) const COMPACT_ABOVE: &str = "compact_above";
 
 /// The variable that picks Claude Code's renderer; "0" is the classic one.
 const NO_FLICKER: &str = "CLAUDE_CODE_NO_FLICKER";
@@ -319,7 +322,9 @@ impl App {
     pub(crate) fn board(&mut self, session_id: i64) -> &mut Engine {
         if !self.boards.contains_key(&session_id) {
             let goals = self.store.goals(session_id).unwrap_or_default();
-            self.boards.insert(session_id, Engine::new(goals));
+            let mut board = Engine::new(goals);
+            board.compact_above = self.compact_above();
+            self.boards.insert(session_id, board);
         }
         self.boards.entry(session_id).or_default()
     }
@@ -449,6 +454,32 @@ impl App {
                 self.apply(session_id, actions);
             }
             Err(e) => self.error = Some(format!("Could not undo the leg: {e}")),
+        }
+    }
+
+    /// The context size that makes Relay compact between legs; `None` is off.
+    pub(crate) fn compact_above(&self) -> Option<u64> {
+        let set = self.store.setting(COMPACT_ABOVE).ok().flatten();
+        match set.and_then(|v| v.parse::<u64>().ok()) {
+            Some(0) => None,
+            Some(n) => Some(n),
+            None => Some(relay_core::engine::COMPACT_ABOVE),
+        }
+    }
+
+    /// Turns compaction between legs on (at the default size) or off, for
+    /// every session at once.
+    pub(crate) fn set_compact(&mut self, on: bool) {
+        let value = if on {
+            relay_core::engine::COMPACT_ABOVE
+        } else {
+            0
+        };
+        let r = self.store.set_setting(COMPACT_ABOVE, &value.to_string());
+        self.report(r);
+        let above = self.compact_above();
+        for b in self.boards.values_mut() {
+            b.compact_above = above;
         }
     }
 
@@ -778,9 +809,17 @@ impl App {
         {
             self.unsent.remove(&session_id);
         }
+        // A met verdict on a leg Relay sent: its hk request, if any, is done.
+        let met = matches!(ev, E::GoalStatus { met: true, .. });
         let board = self.board(session_id);
         let before = board.goals().to_vec();
+        let doing = board.doing().map(|g| g.id);
         let actions = board.on_event(ev);
+        let met_leg = doing
+            .filter(|_| met)
+            .and_then(|id| board.goals().iter().find(|g| g.id == id))
+            .filter(|g| g.status == relay_core::engine::GoalStatus::Done)
+            .map(|g| g.text.clone());
         if let Some(leg) = board.take_stalled() {
             let msg = if board.autorun {
                 format!("Set aside a leg Claude can only wait on; the queue goes on: {leg}")
@@ -817,6 +856,9 @@ impl App {
         }
         if any_done {
             self.gate_finished(session_id, &before);
+        }
+        if let Some(leg) = met_leg {
+            self.close_hk_requests(session_id, &leg);
         }
         actions
     }

@@ -157,6 +157,10 @@ pub enum Action {
 }
 
 const GOAL_CLEAR: &str = "/goal clear";
+/// Starts the `/compact` Relay sends between legs; the next leg's text follows.
+pub const COMPACT_FOR: &str = "/compact Keep only what the next goal needs: ";
+/// Context size above which Relay compacts before the next leg, by default.
+pub const COMPACT_ABOVE: u64 = 150_000;
 /// Added to every leg sent as `/goal`. Legs are typed short ("fix the
 /// footer"), and the evaluator only reads the conversation: without this it
 /// can mark a leg met on a bare "done". The card keeps the text as typed.
@@ -227,6 +231,15 @@ pub struct Engine {
     revived: bool,
     /// A verdict on the goal came in the turn under way.
     verdict_this_turn: bool,
+    /// Compact the conversation before starting a leg when the context is
+    /// larger than this; `None` never compacts.
+    pub compact_above: Option<u64>,
+    /// The `/compact` Relay sent has not finished: nothing may be typed,
+    /// since keys typed while Claude compacts are lost.
+    compacting: bool,
+    /// The leg the last compaction was for: it starts next even if the
+    /// context is still large, so a compaction that frees little never loops.
+    compacted_for: Option<i64>,
 }
 
 /// Idle "not met" verdicts in a row before Relay pauses the leg. Claude Code
@@ -592,7 +605,7 @@ impl Engine {
         {
             return Vec::new();
         }
-        if self.block_clear {
+        if self.block_clear || self.compacting {
             return Vec::new();
         }
         if let Some(i) = self.goals.iter().position(|g| {
@@ -604,6 +617,9 @@ impl Engine {
             if self.goals[i].checkpoint {
                 return self.reach_checkpoint(i);
             }
+            if let Some(compact) = self.compact_before(i) {
+                return compact;
+            }
             return vec![self.start(i)];
         }
         if self.clear_pending {
@@ -613,6 +629,27 @@ impl Engine {
             return vec![Action::Send(GOAL_CLEAR.into())];
         }
         Vec::new()
+    }
+
+    /// Before leg `i` starts: a `/compact` that keeps what the leg needs, when
+    /// the context passed the threshold and this leg has not had one yet. The
+    /// leg starts once the command is over (`CommandDone`), even if it failed.
+    fn compact_before(&mut self, i: usize) -> Option<Vec<Action>> {
+        let id = self.goals[i].id;
+        let over = self.compact_above.is_some_and(|t| self.context_tokens > t);
+        if !over || self.compacted_for == Some(id) {
+            return None;
+        }
+        self.compacted_for = Some(id);
+        self.compacting = true;
+        self.busy = true;
+        let text = &self.goals[i].text;
+        Some(vec![Action::Send(format!("{COMPACT_FOR}{text}"))])
+    }
+
+    /// Whether a `/compact` Relay sent is still running.
+    pub fn is_compacting(&self) -> bool {
+        self.compacting
     }
 
     /// Auto-pass met a review stop: it is marked passed and auto-pass turns
@@ -715,6 +752,9 @@ impl Engine {
                 }
             }
             E::GoalCleared => self.goal_cleared(),
+            // The old context size no longer holds: without this the next
+            // check would see it and compact again.
+            E::Compacted(after) => self.context_tokens = after.unwrap_or(0),
             E::TurnEnd if self.plain.as_ref().is_some_and(|p| p.seen) => {
                 self.plain = None;
                 if let Some(d) = self.doing_index() {
@@ -729,6 +769,11 @@ impl Engine {
                 return self.pump();
             }
             end @ (E::Interrupted | E::TurnEnd | E::CommandDone) => {
+                // A turn end inside a compaction is not its end; the command's
+                // output (or the user's Esc) is.
+                if !matches!(end, E::TurnEnd) {
+                    self.compacting = false;
+                }
                 // Claude Code submits a prompt queued at the end of a turn as
                 // the next one, so a passed leg gets one more turn end to show
                 // up; after that it was lost and goes back to waiting.
@@ -988,6 +1033,7 @@ impl Engine {
         self.own_clears = 0;
         self.clearing_own = false;
         self.block_clear = false;
+        self.compacting = false;
     }
 }
 #[cfg(test)]
