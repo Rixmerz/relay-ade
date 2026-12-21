@@ -1454,21 +1454,34 @@ impl eframe::App for App {
     }
 }
 
+/// Room the leg strip leaves for the view buttons and the path to its left.
+const LEG_STRIP_RESERVE: f32 = 520.0;
+
 /// "Leg 3 of 6" and one segment per leg: finished, running, waiting.
 fn leg_progress(ui: &mut egui::Ui, legs: &[relay_core::engine::GoalStatus]) {
     use relay_core::engine::GoalStatus;
     if legs.is_empty() {
         return;
     }
-    // Laid out right to left, so the last leg is drawn first.
-    for st in legs.iter().rev() {
-        let color = match st {
-            GoalStatus::Done => theme::DONE(),
-            GoalStatus::Doing => theme::BATON(),
-            GoalStatus::Queued => theme::LINE_FIELD(),
-        };
-        let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 6.0), egui::Sense::hover());
-        ui.painter().rect_filled(r, 3.0, color);
+    // The segments share what the view buttons and the path leave, so a long
+    // queue thins them instead of running over the wordmark on the left.
+    const GAP: f32 = 4.0;
+    let budget = (ui.available_width() - LEG_STRIP_RESERVE).max(0.0);
+    let width = (budget / legs.len() as f32 - GAP).min(18.0);
+    if width >= 2.0 {
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.x = GAP;
+            // Laid out right to left, so the last leg is drawn first.
+            for st in legs.iter().rev() {
+                let color = match st {
+                    GoalStatus::Done => theme::DONE(),
+                    GoalStatus::Doing => theme::BATON(),
+                    GoalStatus::Queued => theme::LINE_FIELD(),
+                };
+                let (r, _) = ui.allocate_exact_size(egui::vec2(width, 6.0), egui::Sense::hover());
+                ui.painter().rect_filled(r, (width / 2.0).min(3.0), color);
+            }
+        });
     }
     let finished = legs.iter().filter(|s| **s == GoalStatus::Done).count();
     let current = (finished + 1).min(legs.len());
