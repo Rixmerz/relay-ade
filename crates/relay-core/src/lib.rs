@@ -2,4 +2,6 @@
 
 pub mod engine;
 pub mod milestones;
+pub mod release;
+pub mod requests;
 pub mod transcript;
