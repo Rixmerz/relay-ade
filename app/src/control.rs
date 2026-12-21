@@ -195,6 +195,17 @@ fn handle(app: &mut App, verb: &str, c: &Value) -> Answer {
             app.apply(sid, actions);
             Ok(json!({"autorun": on}))
         }
+        "blocked" => {
+            let sid = session_arg(app, c)?;
+            let why = c["reason"].as_str().unwrap_or_default();
+            let holds = c["holds_queue"].as_bool().unwrap_or(false);
+            let actions = app.board(sid).blocked(why, holds);
+            if actions.is_empty() {
+                return Err("no leg is running in this session".into());
+            }
+            app.apply(sid, actions);
+            Ok(json!({"ok": true, "queue": if holds { "paused" } else { "goes on" }}))
+        }
         "type" | "key" => terminal_input(app, verb, c),
         "screen" => {
             let sid = session_arg(app, c)?;
@@ -392,6 +403,9 @@ Commands (session defaults to the selected one):
   stack session=N text=T                a leg as the hook writes it
   card session=N action=pass|delete|retry|halt|move|edit|prompt|goal|rewind|handoff id=N [to=N] [text=T]
   autorun session=N on=true|false
+  blocked session=N reason=T [holds_queue=true]
+                                        only the user can unblock the running leg:
+                                        set it aside now; holds_queue stops the legs after it
   type session=N text=T [enter=false]   typed into the terminal like a person
   key session=N key=esc|enter|ctrl-c|ctrl-u|up|down
   screen session=N                      the terminal's visible text
