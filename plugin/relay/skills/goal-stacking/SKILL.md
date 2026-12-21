@@ -15,9 +15,18 @@ current one met, so:
   - First line: one sentence with the outcome.
   - Then what changed (files, commands), what was checked, and anything left open.
 - If the goal cannot be met, say why in the first line. Do not mark it done.
-  If only the user can unblock it, say what they must decide and stop
-  working on it; Relay sets the leg aside after a few idle turns and runs
-  the next one.
+  If only the user can unblock it (a decision, a permission, credentials,
+  a device), tell Relay at once instead of looping on the `/goal`:
+
+  ```sh
+  "$RELAY_BIN" ctl --json '{"cmd":"blocked","reason":"<what the user must decide>"}'
+  ```
+
+  Add `"holds_queue":true` only when the queued legs after it depend on
+  this one (they build on its result); otherwise the queue goes on without
+  it. Then say what the user must decide and stop working on it. Relay
+  clears the `/goal` and sets the leg aside; if you do not call it, Relay
+  does the same after a few idle turns.
 - A message that arrives mid-goal without `/goal` is a complement from the user:
   fold it into the current goal; it does not replace it.
 

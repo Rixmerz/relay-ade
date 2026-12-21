@@ -61,7 +61,9 @@ impl Goal {
     pub fn is_stalled(&self) -> bool {
         self.reason
             .as_deref()
-            .is_some_and(|r| r.starts_with(STALLED) || r.starts_with(CLEARED))
+            .is_some_and(|r| {
+                r.starts_with(STALLED) || r.starts_with(CLEARED) || r.starts_with(BLOCKED)
+            })
     }
 
     /// Whether starting this leg types it as a plain prompt instead of `/goal`.
@@ -185,6 +187,10 @@ pub struct Engine {
     own_clears: u32,
     /// The `/goal clear` being processed now is one of `own_clears`.
     clearing_own: bool,
+    /// A leg Claude reported blocked mid-turn: its `/goal clear` waits in
+    /// Claude's input until the turn ends, and nothing may start before it
+    /// or the clear would land on the new leg's goal.
+    block_clear: bool,
     /// The `/goal` evaluator's latest reason for *not* marking the leg met.
     pending_reason: Option<String>,
     /// The tool Claude started last in this turn, and what it works on.
@@ -231,6 +237,8 @@ const STALL_LIMIT: u8 = 3;
 pub const STALLED: &str = "Paused: Claude was only waiting on you";
 /// The reason on a leg whose `/goal` the user cleared by hand.
 pub const CLEARED: &str = "Set aside: you cleared its /goal";
+/// The reason on a leg Claude reported blocked on the user.
+pub const BLOCKED: &str = "Blocked: Claude needs you";
 /// Turns with no verdict before a confirmed `/goal` counts as lost.
 const SILENT_LIMIT: u8 = 2;
 
@@ -584,6 +592,9 @@ impl Engine {
         {
             return Vec::new();
         }
+        if self.block_clear {
+            return Vec::new();
+        }
         if let Some(i) = self.goals.iter().position(|g| {
             g.status == GoalStatus::Queued
                 && !g.is_stalled()
@@ -658,6 +669,7 @@ impl Engine {
                     pl.seen = true;
                 }
                 if p.trim() == GOAL_CLEAR {
+                    self.block_clear = false;
                     self.clearing_own = self.own_clears > 0;
                     self.own_clears = self.own_clears.saturating_sub(1);
                 } else if let Some(condition) = p.trim().strip_prefix("/goal ") {
@@ -766,6 +778,37 @@ impl Engine {
             self.stalled = Some(g.text.clone());
         }
         self.own_clears += 1;
+        self.busy = true;
+        vec![Action::Send(GOAL_CLEAR.into())]
+    }
+
+    /// Claude reported that only the user can unblock the running leg: its
+    /// `/goal` is cleared at once and the leg set aside with `why`, instead
+    /// of waiting for idle verdicts. With `holds_queue` the legs after it
+    /// depend on it, so auto-pass stops; otherwise the queue goes on.
+    /// Returns nothing when no leg is running.
+    pub fn blocked(&mut self, why: &str, holds_queue: bool) -> Vec<Action> {
+        if self.doing_index().is_none() {
+            return Vec::new();
+        }
+        self.stalls = 0;
+        self.pending_reason = None;
+        self.unconfirmed = None;
+        self.requeue_doing();
+        if let Some(g) = self.goals.first_mut() {
+            let why = why.trim();
+            g.reason = Some(if why.is_empty() {
+                BLOCKED.to_string()
+            } else {
+                format!("{BLOCKED}. {why}")
+            });
+            self.stalled = Some(g.text.clone());
+        }
+        if holds_queue {
+            self.autorun = false;
+        }
+        self.own_clears += 1;
+        self.block_clear = true;
         self.busy = true;
         vec![Action::Send(GOAL_CLEAR.into())]
     }
@@ -944,6 +987,7 @@ impl Engine {
         self.clear_pending = false;
         self.own_clears = 0;
         self.clearing_own = false;
+        self.block_clear = false;
     }
 }
 #[cfg(test)]
@@ -1305,6 +1349,55 @@ mod tests {
         e.add_goal("b");
         assert_eq!(e.set_autorun(true), vec![Action::Send(sent("b"))]);
         assert_eq!(e.goals()[0].status, GoalStatus::Queued);
+    }
+
+    /// Claude reports the leg blocked mid-turn; the clear reaches Claude
+    /// after that turn ends.
+    fn block_mid_turn(holds_queue: bool) -> Engine {
+        let mut e = running(&["a", "b"]);
+        e.on_event(E::UserPrompt(sent("a")));
+        assert_eq!(
+            e.blocked("approve the production bypass", holds_queue),
+            vec![Action::Send(GOAL_CLEAR.into())]
+        );
+        let head = &e.goals()[0];
+        assert_eq!((head.text.as_str(), head.status), ("a", GoalStatus::Queued));
+        assert_eq!(
+            head.reason.as_deref(),
+            Some("Blocked: Claude needs you. approve the production bypass")
+        );
+        assert_eq!(e.take_stalled().as_deref(), Some("a"));
+        e.on_event(not_met("a"));
+        assert_eq!(e.on_event(E::TurnEnd), Vec::new(), "nothing starts before the clear");
+        e.on_event(E::UserPrompt(GOAL_CLEAR.into()));
+        e.on_event(E::GoalCleared);
+        e
+    }
+
+    #[test]
+    fn a_blocked_leg_is_set_aside_and_the_queue_goes_on() {
+        let mut e = block_mid_turn(false);
+        assert!(e.autorun);
+        assert_eq!(e.on_event(E::CommandDone), vec![Action::Send(sent("b"))]);
+    }
+
+    #[test]
+    fn a_blocked_leg_the_rest_depends_on_holds_the_queue() {
+        let mut e = block_mid_turn(true);
+        assert!(!e.autorun);
+        assert_eq!(e.on_event(E::CommandDone), Vec::new());
+        // Moving the card and turning auto-pass on runs it again.
+        let a = e.goals()[0].id;
+        e.reorder(a, 0);
+        assert_eq!(e.set_autorun(true), vec![Action::Send(sent("a"))]);
+    }
+
+    #[test]
+    fn blocked_with_no_running_leg_does_nothing() {
+        let mut e = Engine::default();
+        e.add_goal("a");
+        assert_eq!(e.blocked("x", false), Vec::new());
+        assert_eq!(e.goals()[0].reason, None);
     }
 
     #[test]
