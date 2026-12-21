@@ -2402,3 +2402,28 @@ fn wheel_scrolls_a_real_btw_panel() {
     h.state().write(b"\x1b");
     assert_ne!(before, after, "the wheel scrolled the /btw answer");
 }
+
+/// A long queue thins the leg strip instead of running it over the wordmark:
+/// every widget of the bar stays right of where the wordmark ends.
+#[test]
+fn many_legs_do_not_overlap_the_wordmark() {
+    let names: Vec<String> = (0..39).map(|i| format!("leg {i}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    for width in [1100.0, 1900.0] {
+        let (mut app, sid) = app_with_goals(&refs);
+        let _ = app.board(sid);
+        let mut bar = Harness::builder()
+            .with_size(egui::vec2(width, 48.0))
+            .with_context_setup(crate::theme::install)
+            .build_ui_state(|ui, app: &mut App| app.top_bar(ui), app);
+        bar.run();
+        let wordmark = bar.get_by_label("Relay").rect().right();
+        let view = bar.get_by_label("Milestones").rect().left();
+        assert!(view > wordmark, "at {width}px Milestones starts at {view}, wordmark ends at {wordmark}");
+        let leg = bar.get_by_label("Leg 1 of 39").rect().left();
+        assert!(leg > view, "the leg label sits right of the view buttons");
+        if width > 1500.0 {
+            bar.render().expect("render").save("../target/topbar-many.png").unwrap();
+        }
+    }
+}
