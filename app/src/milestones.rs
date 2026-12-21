@@ -35,6 +35,25 @@ pub struct ViewState {
     big_goal: String,
     /// The milestone showing its editors; `None` means the first one not passed.
     expanded: Option<i64>,
+    /// The org standards found above a project folder, and when: the view
+    /// repaints often, and the walk reads files up to the home folder.
+    org: Option<(PathBuf, Instant, Option<ms::OrgStandards>)>,
+}
+
+/// How long a found (or missing) org standards block is trusted.
+const ORG_FRESH: Duration = Duration::from_secs(5);
+
+/// The org standards block nearest above `dir`, read again every few seconds.
+fn org_standards(st: &mut ViewState, dir: &Path) -> Option<ms::OrgStandards> {
+    let fresh = st
+        .org
+        .as_ref()
+        .is_some_and(|(d, at, _)| d == dir && at.elapsed() < ORG_FRESH);
+    if !fresh {
+        let found = ms::find_org_standards(dir, dirs::home_dir().as_deref());
+        st.org = Some((dir.to_path_buf(), Instant::now(), found));
+    }
+    st.org.as_ref().and_then(|(_, _, o)| o.clone())
 }
 
 /// The project the view shows: the selected session's, else the first one.
@@ -297,6 +316,73 @@ fn run_gate(cmd: &str, via_hk_verify: bool, dir: &Path, limit: Duration) -> (Opt
     (code, text)
 }
 
+impl App {
+    /// A leg's `/goal` was met: closes the hk requests its prompt opened, on a
+    /// worker thread. Best effort: without `hk`, or on any failure, the queue
+    /// goes on and the reason is only logged.
+    pub(crate) fn close_hk_requests(&mut self, session_id: i64, met: &str) {
+        if !which("hk") {
+            return;
+        }
+        let Ok(Some(s)) = self.store.session(session_id) else {
+            return;
+        };
+        let (Some(claude), Ok(Some((_, dir)))) =
+            (s.claude_id, self.store.session_place(session_id))
+        else {
+            return;
+        };
+        let done: Vec<String> = self
+            .board(session_id)
+            .goals()
+            .iter()
+            .filter(|g| g.status == GoalStatus::Done && !g.checkpoint)
+            .map(|g| g.text.clone())
+            .collect();
+        let met = met.to_string();
+        std::thread::spawn(move || close_requests(Path::new(&dir), &claude, &met, &done));
+    }
+}
+
+fn close_requests(dir: &Path, session: &str, met: &str, done: &[String]) {
+    let hk = |args: &[&str]| {
+        Command::new("hk")
+            .arg("requests")
+            .args(args)
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .output()
+    };
+    let list = match hk(&["list", "--json"]) {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
+        Ok(o) => {
+            log::warn!(
+                "hk requests list failed: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+            return;
+        }
+        Err(e) => {
+            log::warn!("could not run hk requests list: {e}");
+            return;
+        }
+    };
+    let open = relay_core::requests::open_requests(&list, session);
+    let done: Vec<&str> = done.iter().map(String::as_str).collect();
+    let evidence = relay_core::requests::evidence(met);
+    for id in relay_core::requests::completed_by(&open, met, &done) {
+        let id = id.to_string();
+        match hk(&["done", id.as_str(), "--evidence", evidence.as_str()]) {
+            Ok(o) if o.status.success() => log::info!("closed hk request #{id}: {evidence}"),
+            Ok(o) => log::warn!(
+                "hk requests done {id} failed: {}",
+                String::from_utf8_lossy(&o.stdout).trim()
+            ),
+            Err(e) => log::warn!("could not run hk requests done {id}: {e}"),
+        }
+    }
+}
+
 fn which(bin: &str) -> bool {
     std::env::var_os("PATH")
         .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
@@ -386,6 +472,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         );
         ui.add_space(4.0);
         rules_line(ui, kind);
+        if let Some(org) = org_standards(&mut app.milestones_view, &dir) {
+            org_line(ui, &org);
+        }
             ui.add_space(8.0);
             ask_plan_row(ui, &mut app.milestones_view, &mut act);
             ui.add_space(12.0);
@@ -494,6 +583,26 @@ fn rules_line(ui: &mut egui::Ui, kind: Kind) {
             }
         }
     });
+}
+
+/// The organization standards layer, from a `CLAUDE.md` above the project.
+fn org_line(ui: &mut egui::Ui, org: &ms::OrgStandards) {
+    let name = if org.name.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", org.name)
+    };
+    let n = org.requirements;
+    let plural = if n == 1 { "" } else { "s" };
+    ui.label(
+        RichText::new(format!(
+            "Organization standards{name} \u{2014} {n} requirement{plural} ({})",
+            org.path.display()
+        ))
+        .small()
+        .color(TEXT_2()),
+    )
+    .on_hover_text("A block in a CLAUDE.md above the project folder: Claude loads it, and it is never committed");
 }
 
 /// "Ask Claude for a plan": a large goal goes to Claude as a planning leg;

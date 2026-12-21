@@ -49,11 +49,40 @@ The method works best with three pieces, each usable on its own:
 | Piece | Role |
 |---|---|
 | **Relay** (this repository) | Organises: projects, sessions, the queue of legs, milestones, gates. |
-| [**hook-n-hooks**](https://github.com/Rixmerz/hook-n-hooks) (`hk`) | Verifies: Relay runs gates through `hk run` (compact output, full log kept) or `hk verify`; inside each turn its Stop hook already runs the tests of the changed files. |
-| [**good-practices-rules**](https://github.com/Rixmerz/good-practices-rules) | Defines done: rule files Claude loads by file type, from named linters. Relay shows which ones apply to the project, and fix legs point to them. |
+| [**hook-n-hooks**](https://github.com/Rixmerz/hook-n-hooks) (`hk`) | Verifies: Relay runs gates through `hk run` (compact output, full log kept) or `hk verify`; inside each turn its Stop hook already runs the tests of the changed files. Its request ledger records each prompt; when a leg's `/goal` is met, Relay closes the request that stacked it. |
+| [**good-practices-rules**](https://github.com/Rixmerz/good-practices-rules) | Defines done: rule files Claude loads by file type, from named linters. Relay shows which ones apply to the project, and the organization standards block above it, if any; fix legs point to them. |
 
 Without `hk`, gates run the command directly; without the rule files, the
-milestones view lists them as not installed. Relay never changes either.
+milestones view lists them as not installed. Relay never changes either,
+except to close in `hk`'s ledger the requests it finished.
+
+**Requests that stacked a leg.** `hk` records every prompt you submit
+(slash commands aside) as an open request of that Claude session. A prompt
+Relay's hook stacks never reaches Claude, but `hk`'s hook runs on the same
+submit and records it, and the leg is later sent as `/goal`, which `hk`
+skips: nothing would close it. So when a leg's `/goal` is met and `hk` is on
+`PATH`, Relay runs `hk requests list --json` in the session's folder and
+closes, with `hk requests done <id> --evidence "relay: goal met: <leg>"`,
+the open requests of that session whose prompt stacked the leg (the same
+text once `>>` and spacing are set aside; a pasted list closes once all its
+legs are done). It runs in the background and never holds the queue; a
+failure is only logged. Legs sent as a plain prompt (Pass now, questions)
+have no evaluator verdict and stay open in `hk`.
+
+**Organization standards.** good-practices-rules can keep requirements that
+apply to every repository of an organization in a `CLAUDE.md` *above* the
+project folder (so it is never committed), inside a marked block:
+
+```markdown
+<!-- good-practices:org-standards name="acme" -->
+# Organization standards: acme
+- Every service logs as JSON (source: log-lint)
+<!-- /good-practices:org-standards -->
+```
+
+The milestones view shows the nearest one, looking from the project's parent
+up to your home folder: "Organization standards: acme — 1 requirement
+(path)". Lines that start with `- ` count as requirements.
 
 ### A working session
 
@@ -91,6 +120,12 @@ milestones view lists them as not installed. Relay never changes either.
   desktop notification) when Claude asks for permission or a decision.
   Sidebar rows and the rail show each session's state and
   finished/total legs.
+- **Compact between legs.** When a leg is met and the next is about to go,
+  and the context passed 150,000 tokens, Relay first sends
+  `/compact Keep only what the next goal needs: <next leg>`, waits until the
+  transcript shows the command finished (or failed), then sends the leg. A
+  leg is compacted for once, so a compaction that frees little never loops.
+  "Compact between legs" in the ⋯ menu beside Projects turns it off.
 - **Review stops** halt auto-pass at a chosen point. A per-session **leg
   time limit** stops a leg that runs too long. A **usage limit** holds the
   queue and resumes it at the reset time Claude names (or after 30 min).
@@ -167,10 +202,14 @@ milestones view lists them as not installed. Relay never changes either.
   link ("Copy the phone link"); reach it through a tunnel such as Tailscale
   or SSH. Turning it off stops it at once.
 - **Updates** (Projects ⋯): Relay checks GitHub for a newer release once a
-  day (or on "Check for updates") and shows "Update to vX" in the top bar.
-  On Linux it swaps its own binary in place; on macOS it downloads the dmg
-  to Downloads and opens it. It never restarts itself: the new version runs
-  the next time you start Relay.
+  day (or on "Check for updates") and shows "Update to vX" in the top bar,
+  only once that release's file for this computer is fully uploaded (a
+  release still being built is not offered). The download must match the
+  size and SHA-256 GitHub lists for it, then mount or extract, before
+  anything installed is touched. On Linux it swaps its own binary in place;
+  on macOS it swaps Relay.app for the dmg's (or, when it cannot write there,
+  opens the dmg). It never restarts itself: the new version runs the next
+  time you start Relay.
 - Claude sessions run Claude Code's classic renderer, even over a saved
   `/tui fullscreen`, so the conversation stays in the terminal's scrollback
   (scroll bar, search, links). Setting `CLAUDE_CODE_NO_FLICKER` before
@@ -204,6 +243,9 @@ and tails its transcript (`~/.claude/projects/*/<id>.jsonl`):
 - `goal_status` attachment with `met: true` and a matching condition: the leg is done.
 - `stop_hook_summary`: the turn ended, the next leg may be sent.
 - `[Request interrupted by user]`: the agent is idle again.
+- `compact_boundary`, then the `/compact` command's output: a compaction
+  Relay sent between legs is over, and the next leg may be sent. Nothing is
+  typed while it runs, since keys typed during a compaction are lost.
 
 The `Stop` hook is not enough on its own: it fires per turn, and the `/goal`
 evaluator writes its verdict about two seconds after it.

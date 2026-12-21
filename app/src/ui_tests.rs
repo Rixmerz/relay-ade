@@ -2001,6 +2001,8 @@ fn render_update_available() {
     app.update.set(crate::update::Status::Available {
         tag: "v0.2.2".into(),
         url: String::new(),
+        size: 1,
+        sha256: None,
     });
     h.run_steps(3);
     assert!(h.query_by_label("Update to v0.2.2").is_some());

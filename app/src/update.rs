@@ -5,8 +5,14 @@
 //! until Relay restarts. A Mac build that does not run from a bundle, or
 //! cannot write it, falls back to opening the dmg.
 //! Relay never restarts itself: that would end every terminal it hosts.
+//!
+//! The installed app is never touched before its replacement is on disk and
+//! checked: a release is offered only once this platform's asset is fully
+//! uploaded, and the download must match the size (and SHA-256, when GitHub
+//! lists one) of that asset, then mount or extract, before any swap.
 
 use eframe::egui;
+use relay_core::release::{self, Asset};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -29,6 +35,9 @@ pub enum Status {
     Available {
         tag: String,
         url: String,
+        /// Bytes and SHA-256 the download must match before anything is replaced.
+        size: u64,
+        sha256: Option<String>,
     },
     Installing {
         tag: String,
@@ -78,7 +87,12 @@ impl Updater {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             me.set(match latest() {
-                Ok((tag, url)) if newer(&tag, CURRENT) => Status::Available { tag, url },
+                Ok(a) if newer(&a.tag, CURRENT) => Status::Available {
+                    tag: a.tag,
+                    url: a.url,
+                    size: a.size,
+                    sha256: a.sha256,
+                },
                 Ok(_) => Status::UpToDate,
                 Err(e) => Status::Failed(e),
             });
@@ -88,14 +102,26 @@ impl Updater {
 
     /// Downloads and installs the available release on a background thread.
     pub fn install(&self, ctx: &egui::Context) {
-        let Status::Available { tag, url } = self.status() else {
+        let Status::Available {
+            tag,
+            url,
+            size,
+            sha256,
+        } = self.status()
+        else {
             return;
         };
         self.set(Status::Installing { tag: tag.clone() });
         let me = self.clone();
         let ctx = ctx.clone();
+        let asset = Asset {
+            tag,
+            url,
+            size,
+            sha256,
+        };
         std::thread::spawn(move || {
-            me.set(match install(&tag, &url) {
+            me.set(match install(&asset) {
                 Ok(s) => s,
                 Err(e) => Status::Failed(e),
             });
@@ -149,28 +175,46 @@ fn curl(args: &[&str]) -> Result<Vec<u8>, String> {
     Ok(out.stdout)
 }
 
-/// The latest release's tag and the download URL of this platform's asset.
-fn latest() -> Result<(String, String), String> {
+/// The latest release's asset for this platform.
+fn latest() -> Result<Asset, String> {
     let body = curl(&[LATEST])?;
     let v: serde_json::Value =
         serde_json::from_slice(&body).map_err(|e| format!("unexpected reply from GitHub: {e}"))?;
     pick(&v)
 }
 
-fn pick(v: &serde_json::Value) -> Result<(String, String), String> {
-    let tag = v["tag_name"]
-        .as_str()
-        .ok_or("the latest release has no tag")?
-        .to_string();
-    let url = v["assets"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|a| a["browser_download_url"].as_str())
-        .find(|u| u.ends_with(asset_suffix()))
-        .ok_or_else(|| format!("{tag} has no build for this computer; see {RELEASES}"))?
-        .to_string();
-    Ok((tag, url))
+/// A release whose build for this computer is missing or still uploading is
+/// not offered: CI may publish the release before every file is attached.
+fn pick(v: &serde_json::Value) -> Result<Asset, String> {
+    release::pick_asset(v, asset_suffix()).map_err(|tag| match tag {
+        Some(tag) => format!("{tag} has no build for this computer yet; see {RELEASES}"),
+        None => "the latest release has no tag".into(),
+    })
+}
+
+/// Downloads `asset` to `file` and checks it is whole before anything uses
+/// it. A file that fails the check is deleted.
+fn download(asset: &Asset, file: &Path) -> Result<(), String> {
+    curl(&["-o", &file.to_string_lossy(), &asset.url])?;
+    let len = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
+    let checked = release::check_download(asset, len, sha256_of(file).as_deref());
+    if checked.is_err() {
+        let _ = std::fs::remove_file(file);
+    }
+    checked
+}
+
+/// The file's SHA-256 from `sha256sum` (Linux) or `shasum -a 256` (macOS);
+/// `None` when neither runs, and then only the size is checked.
+fn sha256_of(file: &Path) -> Option<String> {
+    let tries: [(&str, &[&str]); 2] = [("sha256sum", &[]), ("shasum", &["-a", "256"])];
+    tries.iter().find_map(|(bin, args)| {
+        let out = Command::new(bin).args(*args).arg(file).output().ok()?;
+        out.status
+            .success()
+            .then(|| release::parse_sha256_output(&String::from_utf8_lossy(&out.stdout)))
+            .flatten()
+    })
 }
 
 fn version(s: &str) -> Option<(u64, u64, u64)> {
@@ -190,23 +234,23 @@ pub fn newer(tag: &str, current: &str) -> bool {
     matches!((version(tag), version(current)), (Some(a), Some(b)) if a > b)
 }
 
-fn install(tag: &str, url: &str) -> Result<Status, String> {
+fn install(asset: &Asset) -> Result<Status, String> {
     let dir = std::env::temp_dir().join(format!("relay-update-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let result = if cfg!(target_os = "macos") {
         let bundle = std::env::current_exe().ok().and_then(|e| bundle_of(&e));
         match bundle {
-            Some(app) => replace_bundle(tag, url, &dir, &app).or_else(|e| {
+            Some(app) => replace_bundle(asset, &dir, &app).or_else(|e| {
                 log::warn!("in-place update failed, opening the dmg: {e}");
-                open_dmg(tag, url)
+                open_dmg(asset)
             }),
-            None => open_dmg(tag, url),
+            None => open_dmg(asset),
         }
     } else {
         std::env::current_exe()
             .map_err(|e| e.to_string())
-            .and_then(|exe| replace_binary(tag, url, &dir, &exe))
+            .and_then(|exe| replace_binary(asset, &dir, &exe))
     };
     let _ = std::fs::remove_dir_all(&dir);
     result
@@ -221,11 +265,13 @@ fn bundle_of(exe: &Path) -> Option<PathBuf> {
     is_app.then(|| app.to_path_buf())
 }
 
-/// Mounts the dmg, copies its Relay.app beside `app`, then swaps the two by
-/// rename so `app` is never half written. The old bundle is removed last.
-fn replace_bundle(tag: &str, url: &str, dir: &Path, app: &Path) -> Result<Status, String> {
+/// Downloads and checks the dmg, mounts it, copies its Relay.app beside
+/// `app` and verifies its signature; only then swaps the two by rename, so
+/// `app` is never missing or half written. The old bundle is removed last.
+fn replace_bundle(asset: &Asset, dir: &Path, app: &Path) -> Result<Status, String> {
+    let tag = asset.tag.as_str();
     let dmg = dir.join("relay.dmg");
-    curl(&["-o", &dmg.to_string_lossy(), url])?;
+    download(asset, &dmg)?;
     let mount = dir.join("mnt");
     run(Command::new("hdiutil")
         .args(["attach", "-nobrowse", "-readonly", "-quiet", "-mountpoint"])
@@ -271,11 +317,12 @@ fn run(cmd: &mut Command) -> Result<(), String> {
     }
 }
 
-fn open_dmg(tag: &str, url: &str) -> Result<Status, String> {
+fn open_dmg(asset: &Asset) -> Result<Status, String> {
+    let tag = asset.tag.as_str();
     let downloads = dirs_downloads();
     let file = downloads.join(format!("relay-{tag}-arm64-macos.dmg"));
     let path = file.to_string_lossy().to_string();
-    curl(&["-o", &path, url])?;
+    download(asset, &file)?;
     Command::new("open")
         .arg(&file)
         .status()
@@ -290,9 +337,10 @@ fn dirs_downloads() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
-fn replace_binary(tag: &str, url: &str, dir: &Path, exe: &Path) -> Result<Status, String> {
+fn replace_binary(asset: &Asset, dir: &Path, exe: &Path) -> Result<Status, String> {
+    let tag = asset.tag.as_str();
     let archive = dir.join("relay.tar.gz");
-    curl(&["-o", &archive.to_string_lossy(), url])?;
+    download(asset, &archive)?;
     let ok = Command::new("tar")
         .arg("xzf")
         .arg(&archive)
@@ -413,13 +461,13 @@ mod tests {
         let v = serde_json::json!({
             "tag_name": "v0.3.0",
             "assets": [
-                {"browser_download_url": "https://x/relay-v0.3.0-arm64-macos.dmg"},
-                {"browser_download_url": "https://x/relay-v0.3.0-x86_64-linux.tar.gz"}
+                {"browser_download_url": "https://x/relay-v0.3.0-arm64-macos.dmg", "state": "uploaded", "size": 9},
+                {"browser_download_url": "https://x/relay-v0.3.0-x86_64-linux.tar.gz", "state": "uploaded", "size": 9}
             ]
         });
-        let (tag, url) = pick(&v).unwrap();
-        assert_eq!(tag, "v0.3.0");
-        assert!(url.ends_with(asset_suffix()));
+        let a = pick(&v).unwrap();
+        assert_eq!(a.tag, "v0.3.0");
+        assert!(a.url.ends_with(asset_suffix()));
         let none = serde_json::json!({"tag_name": "v0.3.0", "assets": []});
         assert!(pick(&none).is_err());
     }
@@ -434,6 +482,40 @@ mod tests {
         swap(&new, &exe).unwrap();
         assert_eq!(std::fs::read(&exe).unwrap(), b"v2");
         assert!(!exe.with_extension("new").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A download that does not match the release leaves the installed
+    /// binary as it was and no partial file behind.
+    #[test]
+    fn a_bad_download_changes_nothing() {
+        let dir = std::env::temp_dir().join(format!("relay-dl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("work")).unwrap();
+        let src = dir.join("relay.tar.gz");
+        std::fs::write(&src, b"not the whole archive").unwrap();
+        let exe = dir.join("relay");
+        std::fs::write(&exe, b"v1").unwrap();
+        let asset = |size: u64, sha256: Option<&str>| Asset {
+            tag: "v9.9.9".into(),
+            url: format!("file://{}", src.display()),
+            size,
+            sha256: sha256.map(str::to_string),
+        };
+        let short = replace_binary(&asset(1_000_000, None), &dir.join("work"), &exe);
+        assert!(short.unwrap_err().contains("incomplete"));
+        let wrong = replace_binary(&asset(21, Some(&"0".repeat(64))), &dir.join("work"), &exe);
+        let can_hash = sha256_of(&src).is_some();
+        if can_hash {
+            assert!(wrong.unwrap_err().contains("checksum"));
+            assert!(!dir.join("work/relay.tar.gz").exists());
+        }
+        assert_eq!(std::fs::read(&exe).unwrap(), b"v1");
+        // The size and digest match, but the archive does not extract.
+        let sha = sha256_of(&src);
+        let whole = replace_binary(&asset(21, sha.as_deref()), &dir.join("work"), &exe);
+        assert!(whole.is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"v1");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -455,14 +537,15 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[ignore = "downloads the latest release from GitHub; run by hand or in CI"]
     fn installs_the_latest_release_into_a_bundle() {
-        let (tag, url) = latest().unwrap();
+        let asset = latest().unwrap();
+        let tag = asset.tag.clone();
         let dir = std::env::temp_dir().join(format!("relay-bundle-{}", std::process::id()));
         let app = dir.join("Relay.app");
         std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
         std::fs::write(app.join("Contents/MacOS/relay"), b"old").unwrap();
         let work = dir.join("work");
         std::fs::create_dir_all(&work).unwrap();
-        let status = replace_bundle(&tag, &url, &work, &app).unwrap();
+        let status = replace_bundle(&asset, &work, &app).unwrap();
         assert_eq!(status, Status::Installed { tag });
         let bin = app.join("Contents/MacOS/relay");
         assert!(std::fs::metadata(&bin).unwrap().len() > 1_000_000);
@@ -480,14 +563,15 @@ mod tests {
     #[test]
     #[ignore = "downloads the latest release from GitHub; run by hand"]
     fn installs_the_latest_release() {
-        let (tag, url) = latest().unwrap();
+        let asset = latest().unwrap();
+        let tag = asset.tag.clone();
         let dir = std::env::temp_dir().join(format!("relay-live-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("relay");
         std::fs::write(&exe, b"old").unwrap();
         let work = dir.join("work");
         std::fs::create_dir_all(&work).unwrap();
-        let status = replace_binary(&tag, &url, &work, &exe).unwrap();
+        let status = replace_binary(&asset, &work, &exe).unwrap();
         assert_eq!(status, Status::Installed { tag });
         assert!(std::fs::metadata(&exe).unwrap().len() > 1_000_000);
         std::fs::remove_dir_all(&dir).unwrap();
