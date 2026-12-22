@@ -84,6 +84,24 @@ The milestones view shows the nearest one, looking from the project's parent
 up to your home folder: "Organization standards: acme — 1 requirement
 (path)". Lines that start with `- ` count as requirements.
 
+### Which effort for a leg
+
+Relay leaves the effort to Claude Code, whose default for Opus 5.6 is medium.
+To change it, put `--effort <level>` in the session's extra flags; it applies
+the next time the session starts, to all its legs.
+
+- **low**: the leg is a clear outcome and the project has tests that prove it.
+- **medium**: the default, for legs whose result you will not check closely.
+- **high** or **xhigh**: migrations, permissions, and bugs with easily missed
+  cases. Give these legs a session of their own.
+
+In a pilot with Opus 5.6 on two real bugs sent as `/goal`, low and medium
+passed the same hidden tests. On the one both finished, low took 634 s against
+1,045 s and cost 44% less. That is one run each, with an advisor model helping
+both, so take it as a hint: the
+[data and its limits](https://github.com/Rixmerz/good-practices-rules/blob/main/docs/opus-5-6.md)
+are in good-practices-rules.
+
 ### A working session
 
 1. Create a project for the folder and open its first session.
@@ -153,7 +171,8 @@ up to your home folder: "Organization standards: acme — 1 requirement
   and none launches until you click it ("Earlier conversations…" in the
   folder's ⋯ menu opens the list again).
 - **Split view**: a second terminal beside the first ("Open beside").
-- **Per-session settings**: model, permission mode and extra `claude` flags.
+- **Per-session settings**: model, permission mode and extra `claude` flags,
+  such as `--effort low` (see [Which effort for a leg](#which-effort-for-a-leg)).
 - Legs move between sessions ("Move to session"); finished legs copy as
   Markdown; files dropped on the window (from a file manager or a browser's
   downloads, on Wayland too) type their paths into the terminal.
