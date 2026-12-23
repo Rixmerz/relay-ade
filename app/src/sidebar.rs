@@ -310,6 +310,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         theme::empty_state(ui, "No project or session matches.");
         return;
     }
+    let (projects, active) =
+        active_first(projects, |p| project_active(app, p.id), |p| p.name.clone());
     egui::ScrollArea::vertical()
         .auto_shrink(false)
         .show(ui, |ui| {
@@ -320,8 +322,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     ui.separator();
                 }
                 ui.add_space(6.0);
-                project_row(app, ui, &projects, i);
-                routes(app, ui, projects[i].id);
+                // Ids follow the project, not its place: an open menu stays on
+                // its own row when a session starts or ends and rows move.
+                ui.push_id(("project", projects[i].id), |ui| {
+                    project_row(app, ui, &projects, i, active);
+                    routes(app, ui, projects[i].id);
+                });
             }
             // Room under the last session, so it does not sit on the
             // window's edge when scrolled to the end.
@@ -573,7 +579,63 @@ fn create_project(app: &mut App, ctx: &egui::Context, name: &str, dir: &std::pat
     app.look_for_past(ctx, route, dir, crate::resume::IfNone::NewSession);
 }
 
-fn project_row(app: &mut App, ui: &mut egui::Ui, projects: &[relay_store::Project], i: usize) {
+/// Puts the active items first, by name; the rest keep their saved order
+/// below. Also returns how many are active.
+fn active_first<T>(
+    items: Vec<T>,
+    active: impl Fn(&T) -> bool,
+    name: impl Fn(&T) -> String,
+) -> (Vec<T>, usize) {
+    let (mut top, rest): (Vec<T>, Vec<T>) = items.into_iter().partition(active);
+    top.sort_by_cached_key(|x| name(x).to_lowercase());
+    let n = top.len();
+    top.extend(rest);
+    (top, n)
+}
+
+/// Whether any session of the project has its terminal running.
+fn project_active(app: &App, project_id: i64) -> bool {
+    app.store
+        .routes(project_id)
+        .unwrap_or_default()
+        .iter()
+        .any(|r| route_active(app, r.id))
+}
+
+fn route_active(app: &App, route_id: i64) -> bool {
+    app.store
+        .sessions(route_id)
+        .unwrap_or_default()
+        .iter()
+        .any(|s| app.is_live(s.id))
+}
+
+/// Swaps two projects in the saved order, where active ones keep their place.
+fn swap_projects(app: &mut App, a: i64, b: i64) {
+    let mut ids: Vec<i64> = app
+        .store
+        .projects()
+        .unwrap_or_default()
+        .iter()
+        .map(|p| p.id)
+        .collect();
+    let at = |id| ids.iter().position(|x| *x == id);
+    if let (Some(a), Some(b)) = (at(a), at(b)) {
+        ids.swap(a, b);
+        let r = app.store.reorder_projects(&ids);
+        app.report(r);
+    }
+}
+
+/// `projects` is the list as shown; its first `active` ones have a running
+/// session and are placed by name, so only the ones below them can be moved.
+fn project_row(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    projects: &[relay_store::Project],
+    i: usize,
+    active: usize,
+) {
     let p = &projects[i];
     let target = Target::Project(p.id);
     let routes = app.store.routes(p.id).unwrap_or_default();
@@ -623,20 +685,20 @@ fn project_row(app: &mut App, ui: &mut egui::Ui, projects: &[relay_store::Projec
                 if ui.button("Add folder…").clicked() {
                     pick_folder(app, ui.ctx(), PickFor::Route(p.id));
                 }
-                let mut ids: Vec<i64> = projects.iter().map(|x| x.id).collect();
                 // With a filter on, the neighbours in the full list are hidden.
                 let all = app.ui_state.filter.trim().is_empty();
                 let up = ui
-                    .add_enabled(all && i > 0, egui::Button::new("Move up"))
+                    .add_enabled(all && i > active, egui::Button::new("Move up"))
                     .clicked();
                 let down = ui
-                    .add_enabled(all && i + 1 < ids.len(), egui::Button::new("Move down"))
+                    .add_enabled(
+                        all && i >= active && i + 1 < projects.len(),
+                        egui::Button::new("Move down"),
+                    )
                     .clicked();
                 if up || down {
                     let j = if up { i - 1 } else { i + 1 };
-                    ids.swap(i, j);
-                    let r = app.store.reorder_projects(&ids);
-                    app.report(r);
+                    swap_projects(app, p.id, projects[j].id);
                 }
                 ui.separator();
                 if ui
@@ -740,15 +802,22 @@ fn routes(app: &mut App, ui: &mut egui::Ui, project_id: i64) {
     }
     // One folder needs no row of its own: the project name stands for it.
     let single = routes.len() == 1;
+    let (routes, _) = active_first(
+        routes,
+        |r| route_active(app, r.id),
+        |r| folder_name(&r.path),
+    );
     for r in routes {
         if !single {
-            route_row(app, ui, &r);
+            ui.push_id(("route", r.id), |ui| route_row(app, ui, &r));
         }
         let q = app.ui_state.filter.trim().to_string();
         let whole = q.is_empty() || crate::palette::matches(&project_name(app, project_id), &q);
-        for s in app.store.sessions(r.id).unwrap_or_default() {
+        let sessions = app.store.sessions(r.id).unwrap_or_default();
+        let (sessions, _) = active_first(sessions, |s| app.is_live(s.id), |s| s.name.clone());
+        for s in sessions {
             if whole || crate::palette::matches(&s.name, &q) {
-                session_row(app, ui, &s);
+                ui.push_id(("session", s.id), |ui| session_row(app, ui, &s));
             }
         }
     }
@@ -890,7 +959,9 @@ fn session_row(app: &mut App, ui: &mut egui::Ui, s: &relay_store::Session) {
         hover.push_str(" · click to launch");
     }
     let resp = resp.on_hover_text(hover);
-    if resp.clicked() {
+    // Launching moves the row up, so a double click's second press lands on
+    // another session: it must not launch that one too.
+    if resp.clicked() && !resp.double_clicked() {
         app.open_session(ui.ctx(), s.id);
     }
     resp.context_menu(|ui| {
@@ -1023,6 +1094,15 @@ mod tests {
         assert_eq!(text(S::Idle, 3, 3).as_deref(), Some("done 3/3"));
         assert_eq!(text(S::Idle, 1, 3).as_deref(), Some("1/3"));
         assert_eq!(text(S::Stopped, 0, 0), None);
+    }
+
+    #[test]
+    fn active_items_go_first_by_name_and_the_rest_keep_their_order() {
+        let items = vec!["zeta", "Beta", "yak", "alpha", "ant"];
+        let live = ["Beta", "alpha", "yak"];
+        let (shown, n) = active_first(items, |x| live.contains(x), |x| x.to_string());
+        assert_eq!(shown, ["alpha", "Beta", "yak", "zeta", "ant"]);
+        assert_eq!(n, 3);
     }
 
     #[test]
