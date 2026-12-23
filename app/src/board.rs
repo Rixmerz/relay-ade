@@ -53,6 +53,84 @@ pub struct BoardState {
     session: Option<i64>,
     /// Long queued legs shown whole instead of cut short.
     pub expanded: std::collections::HashSet<i64>,
+    /// How each card was last laid out, to keep its room while off screen.
+    laid_out: std::collections::HashMap<i64, LaidOut>,
+}
+
+/// The room a card took, good while nothing it shows changed.
+#[derive(Clone, Copy)]
+struct LaidOut {
+    content: u64,
+    width: f32,
+    /// Down to where the next card starts.
+    height: f32,
+    /// The card itself, from the top left corner of its room.
+    card: egui::Rect,
+}
+
+/// Cards this far outside the visible part are laid out anyway, so scrolling
+/// and Tab find the next ones ready.
+const NEAR: f32 = 400.0;
+
+/// Lays a card out with `add`, which returns its rectangle, or only leaves its
+/// room when it is well off screen: with hundreds of legs, laying out cards
+/// nobody sees took most of the frame. `content` is a hash of what it shows.
+fn in_view(
+    ui: &mut egui::Ui,
+    st: &mut BoardState,
+    id: i64,
+    content: u64,
+    add: impl FnOnce(&mut egui::Ui, &mut BoardState) -> egui::Rect,
+) -> egui::Rect {
+    let top = ui.cursor().min;
+    let width = ui.available_width();
+    let busy = st.dragging == Some(id) || st.editing.as_ref().is_some_and(|(e, _)| *e == id);
+    let known = st
+        .laid_out
+        .get(&id)
+        .filter(|l| !busy && l.content == content && l.width == width)
+        .copied();
+    if let Some(l) = known {
+        let near = ui.clip_rect().expand(NEAR);
+        if top.y > near.bottom() || top.y + l.height < near.top() {
+            // One widget either way, or the ids of the cards below would
+            // change as this one scrolls out, and close their open menus.
+            ui.allocate_space(egui::vec2(width, l.height - ui.spacing().item_spacing.y));
+            return l.card.translate(top.to_vec2());
+        }
+    }
+    let card = add(ui, st);
+    let laid_out = LaidOut {
+        content,
+        width,
+        height: ui.cursor().top() - top.y,
+        card: card.translate(-top.to_vec2()),
+    };
+    st.laid_out.insert(id, laid_out);
+    card
+}
+
+fn hash_of(content: impl std::hash::Hash) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut h = DefaultHasher::new();
+    content.hash(&mut h);
+    h.finish()
+}
+
+fn done_in_view(
+    ui: &mut egui::Ui,
+    st: &mut BoardState,
+    g: &Goal,
+    others: &[(i64, String)],
+    action: &mut Option<CardAction>,
+) {
+    let times = (g.started_at, g.finished_at, g.tokens);
+    let content = hash_of((&g.text, &g.summary, &g.reason, &g.files, times));
+    in_view(ui, st, g.id, content, |ui, _| {
+        let top = ui.cursor().min;
+        done_card(ui, g, others, action);
+        egui::Rect::from_min_max(top, ui.cursor().min)
+    });
 }
 
 /// A queued leg longer than this shows its start and a "Show all" toggle, so
@@ -247,6 +325,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         st.editing = None;
         st.dragging = None;
         st.expanded.clear();
+        st.laid_out.clear();
     }
     let live = app.is_live(sid);
     let waiting = app.needs_you.contains_key(&sid);
@@ -353,7 +432,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         .get(&g.id)
                         .and_then(|m| ms_list.iter().find(|(id, _)| id == m)),
                 };
-                rects.push(queued_card(ui, &mut app.board_state, g, ctx, &mut action));
+                let st = &mut app.board_state;
+                let content = hash_of((
+                    (&g.text, g.sends_as_prompt(), g.stacked, ctx.milestone),
+                    (i == 0, ctx.after_running, live, waiting, ctx.passing),
+                    st.expanded.contains(&g.id),
+                ));
+                rects.push(in_view(ui, st, g.id, content, |ui, st| {
+                    queued_card(ui, st, g, ctx, &mut action)
+                }));
             }
             drop_target(ui, &mut app.board_state, &queued, &rects, &mut action);
             if !done.is_empty() {
@@ -364,7 +451,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 // older ones fold under "N earlier".
                 let (recent, older) = done.split_at(done.len().min(DONE_SHOWN));
                 for g in recent {
-                    done_card(ui, g, &others, &mut action);
+                    done_in_view(ui, &mut app.board_state, g, &others, &mut action);
                 }
                 if !older.is_empty() {
                     egui::CollapsingHeader::new(
@@ -375,7 +462,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     .id_salt(("older-done", sid))
                     .show(ui, |ui| {
                         for g in older {
-                            done_card(ui, g, &others, &mut action);
+                            done_in_view(ui, &mut app.board_state, g, &others, &mut action);
                         }
                     });
                 }

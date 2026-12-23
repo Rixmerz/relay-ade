@@ -206,6 +206,19 @@ fn a_card_says_how_it_goes_and_can_switch() {
     assert_eq!(stored[1].as_prompt, Some(true), "the choice is saved");
 }
 
+/// Waits for a terminal's program to print `text`.
+fn await_screen(h: &Harness<'_, crate::term::Terminal>, text: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !h.state().screen_text().contains(text) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no {text:?} in {:?}",
+            h.state().screen_text()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// Renders a drag held over the trash to `target/drag-trash.png`.
 #[test]
 #[ignore = "renders with wgpu; run by hand"]
@@ -319,7 +332,7 @@ fn typed_stack_prefix_reaches_the_terminal_program() {
             "sh".into(),
             vec![
                 "-c".into(),
-                format!("stty raw -echo; cat > {}", out.display()),
+                format!("stty raw -echo; printf ready; cat > {}", out.display()),
             ],
         )),
         env: Default::default(),
@@ -337,7 +350,7 @@ fn typed_stack_prefix_reaches_the_terminal_program() {
             term,
         );
     h.run();
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    await_screen(&h, "ready");
     h.event(egui::Event::Text(">> prueba".into()));
     h.run();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -483,7 +496,7 @@ fn dragging_over_terminal_text_and_copying_puts_it_on_the_clipboard() {
             },
             term,
         );
-    std::thread::sleep(std::time::Duration::from_millis(400));
+    await_screen(&h, "world");
     h.run();
     // The grid starts at the top-left; cells are monospace at 14 px.
     let cell_w = h
@@ -530,7 +543,7 @@ fn ctrl_shift_c_copies_the_selection_like_a_linux_terminal() {
             },
             term,
         );
-    std::thread::sleep(std::time::Duration::from_millis(400));
+    await_screen(&h, "world");
     h.run();
     // The grid starts at the top-left; cells are monospace at 14 px.
     let cell_w = h
@@ -583,7 +596,7 @@ fn ctrl_shift_v_asks_the_window_to_paste() {
             },
             term,
         );
-    std::thread::sleep(std::time::Duration::from_millis(400));
+    await_screen(&h, "world");
     h.run();
     // The grid starts at the top-left; cells are monospace at 14 px.
     let cell_w = h
@@ -632,7 +645,7 @@ fn a_selection_survives_claude_redrawing_its_status_line() {
             },
             term,
         );
-    std::thread::sleep(std::time::Duration::from_millis(400));
+    await_screen(&h, "world");
     h.run();
     // The grid starts at the top-left; cells are monospace at 14 px.
     let cell_w = h
@@ -1551,7 +1564,7 @@ fn terminal_with_link() -> (Harness<'static, crate::term::Terminal>, egui::Pos2)
             },
             term,
         );
-    std::thread::sleep(std::time::Duration::from_millis(400));
+    await_screen(&h, "here");
     h.run();
     let cell_w = h
         .ctx
@@ -2108,7 +2121,7 @@ fn scrolled_terminal() -> egui_kittest::Harness<'static, crate::term::Terminal> 
             term,
         );
     h.run_steps(2);
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    await_screen(&h, "500");
     h.run_steps(2);
     h
 }
@@ -2180,7 +2193,10 @@ fn wheel_input(setup: &str, tag: &str, back: i32) -> String {
     use crate::term::{Launch, Terminal};
     let out = std::env::temp_dir().join(format!("relay-wheel-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_file(&out);
-    let script = format!("stty raw -echo; {setup}; cat > {}", out.display());
+    let script = format!(
+        "stty raw -echo; {setup}; printf ready; cat > {}",
+        out.display()
+    );
     let launch = Launch {
         cwd: std::env::temp_dir(),
         program: Some(("sh".into(), vec!["-c".into(), script])),
@@ -2198,7 +2214,7 @@ fn wheel_input(setup: &str, tag: &str, back: i32) -> String {
             term,
         );
     h.run_steps(2);
-    std::thread::sleep(std::time::Duration::from_millis(400));
+    await_screen(&h, "ready");
     h.run_steps(2);
     h.state().scroll_back(back);
     h.run_steps(2);
@@ -2585,39 +2601,98 @@ fn shift_enter_adds_a_line_to_a_leg_and_enter_saves_it() {
     assert_eq!(queue(&mut h, sid), ["fix it"]);
 }
 
+#[test]
+fn cards_off_screen_keep_their_room_and_come_back() {
+    let texts: Vec<String> = (0..60)
+        .map(|n| match n % 3 {
+            0 => format!("card {n}"),
+            1 => format!("card {n} {}", "with a text that wraps ".repeat(5)),
+            _ => format!("card {n} is this a question?"),
+        })
+        .collect();
+    let (app, sid) = app_with_goals(&texts.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut h = harness(app);
+    let at = h.get_by_label("card 0").rect().center();
+    // The first frames lay every card out, to learn their room.
+    h.run();
+    assert!(h.query_by_label("card 57").is_none(), "laid out off screen");
+    let next = h.get_by_label("card 3").rect();
+    h.hover_at(at);
+    let wheel = |h: &mut Harness<'_, App>, y: f32| {
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, y),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Trackpad,
+        });
+        // The scroll glides for some frames.
+        h.run_steps(20);
+    };
+    // The ids of the cards below stay, and with them their open menus.
+    use egui_kittest::kittest::NodeT as _;
+    let id = |h: &Harness<'_, App>| h.get_by_label("card 6").accesskit_node().id();
+    let before = id(&h);
+    wheel(&mut h, -700.0);
+    assert!(h.query_by_label("card 0").is_none(), "laid out off screen");
+    assert_eq!(id(&h), before);
+    wheel(&mut h, -100_000.0);
+    assert!(h.query_by_label("card 0").is_none(), "laid out off screen");
+    let last = h.get_by_label("card 57").rect();
+    assert!(last.bottom() < 800.0, "{last:?}");
+    // One that grew while off screen gets its new room.
+    let id = h.state_mut().board(sid).goals()[0].id;
+    let longer = "card 0 grew ".repeat(30);
+    h.state_mut().board(sid).edit(id, &longer);
+    h.run();
+    wheel(&mut h, 100_000.0);
+    let moved = h.get_by_label("card 3").rect();
+    assert!(moved.top() > next.top() + 20.0, "{moved:?} after {next:?}");
+    h.state_mut().board(sid).edit(id, "card 0");
+    h.run();
+    assert_eq!(h.get_by_label("card 3").rect(), next);
+}
+
 /// How long a frame of a busy window takes, for a look at what the queries
 /// and copies made in each one cost.
 #[test]
 #[ignore = "prints a measurement; run by hand in release"]
 fn measure_a_frame() {
-    let path = std::env::temp_dir().join(format!("relay-frame-{}.db", std::process::id()));
-    let store = Store::open(&path).unwrap();
-    for p in 0..10 {
-        let project = store.add_project(&format!("project {p}")).unwrap();
-        for r in 0..2 {
-            let route = store.add_route(project, &format!("/tmp/{p}-{r}")).unwrap();
-            for s in 0..5 {
-                store.add_session(route, &format!("s{s}"), None).unwrap();
+    for (legs, projects) in [(1, 1), (1, 10), (20, 10), (200, 1), (200, 10)] {
+        let store = Store::in_memory().unwrap();
+        for p in 0..projects {
+            let project = store.add_project(&format!("project {p}")).unwrap();
+            for r in 0..2 {
+                let route = store.add_route(project, &format!("/tmp/{p}-{r}")).unwrap();
+                for s in 0..5 {
+                    store.add_session(route, &format!("s{s}"), None).unwrap();
+                }
             }
         }
+        let mut app = App::new(store);
+        app.selected = Some(1);
+        for n in 0..legs {
+            app.board(1)
+                .add_goal(&format!("leg number {n} of a long queue"));
+        }
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1400.0, 900.0))
+            .build_eframe(|cc| {
+                crate::theme::install(&cc.egui_ctx);
+                app
+            });
+        h.run_steps(5);
+        let mut frames: Vec<_> = (0..200)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                h.step();
+                start.elapsed()
+            })
+            .collect();
+        frames.sort_unstable();
+        println!(
+            "{legs} legs, {projects} projects: {:?} per frame",
+            frames[100]
+        );
     }
-    let mut app = App::new(store);
-    app.selected = Some(1);
-    for n in 0..200 {
-        app.board(1)
-            .add_goal(&format!("leg number {n} of a long queue"));
-    }
-    let mut h = Harness::builder()
-        .with_size(egui::vec2(1400.0, 900.0))
-        .build_eframe(|cc| {
-            crate::theme::install(&cc.egui_ctx);
-            app
-        });
-    h.step();
-    let start = std::time::Instant::now();
-    for _ in 0..200 {
-        h.step();
-    }
-    println!("{:?} per frame", start.elapsed() / 200);
-    let _ = std::fs::remove_file(&path);
 }
