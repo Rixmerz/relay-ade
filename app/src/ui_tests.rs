@@ -116,9 +116,12 @@ fn a_line_written_by_the_hook_becomes_a_card() {
     let stop = Arc::new(AtomicBool::new(false));
     // Same reader relay starts per session; the uuid has no transcript.
     session::spawn_tailer(
-        sid,
-        "no-such-uuid".into(),
-        inbox.clone(),
+        session::Tail {
+            session_id: sid,
+            uuid: "no-such-uuid".into(),
+            inbox: inbox.clone(),
+            pid: 0,
+        },
         tx,
         h.ctx.clone(),
         stop.clone(),
@@ -201,6 +204,19 @@ fn a_card_says_how_it_goes_and_can_switch() {
     assert_eq!(h.query_all_by_label("sends as a prompt").count(), 2);
     let stored = h.state().store.goals(sid).unwrap();
     assert_eq!(stored[1].as_prompt, Some(true), "the choice is saved");
+}
+
+/// Waits for a terminal's program to print `text`.
+fn await_screen(h: &Harness<'_, crate::term::Terminal>, text: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !h.state().screen_text().contains(text) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no {text:?} in {:?}",
+            h.state().screen_text()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 /// Renders a drag held over the trash to `target/drag-trash.png`.
@@ -316,7 +332,7 @@ fn typed_stack_prefix_reaches_the_terminal_program() {
             "sh".into(),
             vec![
                 "-c".into(),
-                format!("stty raw -echo; cat > {}", out.display()),
+                format!("stty raw -echo; printf ready; cat > {}", out.display()),
             ],
         )),
         env: Default::default(),
@@ -334,7 +350,7 @@ fn typed_stack_prefix_reaches_the_terminal_program() {
             term,
         );
     h.run();
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    await_screen(&h, "ready");
     h.event(egui::Event::Text(">> prueba".into()));
     h.run();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -480,7 +496,7 @@ fn dragging_over_terminal_text_and_copying_puts_it_on_the_clipboard() {
             },
             term,
         );
-    std::thread::sleep(std::time::Duration::from_millis(400));
+    await_screen(&h, "world");
     h.run();
     // The grid starts at the top-left; cells are monospace at 14 px.
     let cell_w = h
@@ -527,7 +543,7 @@ fn ctrl_shift_c_copies_the_selection_like_a_linux_terminal() {
             },
             term,
         );
-    std::thread::sleep(std::time::Duration::from_millis(400));
+    await_screen(&h, "world");
     h.run();
     // The grid starts at the top-left; cells are monospace at 14 px.
     let cell_w = h
@@ -580,7 +596,7 @@ fn ctrl_shift_v_asks_the_window_to_paste() {
             },
             term,
         );
-    std::thread::sleep(std::time::Duration::from_millis(400));
+    await_screen(&h, "world");
     h.run();
     // The grid starts at the top-left; cells are monospace at 14 px.
     let cell_w = h
@@ -629,7 +645,7 @@ fn a_selection_survives_claude_redrawing_its_status_line() {
             },
             term,
         );
-    std::thread::sleep(std::time::Duration::from_millis(400));
+    await_screen(&h, "world");
     h.run();
     // The grid starts at the top-left; cells are monospace at 14 px.
     let cell_w = h
@@ -861,7 +877,13 @@ fn new_project_dialog_creates_project_folder_and_session() {
     let mut h = Harness::builder()
         .with_size(egui::vec2(900.0, 600.0))
         .with_context_setup(crate::theme::install)
-        .build_ui_state(|ui, app: &mut App| crate::sidebar::show(app, ui), app);
+        .build_ui_state(
+            |ui, app: &mut App| {
+                crate::resume::take_found(app, ui.ctx());
+                crate::sidebar::show(app, ui);
+            },
+            app,
+        );
     h.run();
     h.get_by_label("New project").click();
     h.run();
@@ -879,6 +901,12 @@ fn new_project_dialog_creates_project_folder_and_session() {
     }
     h.get_by_label("Create project").click();
     h.run();
+    // A thread looks for earlier conversations of the folder first.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !h.state().ui_state.looking.is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        h.step();
+    }
     let projects = h.state().store.projects().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(projects.len(), 1);
@@ -1263,6 +1291,23 @@ fn finishing_a_milestone_runs_its_gate_without_holding_the_queue() {
 }
 
 #[test]
+fn a_leg_finished_during_a_check_gets_checked_too() {
+    use relay_store::MsState;
+    let (mut app, sid) = app_with_goals(&[]);
+    let m = app.store.add_milestone(1, "Core").unwrap();
+    let count = std::env::temp_dir().join(format!("relay-recheck-{}", std::process::id()));
+    let _ = std::fs::remove_file(&count);
+    let gate = format!("echo x >> {}", count.display());
+    app.store.set_milestone_gate(m, Some(&gate)).unwrap();
+    app.start_gate(m, sid);
+    app.start_gate(m, sid);
+    let ms = wait_gate(&mut app, m);
+    assert_eq!(ms.state, MsState::Passed);
+    assert_eq!(std::fs::read_to_string(&count).unwrap(), "x\nx\n");
+    let _ = std::fs::remove_file(&count);
+}
+
+#[test]
 fn a_gate_stops_adding_fixes_after_the_limit() {
     use relay_store::MsState;
     let (mut app, sid) = app_with_goals(&[]);
@@ -1519,7 +1564,7 @@ fn terminal_with_link() -> (Harness<'static, crate::term::Terminal>, egui::Pos2)
             },
             term,
         );
-    std::thread::sleep(std::time::Duration::from_millis(400));
+    await_screen(&h, "here");
     h.run();
     let cell_w = h
         .ctx
@@ -1691,8 +1736,7 @@ fn render_picker() {
     let route = app.store.session(sid).unwrap().unwrap().route_id;
     app.ui_state.past = Some(crate::resume::Picker::sample(route));
     let mut h = picker_window(app);
-    h.get_by_label("Weekly deliveries")
-        .click();
+    h.get_by_label("Weekly deliveries").click();
     h.run();
     h.render()
         .expect("render")
@@ -1920,7 +1964,7 @@ fn undoing_a_leg_resets_its_folder_and_queues_it_again() {
     store.save_goals(sid, &[leg]).unwrap();
     let snap = crate::rewind::snapshot(&dir).unwrap();
     store
-        .set_setting(&crate::rewind::key(sid, 1), &snap)
+        .set_setting(&crate::rewind::key(sid, 1), &snap.to_text())
         .unwrap();
     std::fs::write(dir.join("a.txt"), "after").unwrap();
     let mut app = App::new(store);
@@ -2043,7 +2087,10 @@ fn project_dots_show_on_hover() {
     h.run_steps(3);
     assert_eq!(h.query_all_by_label("⋯").count(), before);
     let name = h.get_by_label("dotsproject").rect();
-    h.event(egui::Event::PointerMoved(egui::pos2(name.right() + 90.0, name.center().y)));
+    h.event(egui::Event::PointerMoved(egui::pos2(
+        name.right() + 90.0,
+        name.center().y,
+    )));
     h.run_steps(3);
     assert_eq!(
         h.query_all_by_label("⋯").count(),
@@ -2073,7 +2120,7 @@ fn scrolled_terminal() -> egui_kittest::Harness<'static, crate::term::Terminal> 
             term,
         );
     h.run_steps(2);
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    await_screen(&h, "500");
     h.run_steps(2);
     h
 }
@@ -2145,7 +2192,10 @@ fn wheel_input(setup: &str, tag: &str, back: i32) -> String {
     use crate::term::{Launch, Terminal};
     let out = std::env::temp_dir().join(format!("relay-wheel-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_file(&out);
-    let script = format!("stty raw -echo; {setup}; cat > {}", out.display());
+    let script = format!(
+        "stty raw -echo; {setup}; printf ready; cat > {}",
+        out.display()
+    );
     let launch = Launch {
         cwd: std::env::temp_dir(),
         program: Some(("sh".into(), vec!["-c".into(), script])),
@@ -2163,7 +2213,7 @@ fn wheel_input(setup: &str, tag: &str, back: i32) -> String {
             term,
         );
     h.run_steps(2);
-    std::thread::sleep(std::time::Duration::from_millis(400));
+    await_screen(&h, "ready");
     h.run_steps(2);
     h.state().scroll_back(back);
     h.run_steps(2);
@@ -2378,10 +2428,15 @@ fn wheel_scrolls_a_real_btw_panel() {
         false
     };
     assert!(wait_for(&mut h, "❯", 30), "{}", h.state().screen_text());
-    h.state().write(b"/btw list 60 numbered one-line facts about the sea, nothing else");
+    h.state()
+        .write(b"/btw list 60 numbered one-line facts about the sea, nothing else");
     std::thread::sleep(std::time::Duration::from_millis(500));
     h.state().write(b"\r");
-    assert!(wait_for(&mut h, " more", 120), "{}", h.state().screen_text());
+    assert!(
+        wait_for(&mut h, " more", 120),
+        "{}",
+        h.state().screen_text()
+    );
     std::thread::sleep(std::time::Duration::from_secs(2));
     h.run_steps(3);
     let before = h.state().screen_text();
@@ -2421,11 +2476,222 @@ fn many_legs_do_not_overlap_the_wordmark() {
         bar.run();
         let wordmark = bar.get_by_label("Relay").rect().right();
         let view = bar.get_by_label("Milestones").rect().left();
-        assert!(view > wordmark, "at {width}px Milestones starts at {view}, wordmark ends at {wordmark}");
+        assert!(
+            view > wordmark,
+            "at {width}px Milestones starts at {view}, wordmark ends at {wordmark}"
+        );
         let leg = bar.get_by_label("Leg 1 of 39").rect().left();
         assert!(leg > view, "the leg label sits right of the view buttons");
         if width > 1500.0 {
-            bar.render().expect("render").save("../target/topbar-many.png").unwrap();
+            bar.render()
+                .expect("render")
+                .save("../target/topbar-many.png")
+                .unwrap();
         }
+    }
+}
+
+#[test]
+fn a_board_that_cannot_be_read_is_never_saved_over() {
+    let db = std::env::temp_dir().join(format!("relay-unread-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&db);
+    let mut store = Store::open(&db).unwrap();
+    let p = store.add_project("p").unwrap();
+    let r = store.add_route(p, "/tmp").unwrap();
+    let sid = store.add_session(r, "s", None).unwrap();
+    let leg = relay_core::engine::Goal {
+        id: 1,
+        text: "precious".into(),
+        ..Default::default()
+    };
+    store.save_goals(sid, &[leg]).unwrap();
+    let other = rusqlite::Connection::open(&db).unwrap();
+    other
+        .execute_batch("ALTER TABLE goals RENAME TO goals_away")
+        .unwrap();
+    let mut app = App::new(store);
+    assert!(app.board(sid).goals().is_empty());
+    assert!(app.error.is_some(), "the user is told");
+    let actions = app.board(sid).add_goal("typed meanwhile");
+    // Writing works again before reading was tried again.
+    other
+        .execute_batch("ALTER TABLE goals_away RENAME TO goals")
+        .unwrap();
+    app.apply(sid, actions);
+    let stored = app.store.goals(sid).unwrap();
+    let texts: Vec<&str> = stored.iter().map(|g| g.text.as_str()).collect();
+    assert_eq!(texts, ["precious", "typed meanwhile"]);
+    let _ = std::fs::remove_file(&db);
+}
+
+#[test]
+fn a_leg_restarted_later_is_undone_to_its_last_start() {
+    let (mut app, sid) = app_with_goals(&["a"]);
+    let id = app.board(sid).goals()[0].id;
+    let mut start = crate::rewind::Start::parse("abc").unwrap();
+    start.started_at = Some(1);
+    app.store
+        .set_setting(&crate::rewind::key(sid, id), &start.to_text())
+        .unwrap();
+    // This leg started at another time: the record is not its own.
+    app.rewind_leg(sid, id);
+    assert!(app.error.unwrap().contains("No starting point"));
+}
+
+#[test]
+fn only_one_relay_uses_a_data_folder() {
+    let dir = std::env::temp_dir().join(format!("relay-lock-{}", std::process::id()));
+    let first = crate::lock_instance(&dir).unwrap();
+    assert!(first.is_some());
+    assert!(crate::lock_instance(&dir).unwrap_err().contains("already"));
+    drop(first);
+    assert!(crate::lock_instance(&dir).is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_weekly_limit_waits_until_its_day() {
+    use relay_core::transcript::parse_reset;
+    let now = jiff::civil::date(2026, 10, 4).at(15, 0, 0, 0);
+    let wait = |msg: &str, now| crate::minutes_to(parse_reset(msg).unwrap(), now);
+    assert_eq!(wait("resets Oct 6, 3pm", now), Some(2 * 1440 + 1));
+    assert_eq!(wait("resets 4pm", now), Some(61));
+    // Just past, and across the new year.
+    assert_eq!(wait("resets Oct 4, 2:30pm", now), Some(1));
+    let eve = jiff::civil::date(2026, 12, 31).at(23, 0, 0, 0);
+    assert_eq!(wait("resets Jan 1, 1am", eve), Some(121));
+}
+
+#[test]
+fn a_draft_stays_with_its_own_session() {
+    let (mut app, a) = app_with_goals(&["leg of a"]);
+    let b = app.store.add_session(1, "b", None).unwrap();
+    app.board(b).add_goal("leg of b");
+    let id = app.board(a).goals()[0].id;
+    assert_eq!(
+        id,
+        app.board(b).goals()[0].id,
+        "each session counts its own"
+    );
+    app.selected = Some(a);
+    let mut h = harness(app);
+    h.state_mut().board_state.editing = Some((id, "draft of a".into()));
+    h.state_mut().selected = Some(b);
+    h.run();
+    assert!(h.state().board_state.editing.is_none());
+    assert_eq!(queue(&mut h, b), ["leg of b"]);
+}
+
+#[test]
+fn shift_enter_adds_a_line_to_a_leg_and_enter_saves_it() {
+    let (app, sid) = app_with_goals(&["fix"]);
+    let mut h = harness(app);
+    let id = h.state_mut().board(sid).goals()[0].id;
+    h.state_mut().board_state.editing = Some((id, "fix".into()));
+    h.run();
+    h.key_press(egui::Key::End);
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Enter);
+    h.run();
+    assert!(h.state().board_state.editing.is_some(), "still editing");
+    h.event(egui::Event::Text("it".into()));
+    h.run();
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert_eq!(queue(&mut h, sid), ["fix it"]);
+}
+
+#[test]
+fn cards_off_screen_keep_their_room_and_come_back() {
+    let texts: Vec<String> = (0..60)
+        .map(|n| match n % 3 {
+            0 => format!("card {n}"),
+            1 => format!("card {n} {}", "with a text that wraps ".repeat(5)),
+            _ => format!("card {n} is this a question?"),
+        })
+        .collect();
+    let (app, sid) = app_with_goals(&texts.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut h = harness(app);
+    let at = h.get_by_label("card 0").rect().center();
+    // The first frames lay every card out, to learn their room.
+    h.run();
+    assert!(h.query_by_label("card 57").is_none(), "laid out off screen");
+    let next = h.get_by_label("card 3").rect();
+    h.hover_at(at);
+    let wheel = |h: &mut Harness<'_, App>, y: f32| {
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, y),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Trackpad,
+        });
+        // The scroll glides for some frames.
+        h.run_steps(20);
+    };
+    // The ids of the cards below stay, and with them their open menus.
+    use egui_kittest::kittest::NodeT as _;
+    let id = |h: &Harness<'_, App>| h.get_by_label("card 6").accesskit_node().id();
+    let before = id(&h);
+    wheel(&mut h, -700.0);
+    assert!(h.query_by_label("card 0").is_none(), "laid out off screen");
+    assert_eq!(id(&h), before);
+    wheel(&mut h, -100_000.0);
+    assert!(h.query_by_label("card 0").is_none(), "laid out off screen");
+    let last = h.get_by_label("card 57").rect();
+    assert!(last.bottom() < 800.0, "{last:?}");
+    // One that grew while off screen gets its new room.
+    let id = h.state_mut().board(sid).goals()[0].id;
+    let longer = "card 0 grew ".repeat(30);
+    h.state_mut().board(sid).edit(id, &longer);
+    h.run();
+    wheel(&mut h, 100_000.0);
+    let moved = h.get_by_label("card 3").rect();
+    assert!(moved.top() > next.top() + 20.0, "{moved:?} after {next:?}");
+    h.state_mut().board(sid).edit(id, "card 0");
+    h.run();
+    assert_eq!(h.get_by_label("card 3").rect(), next);
+}
+
+/// How long a frame of a busy window takes, for a look at what the queries
+/// and copies made in each one cost.
+#[test]
+#[ignore = "prints a measurement; run by hand in release"]
+fn measure_a_frame() {
+    for (legs, projects) in [(1, 1), (1, 10), (20, 10), (200, 1), (200, 10)] {
+        let store = Store::in_memory().unwrap();
+        for p in 0..projects {
+            let project = store.add_project(&format!("project {p}")).unwrap();
+            for r in 0..2 {
+                let route = store.add_route(project, &format!("/tmp/{p}-{r}")).unwrap();
+                for s in 0..5 {
+                    store.add_session(route, &format!("s{s}"), None).unwrap();
+                }
+            }
+        }
+        let mut app = App::new(store);
+        app.selected = Some(1);
+        for n in 0..legs {
+            app.board(1)
+                .add_goal(&format!("leg number {n} of a long queue"));
+        }
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1400.0, 900.0))
+            .build_eframe(|cc| {
+                crate::theme::install(&cc.egui_ctx);
+                app
+            });
+        h.run_steps(5);
+        let mut frames: Vec<_> = (0..200)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                h.step();
+                start.elapsed()
+            })
+            .collect();
+        frames.sort_unstable();
+        println!(
+            "{legs} legs, {projects} projects: {:?} per frame",
+            frames[100]
+        );
     }
 }

@@ -27,6 +27,10 @@ pub struct SidebarState {
     pub armed: Option<(Target, Instant)>,
     /// A project whose name is being edited in place, and the draft.
     pub(crate) renaming: Option<(i64, String)>,
+    /// The folder dialog the user has open.
+    pub(crate) picking: Option<Picking>,
+    /// Folders whose earlier conversations are being read.
+    pub(crate) looking: Vec<crate::resume::Looking>,
     /// Text typed in the sidebar's filter; empty shows everything.
     pub(crate) filter: String,
     /// Ctrl+Shift+K asked for the filter: show it and focus it.
@@ -349,6 +353,71 @@ fn expand_home(folder: &str) -> std::path::PathBuf {
     }
 }
 
+/// What a folder being picked is for.
+#[derive(Clone, Copy)]
+enum PickFor {
+    NewProject,
+    /// Another folder of this project.
+    Route(i64),
+}
+
+/// A folder dialog on screen.
+pub(crate) struct Picking {
+    what: PickFor,
+    answer: std::sync::mpsc::Receiver<Option<std::path::PathBuf>>,
+}
+
+/// Opens the system's folder dialog; `take_picked` hears the answer. It stays
+/// open for as long as the user likes, and the queues must run meanwhile.
+fn pick_folder(app: &mut App, ctx: &egui::Context, what: PickFor) {
+    if app.ui_state.picking.is_some() {
+        return;
+    }
+    let (tx, answer) = std::sync::mpsc::channel();
+    let ctx = ctx.clone();
+    let ask = move || {
+        if tx.send(rfd::FileDialog::new().pick_folder()).is_ok() {
+            ctx.request_repaint();
+        }
+    };
+    // macOS shows dialogs from the main thread only.
+    if cfg!(target_os = "macos") {
+        ask();
+    } else {
+        std::thread::spawn(ask);
+    }
+    app.ui_state.picking = Some(Picking { what, answer });
+}
+
+/// Uses the folder the user picked, once the dialog closed.
+pub(crate) fn take_picked(app: &mut App, ctx: &egui::Context) {
+    use std::sync::mpsc::TryRecvError;
+    let Some(p) = &app.ui_state.picking else {
+        return;
+    };
+    let what = p.what;
+    let picked = match p.answer.try_recv() {
+        Err(TryRecvError::Empty) => return,
+        Ok(dir) => dir,
+        Err(TryRecvError::Disconnected) => None,
+    };
+    app.ui_state.picking = None;
+    let Some(dir) = picked else { return };
+    match what {
+        PickFor::NewProject => {
+            if let Some(form) = app.ui_state.new_project.as_mut() {
+                form.folder = dir.to_string_lossy().into_owned();
+            }
+        }
+        PickFor::Route(project) => {
+            let r = app.store.add_route(project, &dir.to_string_lossy());
+            if let Some(route) = app.report(r) {
+                app.look_for_past(ctx, route, &dir, crate::resume::IfNone::Nothing);
+            }
+        }
+    }
+}
+
 /// The "New project" dialog. Creating it adds the project, its folder and a
 /// first Claude session, then opens that session.
 fn new_project_field(app: &mut App, ui: &mut egui::Ui) {
@@ -357,6 +426,7 @@ fn new_project_field(app: &mut App, ui: &mut egui::Ui) {
     };
     let mut create = false;
     let mut cancel = false;
+    let mut browse = false;
     let modal = egui::Modal::new(ui.scope_id().with("new-project"))
         .frame(theme::dialog_frame())
         .show(ui.ctx(), |ui| {
@@ -377,11 +447,7 @@ fn new_project_field(app: &mut App, ui: &mut egui::Ui) {
                 if std::mem::take(&mut form.focus) {
                     path.request_focus();
                 }
-                if ui.button("Browse…").clicked()
-                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
-                {
-                    form.folder = dir.to_string_lossy().into_owned();
-                }
+                browse = ui.button("Browse…").clicked();
             });
             if !form.named {
                 form.name = folder_name(&form.folder);
@@ -419,6 +485,9 @@ fn new_project_field(app: &mut App, ui: &mut egui::Ui) {
                 cancel = ui.button("Cancel").clicked();
             });
         });
+    if browse {
+        pick_folder(app, ui.ctx(), PickFor::NewProject);
+    }
     if modal.should_close() {
         cancel = true;
     }
@@ -501,9 +570,7 @@ fn create_project(app: &mut App, ctx: &egui::Context, name: &str, dir: &std::pat
     };
     // A folder Claude already worked in offers those conversations to pick
     // from; only an untouched folder starts a fresh session right away.
-    if !app.offer_past(route, dir) {
-        app.new_claude_session(ctx, route);
-    }
+    app.look_for_past(ctx, route, dir, crate::resume::IfNone::NewSession);
 }
 
 fn project_row(app: &mut App, ui: &mut egui::Ui, projects: &[relay_store::Project], i: usize) {
@@ -539,6 +606,7 @@ fn project_row(app: &mut App, ui: &mut egui::Ui, projects: &[relay_store::Projec
                 }
                 let r = app.store.delete_project(p.id);
                 app.report(r);
+                app.forget_deleted();
                 return;
             }
             if is_armed(&app.ui_state.armed, target) {
@@ -552,20 +620,17 @@ fn project_row(app: &mut App, ui: &mut egui::Ui, projects: &[relay_store::Projec
                 if ui.button("Rename…").clicked() {
                     app.ui_state.renaming = Some((p.id, p.name.clone()));
                 }
-                if ui.button("Add folder…").clicked()
-                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
-                {
-                    let r = app.store.add_route(p.id, &dir.to_string_lossy());
-                    if let Some(route) = app.report(r) {
-                        app.offer_past(route, &dir);
-                    }
+                if ui.button("Add folder…").clicked() {
+                    pick_folder(app, ui.ctx(), PickFor::Route(p.id));
                 }
                 let mut ids: Vec<i64> = projects.iter().map(|x| x.id).collect();
+                // With a filter on, the neighbours in the full list are hidden.
+                let all = app.ui_state.filter.trim().is_empty();
                 let up = ui
-                    .add_enabled(i > 0, egui::Button::new("Move up"))
+                    .add_enabled(all && i > 0, egui::Button::new("Move up"))
                     .clicked();
                 let down = ui
-                    .add_enabled(i + 1 < ids.len(), egui::Button::new("Move down"))
+                    .add_enabled(all && i + 1 < ids.len(), egui::Button::new("Move down"))
                     .clicked();
                 if up || down {
                     let j = if up { i - 1 } else { i + 1 };
@@ -718,9 +783,13 @@ fn folder_items(app: &mut App, ui: &mut egui::Ui, r: &relay_store::Route) {
         .button("Earlier conversations…")
         .on_hover_text("Claude conversations saved for this folder, as sessions to resume")
         .clicked()
-        && !app.offer_past(r.id, std::path::Path::new(&r.path))
     {
-        app.error = Some("No other Claude conversations saved for this folder.".into());
+        app.look_for_past(
+            ui.ctx(),
+            r.id,
+            std::path::Path::new(&r.path),
+            crate::resume::IfNone::Say,
+        );
     }
 }
 
@@ -742,6 +811,7 @@ fn route_row(app: &mut App, ui: &mut egui::Ui, r: &relay_store::Route) {
                 }
                 let res = app.store.delete_route(r.id);
                 app.report(res);
+                app.forget_deleted();
                 return;
             }
             if is_armed(&app.ui_state.armed, target) {
@@ -865,11 +935,12 @@ fn session_row(app: &mut App, ui: &mut egui::Ui, s: &relay_store::Session) {
         );
         if confirm_delete(&mut child, &mut app.ui_state.armed, target) {
             app.close_session(s.id);
+            let res = app.store.delete_session(s.id);
+            app.report(res);
             if app.selected == Some(s.id) {
                 app.selected = None;
             }
-            let res = app.store.delete_session(s.id);
-            app.report(res);
+            app.forget_deleted();
         }
     }
 }

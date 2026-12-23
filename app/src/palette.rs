@@ -308,6 +308,13 @@ fn run(app: &mut App, ctx: &egui::Context, c: Command) {
                 let back = app.selected;
                 app.open_session(ctx, id);
                 app.selected = back;
+                // The session on the left is the one to come back to.
+                if let Some(back) = back {
+                    let r = app
+                        .store
+                        .set_setting(crate::LAST_SESSION, &back.to_string());
+                    app.report(r);
+                }
             }
             app.split = Some(id);
         }

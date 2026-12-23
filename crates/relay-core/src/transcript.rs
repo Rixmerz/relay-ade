@@ -38,6 +38,11 @@ pub enum TranscriptEvent {
         condition: String,
         reason: Option<String>,
     },
+    /// A command that reached Claude inside a paste, where it is plain text:
+    /// Claude reads it as a prompt and no command runs.
+    PastedCommand(String),
+    /// Claude Code took a `/goal`. Not a verdict: no turn ran on it yet.
+    GoalSet(String),
     GoalCleared,
     /// Claude Code finished compacting the conversation (`/compact` or on its
     /// own); the context the next call carries, when the transcript says.
@@ -46,8 +51,18 @@ pub enum TranscriptEvent {
     /// run without a turn, so no `TurnEnd` follows.
     CommandDone,
     Interrupted,
-    /// The turn is over and every Stop hook ran: the agent is idle.
+    /// A Stop hook answered that the work must go on (an unmet `/goal`, a
+    /// check that failed): the `TurnEnd` that follows ends nothing.
+    StopBlocked,
+    /// The Stop hooks ran. The agent is idle, unless one of them blocked.
     TurnEnd,
+    /// Claude Code logged how long the turn took: it is over for good, also
+    /// when it gave up on a Stop hook that kept blocking.
+    TurnClosed,
+    /// A background task finished and Claude starts a turn about it by itself.
+    Woken,
+    /// Claude left a command or an agent running in the background.
+    BackgroundStarted,
 }
 
 pub fn parse_line(line: &str) -> Vec<TranscriptEvent> {
@@ -63,11 +78,20 @@ pub fn parse_line(line: &str) -> Vec<TranscriptEvent> {
         Some("attachment") => {
             let a = &v["attachment"];
             if a["type"] == "goal_status" {
-                out.push(TranscriptEvent::GoalStatus {
-                    met: a["met"].as_bool().unwrap_or(false),
-                    condition: a["condition"].as_str().unwrap_or_default().to_string(),
-                    reason: a["reason"].as_str().map(str::to_string),
-                });
+                let met = a["met"].as_bool().unwrap_or(false);
+                let condition = a["condition"].as_str().unwrap_or_default().to_string();
+                // A sentinel marks a goal being set (`met: false`) or cleared
+                // (`met: true`). Only the evaluator's verdicts have a reason.
+                match (a["sentinel"].as_bool() == Some(true), met) {
+                    (true, false) => out.push(TranscriptEvent::GoalSet(condition)),
+                    // The command's own "Goal cleared" follows.
+                    (true, true) => {}
+                    (false, _) => out.push(TranscriptEvent::GoalStatus {
+                        met,
+                        condition,
+                        reason: a["reason"].as_str().map(str::to_string),
+                    }),
+                }
             }
             // A prompt typed while Claude worked and taken into the running
             // turn is recorded here, not as a user line.
@@ -75,18 +99,19 @@ pub fn parse_line(line: &str) -> Vec<TranscriptEvent> {
                 && a["commandMode"] == "prompt"
                 && let Some(p) = a["prompt"].as_str()
             {
-                out.push(TranscriptEvent::UserPrompt(without_paste_tags(p)));
+                out.push(prompt_event(p));
             }
         }
         Some("queue-operation") if v["operation"] == "enqueue" => {
             // Task notifications and agent messages queue here too, in a tag.
             let p = without_paste_tags(v["content"].as_str().unwrap_or_default());
-            if !p.is_empty() && !p.starts_with('<') {
+            if !p.is_empty() && !is_harness_text(&p) {
                 out.push(TranscriptEvent::PromptQueued(p));
             }
         }
         Some("system") => match v["subtype"].as_str() {
             Some("stop_hook_summary") => out.push(TranscriptEvent::TurnEnd),
+            Some("turn_duration") => out.push(TranscriptEvent::TurnClosed),
             Some("compact_boundary") => out.push(TranscriptEvent::Compacted(
                 v["compactMetadata"]["postTokens"].as_u64(),
             )),
@@ -109,11 +134,16 @@ pub fn parse_line(line: &str) -> Vec<TranscriptEvent> {
                             out.push(TranscriptEvent::AssistantText(t.to_string()));
                         }
                     }
-                    Some("tool_use") => out.push(TranscriptEvent::ToolStart {
-                        id: item["id"].as_str().unwrap_or_default().to_string(),
-                        name: item["name"].as_str().unwrap_or_default().to_string(),
-                        detail: tool_detail(&item["input"]),
-                    }),
+                    Some("tool_use") => {
+                        out.push(TranscriptEvent::ToolStart {
+                            id: item["id"].as_str().unwrap_or_default().to_string(),
+                            name: item["name"].as_str().unwrap_or_default().to_string(),
+                            detail: tool_detail(&item["input"]),
+                        });
+                        if item["input"]["run_in_background"].as_bool() == Some(true) {
+                            out.push(TranscriptEvent::BackgroundStarted);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -163,18 +193,20 @@ fn is_limit_message(t: &str) -> bool {
     t.contains("limit") && (t.contains("usage") || t.contains("reset") || t.contains("hit your"))
 }
 
-/// The most telling input field of a tool call, cut to one short line.
+/// The most telling input field of a tool call: a file's whole path, or the
+/// first line of anything else, cut short.
 fn tool_detail(input: &Value) -> Option<String> {
-    let raw = [
-        "file_path",
-        "notebook_path",
-        "description",
-        "pattern",
-        "url",
-        "command",
-    ]
-    .iter()
-    .find_map(|k| input[*k].as_str())?;
+    let file = ["file_path", "notebook_path"]
+        .iter()
+        .find_map(|k| input[*k].as_str())
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+    if let Some(path) = file {
+        return Some(path.to_string());
+    }
+    let raw = ["description", "pattern", "url", "command"]
+        .iter()
+        .find_map(|k| input[*k].as_str())?;
     let line = raw.lines().next().unwrap_or_default().trim();
     if line.is_empty() {
         return None;
@@ -185,33 +217,77 @@ fn tool_detail(input: &Value) -> Option<String> {
     })
 }
 
-/// Minutes from `now` (minute of the local day) until the reset time a usage
-/// limit message names, such as "resets 3pm", "resets 3:30pm" or
-/// "reset at 15:00". One minute of margin is added. `None` when the message
-/// names no time.
-pub fn minutes_until_reset(msg: &str, now: u32) -> Option<u32> {
+/// When a usage limit resets, as its message says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reset {
+    /// Month and day, which weekly limits name; `None` is the next time the
+    /// clock shows `minute`.
+    pub date: Option<(u8, u8)>,
+    /// Minute of the day.
+    pub minute: u32,
+}
+
+const MONTHS: [&str; 12] = [
+    "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+];
+
+/// The reset time in a usage limit message, such as "resets 3pm", "reset at
+/// 15:00" or "resets Oct 6, 3:30pm". `None` when it names no time.
+pub fn parse_reset(msg: &str) -> Option<Reset> {
     let lower = msg.to_ascii_lowercase();
     let after = &lower[lower.find("reset")?..];
-    let start = after.find(|c: char| c.is_ascii_digit())?;
-    let tail = &after[start..];
-    let end = tail
+    let mut words = after
+        .split(|c: char| c.is_whitespace() || ",()".contains(c))
+        .filter(|w| !w.is_empty())
+        .skip(1)
+        .peekable();
+    let mut date = None;
+    while let Some(w) = words.next() {
+        let month = w
+            .get(..3)
+            .and_then(|m| MONTHS.iter().position(|n| *n == m))
+            .filter(|_| w.chars().all(|c| c.is_ascii_alphabetic()));
+        if let Some(month) = month {
+            let day = words
+                .next()?
+                .trim_end_matches(|c: char| !c.is_ascii_digit())
+                .parse()
+                .ok()?;
+            date = Some((u8::try_from(month + 1).ok()?, day));
+        } else if w.starts_with(|c: char| c.is_ascii_digit()) {
+            // "3 pm" and "3pm" are both written.
+            let half = words.peek().copied().unwrap_or_default();
+            return Some(Reset {
+                date,
+                minute: minute_of(w, half)?,
+            });
+        }
+    }
+    None
+}
+
+/// The minute of the day of "3pm", "3:30pm", "15:00", or "3" before "pm".
+fn minute_of(clock: &str, next: &str) -> Option<u32> {
+    let end = clock
         .find(|c: char| !(c.is_ascii_digit() || c == ':'))
-        .unwrap_or(tail.len());
-    let (clock, rest) = tail.split_at(end);
-    let mut parts = clock.split(':');
+        .unwrap_or(clock.len());
+    let (time, half) = clock.split_at(end);
+    let half = if half.is_empty() { next } else { half };
+    let mut parts = time.split(':');
     let mut hour: u32 = parts.next()?.parse().ok()?;
     let minute: u32 = parts.next().map_or(Some(0), |m| m.parse().ok())?;
-    let rest = rest.trim_start();
-    if rest.starts_with("pm") && hour < 12 {
+    if half.starts_with("pm") && hour < 12 {
         hour += 12;
-    } else if rest.starts_with("am") && hour == 12 {
+    } else if half.starts_with("am") && hour == 12 {
         hour = 0;
     }
-    if hour > 23 || minute > 59 {
-        return None;
-    }
-    let target = hour * 60 + minute;
-    Some((target + 1440 - now % 1440) % 1440 + 1)
+    (hour <= 23 && minute <= 59).then_some(hour * 60 + minute)
+}
+
+/// Minutes from `now` (minute of the local day) until the clock shows
+/// `minute` again, plus one of margin.
+pub fn minutes_until(minute: u32, now: u32) -> u32 {
+    (minute + 1440 - now % 1440) % 1440 + 1
 }
 
 /// The prompt as it was sent: Claude Code wraps a long paste in
@@ -229,7 +305,17 @@ pub fn without_paste_tags(prompt: &str) -> String {
     kept.join("\n").trim().to_string()
 }
 
+fn prompt_event(raw: &str) -> TranscriptEvent {
+    let text = without_paste_tags(raw);
+    if raw.trim_start().starts_with("<pasted_content id=") && text.starts_with('/') {
+        TranscriptEvent::PastedCommand(text)
+    } else {
+        TranscriptEvent::UserPrompt(text)
+    }
+}
+
 fn parse_user_string(s: &str, out: &mut Vec<TranscriptEvent>) {
+    let raw = s;
     let s = without_paste_tags(s);
     let s = s.as_str();
     if s.starts_with("[Request interrupted by user") {
@@ -255,14 +341,27 @@ fn parse_user_string(s: &str, out: &mut Vec<TranscriptEvent>) {
             format!("{name} {args}")
         };
         out.push(TranscriptEvent::UserPrompt(p));
-    } else if s.starts_with('<')
-        || s.starts_with("Stop hook feedback:")
-        || s.starts_with("A session-scoped Stop hook")
-    {
+    } else if s.starts_with("Stop hook feedback:") {
+        out.push(TranscriptEvent::StopBlocked);
+    } else if s.starts_with("<task-notification>") {
+        out.push(TranscriptEvent::Woken);
+    } else if is_harness_text(s) || s.starts_with("A session-scoped Stop hook") {
         // Task notifications, hook feedback and other harness-injected text.
     } else {
-        out.push(TranscriptEvent::UserPrompt(s.to_string()));
+        out.push(prompt_event(raw));
     }
+}
+
+/// Text Claude Code or a plugin put in the conversation, inside a tag such as
+/// `<system-reminder>`. A prompt may well start with `<div>` or `<3`.
+fn is_harness_text(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix('<') else {
+        return false;
+    };
+    let name = rest
+        .find(|c: char| !(c.is_ascii_lowercase() || c == '-'))
+        .map_or(rest, |end| &rest[..end]);
+    name.contains('-') && rest[name.len()..].starts_with(['>', ' '])
 }
 
 fn between<'a>(s: &'a str, a: &str, b: &str) -> Option<&'a str> {
@@ -348,28 +447,60 @@ mod tests {
     #[test]
     fn reset_time_in_limit_messages() {
         let at = |h: u32, m: u32| h * 60 + m;
+        let clock = |minute| Some(Reset { date: None, minute });
+        let cases = [
+            ("You've hit your limit · resets 3pm", clock(at(15, 0))),
+            ("resets 3:30pm (America/Santiago)", clock(at(15, 30))),
+            ("limit reached, reset at 15:00", clock(at(15, 0))),
+            ("resets 3 pm", clock(at(15, 0))),
+            ("resets 12am", clock(0)),
+            ("usage limit reached", None),
+            ("resets 99pm", None),
+        ];
+        for (msg, want) in cases {
+            assert_eq!(parse_reset(msg), want, "{msg}");
+        }
+        // Weekly limits name the day; "Oct 6" is not six o'clock.
+        for msg in ["resets Oct 6, 3pm (UTC)", "resets October 6 at 15:00"] {
+            let want = Reset {
+                date: Some((10, 6)),
+                minute: at(15, 0),
+            };
+            assert_eq!(parse_reset(msg), Some(want), "{msg}");
+        }
+        assert_eq!(minutes_until(at(15, 0), at(14, 0)), 61);
+        assert_eq!(minutes_until(at(15, 0), at(16, 0)), 23 * 60 + 1);
+        assert_eq!(minutes_until(0, at(23, 0)), 61);
+    }
+
+    #[test]
+    fn a_command_inside_a_paste_is_not_a_command() {
+        let text = "\n<pasted_content id=\"1\">\n/goal long\n</pasted_content id=\"1\">\n";
+        let line = serde_json::json!({"type":"user","message":{"content":text}}).to_string();
         assert_eq!(
-            minutes_until_reset("You've hit your limit · resets 3pm", at(14, 0)),
-            Some(61)
+            parse_line(&line),
+            [TranscriptEvent::PastedCommand("/goal long".into())]
         );
-        assert_eq!(
-            minutes_until_reset("resets 3:30pm (America/Santiago)", at(15, 0)),
-            Some(31)
-        );
-        assert_eq!(
-            minutes_until_reset("limit reached, reset at 15:00", at(16, 0)),
-            Some(23 * 60 + 1)
-        );
-        assert_eq!(minutes_until_reset("resets 12am", at(23, 0)), Some(61));
-        assert_eq!(minutes_until_reset("usage limit reached", at(1, 0)), None);
-        assert_eq!(minutes_until_reset("resets 99pm", at(1, 0)), None);
+    }
+
+    #[test]
+    fn a_prompt_may_start_with_a_tag_of_its_own() {
+        let ask = |t: &str| {
+            parse_line(&serde_json::json!({"type":"user","message":{"content":t}}).to_string())
+        };
+        for t in ["<div> does not close", "<3 this, ship it", "<"] {
+            assert_eq!(ask(t), [TranscriptEvent::UserPrompt(t.into())]);
+        }
+        for t in ["<system-reminder>x", "<agent-message from=\"a\">x"] {
+            assert!(ask(t).is_empty(), "{t}");
+        }
     }
 
     #[test]
     fn ignores_harness_text_and_garbage() {
         assert!(parse_line("not json").is_empty());
         let f = r#"{"type":"user","message":{"content":"Stop hook feedback: [x]: no"}}"#;
-        assert!(parse_line(f).is_empty());
+        assert_eq!(parse_line(f), [TranscriptEvent::StopBlocked], "no prompt");
         let side = r#"{"type":"assistant","isSidechain":true,"message":{"content":[{"type":"text","text":"x"}]}}"#;
         assert!(parse_line(side).is_empty());
     }
