@@ -6,17 +6,17 @@
 //! gets no built-in tool, hook, plugin or `CLAUDE.md`: only the tools of
 //! [`crate::chat_tools`], which read the sessions and ask them questions.
 
-use crate::theme::{self, BATON_TEXT, LINE, MUTED, RAISED, SELECTED, TEXT, TEXT_2};
-use crate::{session, App, SessionState};
+use crate::theme::{self, BATON_TEXT, MUTED, RAISED, SELECTED, TEXT, TEXT_2};
+use crate::{App, SessionState, session};
 use eframe::egui::{self, RichText};
 use relay_core::ask::{Answer, Asks};
 use relay_core::engine::{Action, GoalStatus};
 use relay_core::history::clip;
-use relay_core::stream::{parse_stream, StreamEvent};
-use serde_json::{json, Value};
+use relay_core::stream::{StreamEvent, parse_stream};
+use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 
 const CONVERSATION: &str = "chat_conversation";

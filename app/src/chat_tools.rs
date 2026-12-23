@@ -5,7 +5,7 @@
 
 use crate::{control, session};
 use relay_core::history;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
