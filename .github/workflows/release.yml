@@ -26,7 +26,8 @@ jobs:
         run: cargo build --release --locked -p relay
       - name: Package
         run: |
-          dir=relay-${GITHUB_REF_NAME}-x86_64-linux
+          # Run by hand it gets a branch, whose name can hold slashes.
+          dir=relay-${GITHUB_REF_NAME//\//-}-x86_64-linux
           mkdir "$dir"
           cp target/release/relay packaging/relay.desktop packaging/relay-ade.svg LICENSE README.md "$dir"/
           tar czf "$dir.tar.gz" "$dir"
@@ -74,7 +75,8 @@ jobs:
           iconutil -c icns "$set" -o relay.icns
       - name: App and disk image
         run: |
-          version=${GITHUB_REF_NAME#v}
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          case $GITHUB_REF in refs/tags/*) version=${GITHUB_REF_NAME#v} ;; esac
           app=Relay.app
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
           cp target/release/relay "$app/Contents/MacOS/relay"
@@ -85,7 +87,7 @@ jobs:
           mkdir dmg
           cp -R "$app" dmg/
           ln -s /Applications dmg/Applications
-          hdiutil create -volname Relay -srcfolder dmg -ov -format UDZO "relay-${GITHUB_REF_NAME}-arm64-macos.dmg"
+          hdiutil create -volname Relay -srcfolder dmg -ov -format UDZO "relay-${GITHUB_REF_NAME//\//-}-arm64-macos.dmg"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: macos

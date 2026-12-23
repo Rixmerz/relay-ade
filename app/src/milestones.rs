@@ -13,15 +13,17 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText};
 use relay_core::engine::{Goal, GoalStatus};
-use relay_core::milestones::{self as ms, Kind, Outcome, State};
+use relay_core::milestones::{self as ms, Gate, Kind, Outcome, State};
 use relay_store::Milestone;
 
 use crate::session::{Incoming, SessionEvent};
 use crate::theme::{self, BATON, BRICK, DONE, LINE, LINE_FIELD, MUTED, RAISED, TEXT, TEXT_2};
-use crate::{App, notify};
+use crate::{App, notify, rewind, session};
 
 /// Past this a gate counts as not checked, and the milestone moves on.
 const GATE_TIMEOUT: Duration = Duration::from_secs(600);
+/// How often a check that waits for a quiet folder looks again.
+const SETTLE_EVERY: Duration = Duration::from_secs(2);
 const HK_VERIFY: &str = "hk verify";
 
 #[derive(Default)]
@@ -94,14 +96,19 @@ fn target_session(app: &App, project: i64) -> Option<i64> {
         .map(|s| s.id)
 }
 
-/// The command a milestone's gate runs, and whether it is `hk verify`.
-pub fn gate_command(m: &Milestone, dir: &Path) -> (String, bool) {
+/// The command a milestone's gate runs, and what kind of check it is.
+pub fn gate_command(m: &Milestone, dir: &Path) -> (String, Gate) {
     if let Some(g) = m.gate.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
-        return (g.to_string(), g == HK_VERIFY);
+        let gate = if g == HK_VERIFY {
+            Gate::HkVerify
+        } else {
+            Gate::Own
+        };
+        return (g.to_string(), gate);
     }
     match ms::default_check(ms::detect(dir), dir) {
-        Some(c) => (c, false),
-        None => (HK_VERIFY.to_string(), true),
+        Some(c) => (c.cmd, if c.tests { Gate::Tests } else { Gate::Build }),
+        None => (HK_VERIFY.to_string(), Gate::HkVerify),
     }
 }
 
@@ -173,7 +180,12 @@ impl App {
             return;
         };
         let dir = PathBuf::from(dir);
-        let (cmd, via_hk_verify) = gate_command(&m, &dir);
+        let (cmd, gate) = gate_command(&m, &dir);
+        // Legs commit their work: without the commit the first one started
+        // from, `hk verify` would only see the last.
+        let base = (gate == Gate::HkVerify)
+            .then(|| self.milestone_base(m.id))
+            .flatten();
         let r = self
             .store
             .set_milestone_state(m.id, State::Checking, m.fixes, Some(&cmd));
@@ -181,13 +193,16 @@ impl App {
         let tx = self.tx.clone();
         let ctx = self.egui_ctx.clone();
         std::thread::spawn(move || {
-            let (code, output) = run_gate(&cmd, via_hk_verify, &dir, GATE_TIMEOUT);
+            let before = rewind::tree(&dir);
+            let (code, output) = run_gate(&cmd, gate, base.as_deref(), &dir, GATE_TIMEOUT);
+            let moved = before.is_some() && before != rewind::tree(&dir);
             let _ = tx.send(SessionEvent {
                 session_id,
                 event: Incoming::Gate {
                     milestone,
                     code,
-                    via_hk_verify,
+                    gate,
+                    moved,
                     check: cmd,
                     output,
                 },
@@ -196,6 +211,35 @@ impl App {
                 ctx.request_repaint();
             }
         });
+    }
+
+    /// The commit the milestone's earliest leg started from, if recorded.
+    fn milestone_base(&self, milestone: i64) -> Option<String> {
+        let legs = self.store.milestone_legs(milestone).ok()?;
+        let first = legs
+            .iter()
+            .filter(|l| l.goal.started_at.is_some())
+            .min_by_key(|l| l.goal.started_at)?;
+        let key = rewind::key(first.session_id, first.goal.id);
+        let text = self.store.setting(&key).ok().flatten()?;
+        Some(rewind::Start::parse(&text)?.head().to_string())
+    }
+
+    /// Runs the checks that failed on files another leg was changing, once
+    /// nobody works in their folder.
+    pub(crate) fn settled_gates(&mut self) {
+        // This runs every frame, and asks git.
+        if self.unsettled.is_empty() || self.settle_asked.elapsed() < SETTLE_EVERY {
+            return;
+        }
+        self.settle_asked = Instant::now();
+        for (milestone, session) in std::mem::take(&mut self.unsettled) {
+            let dir = self.store.session_place(session).ok().flatten();
+            match dir.and_then(|(_, d)| self.working_in(&d)) {
+                Some(_) => self.unsettled.push((milestone, session)),
+                None => self.start_gate(milestone, session),
+            }
+        }
     }
 
     /// A gate answered: record it, and queue a fix leg when it failed.
@@ -211,7 +255,21 @@ impl App {
             self.start_gate(m.id, session_id);
             return;
         }
-        let out = ms::outcome(gate.code, gate.via_hk_verify, &gate.output);
+        let out = ms::outcome(gate.code, gate.gate, &gate.output);
+        // The queue went on during the check: what failed may be the next
+        // leg's half-written code, and a fix leg would chase it.
+        if gate.moved && matches!(out, Outcome::Failed(_)) {
+            let place = self.store.session_place(session_id).ok().flatten();
+            if place.is_some_and(|(_, d)| self.working_in(&d).is_some()) {
+                let note = "Failed while another leg was changing files; it runs again once the folder is quiet.";
+                let r = self
+                    .store
+                    .set_milestone_state(m.id, State::Open, m.fixes, Some(note));
+                self.report(r);
+                self.unsettled.push((m.id, session_id));
+                return;
+            }
+        }
         let (state, fixes, leg) = ms::after_gate(m.fixes, &out, &m.name, &gate.check);
         let fixes = if state == State::Passed { 0 } else { fixes };
         let note = match &out {
@@ -250,17 +308,29 @@ impl App {
 pub struct GateResult {
     pub milestone: i64,
     pub code: Option<i32>,
-    pub via_hk_verify: bool,
+    pub gate: Gate,
+    /// The files changed while the check ran.
+    pub moved: bool,
     pub check: String,
     pub output: String,
 }
 
 /// `hk run` compacts the output and keeps the full log; without hk the
 /// command runs as is. `None` means it never started or timed out.
-fn run_gate(cmd: &str, via_hk_verify: bool, dir: &Path, limit: Duration) -> (Option<i32>, String) {
-    let c = if via_hk_verify {
+fn run_gate(
+    cmd: &str,
+    gate: Gate,
+    base: Option<&str>,
+    dir: &Path,
+    limit: Duration,
+) -> (Option<i32>, String) {
+    let c = if gate == Gate::HkVerify {
         let mut c = Command::new("hk");
+        // The folder first: an older hk ignores the rest.
         c.arg("verify").arg(dir);
+        if let Some(base) = base {
+            c.args(["--base", base]);
+        }
         c
     } else if which("hk") {
         let mut c = Command::new("hk");
@@ -462,14 +532,16 @@ fn paint_marker(painter: &egui::Painter, c: egui::Pos2, s: State) {
     ));
 }
 
-/// Rule files present on this machine, with whether they are installed.
-fn rules(kind: Kind) -> Vec<(String, bool)> {
-    let root = dirs::home_dir().map(|h| h.join(".claude/rules/good-practices"));
+/// The rule files for this kind, with whether they are installed for the
+/// user or in the project.
+fn rules(kind: Kind, dir: &Path) -> Vec<(String, bool)> {
+    let roots = [session::claude_dir(), Some(dir.join(".claude"))];
+    let roots = roots.map(|r| r.map(|r| r.join("rules/good-practices")));
     kind.rules()
         .iter()
         .chain(ms::ALWAYS_RULES.iter())
         .map(|f| {
-            let there = root.as_ref().is_some_and(|r| r.join(f).is_file());
+            let there = roots.iter().flatten().any(|r| r.join(f).is_file());
             (f.to_string(), there)
         })
         .collect()
@@ -509,7 +581,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             .color(TEXT_2()),
         );
         ui.add_space(4.0);
-        rules_line(ui, kind);
+        rules_line(ui, kind, &dir);
         if let Some(org) = org_standards(&mut app.milestones_view, &dir) {
             org_line(ui, &org);
         }
@@ -608,16 +680,16 @@ fn header(app: &mut App, ui: &mut egui::Ui, title: &str, kind: Option<Kind>) {
     ui.add_space(6.0);
 }
 
-fn rules_line(ui: &mut egui::Ui, kind: Kind) {
+fn rules_line(ui: &mut egui::Ui, kind: Kind, dir: &Path) {
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Good practices:").small().color(TEXT_2()));
-        for (f, there) in rules(kind) {
+        for (f, there) in rules(kind, dir) {
             let t = RichText::new(&f).small().monospace();
             if there {
                 ui.label(t.color(TEXT()));
             } else {
                 ui.label(t.color(MUTED()).strikethrough())
-                    .on_hover_text("Not installed in ~/.claude/rules/good-practices");
+                    .on_hover_text("Not installed, neither for you nor in this project");
             }
         }
     });
@@ -879,7 +951,13 @@ mod tests {
     #[test]
     fn a_timeout_kills_the_whole_check() {
         let start = Instant::now();
-        let (code, out) = run_gate("sleep 30", false, Path::new("/tmp"), Duration::from_secs(1));
+        let (code, out) = run_gate(
+            "sleep 30",
+            Gate::Own,
+            None,
+            Path::new("/tmp"),
+            Duration::from_secs(1),
+        );
         assert_eq!(code, None);
         assert!(out.contains("timed out"), "{out}");
         assert!(

@@ -18,6 +18,11 @@ pub enum Kind {
     Deno,
     Python,
     Go,
+    Java,
+    Dotnet,
+    Php,
+    Ruby,
+    Swift,
     Docs,
     Other,
 }
@@ -31,6 +36,11 @@ impl Kind {
             Kind::Deno => "Deno project",
             Kind::Python => "Python project",
             Kind::Go => "Go project",
+            Kind::Java => "Java or Kotlin project",
+            Kind::Dotnet => ".NET project",
+            Kind::Php => "PHP project",
+            Kind::Ruby => "Ruby project",
+            Kind::Swift => "Swift package",
             Kind::Docs => "Document",
             Kind::Other => "Project",
         }
@@ -49,22 +59,35 @@ impl Kind {
                 "Deploy",
             ],
             Kind::Python => &["API", "Tests", "Packaging"],
-            Kind::Go => &["Core", "Tests", "Release"],
+            Kind::Go | Kind::Java | Kind::Dotnet | Kind::Php | Kind::Ruby | Kind::Swift => {
+                &["Core", "Tests", "Release"]
+            }
             Kind::Docs => &["Outline", "Draft", "Review", "Export"],
             Kind::Other => &["Plan", "Build", "Ship"],
         }
     }
 
     /// The good-practices rule files Claude loads for this kind, besides the
-    /// ones that always load.
+    /// ones that always load. Its `tests/run.sh` keeps these names.
     pub fn rules(self) -> &'static [&'static str] {
         match self {
-            Kind::Rust => &["rust.md"],
+            Kind::Rust => &["general.md", "rust.md"],
             Kind::Shopify => &["html.md", "css.md"],
-            Kind::Web => &["typescript.md", "typescript-tests.md", "react.md", "css.md"],
-            Kind::Deno => &["deno.md", "typescript.md"],
-            Kind::Python => &["python.md", "python-tests.md"],
-            Kind::Go => &["go.md"],
+            Kind::Web => &[
+                "general.md",
+                "typescript.md",
+                "typescript-tests.md",
+                "react.md",
+                "css.md",
+            ],
+            Kind::Deno => &["general.md", "deno.md", "typescript.md"],
+            Kind::Python => &["general.md", "python.md", "python-tests.md"],
+            Kind::Go => &["general.md", "go.md"],
+            Kind::Java => &["general.md", "java.md", "java-tests.md", "kotlin.md"],
+            Kind::Dotnet => &["general.md", "csharp.md", "csharp-tests.md"],
+            Kind::Php => &["general.md", "php.md"],
+            Kind::Ruby => &["general.md", "ruby.md"],
+            Kind::Swift => &["general.md", "swift.md"],
             Kind::Docs | Kind::Other => &[],
         }
     }
@@ -83,8 +106,8 @@ pub const MIGRATION: [&str; 8] = [
     "Local deploy",
 ];
 
-/// Rule files that load in every project.
-pub const ALWAYS_RULES: [&str; 4] = ["general.md", "repo.md", "secrets.md", "workflow.md"];
+/// Rule files that load in every project: the ones without `paths:`.
+pub const ALWAYS_RULES: [&str; 4] = ["00-how-to.md", "repo.md", "secrets.md", "workflow.md"];
 
 /// Reads the folder's marker files. Shopify comes before Web because themes
 /// often carry a package.json for their tooling.
@@ -102,14 +125,25 @@ pub fn detect(dir: &Path) -> Kind {
         Kind::Python
     } else if has("go.mod") {
         Kind::Go
-    } else if has_docs(dir) {
+    } else if has("pom.xml") || has("build.gradle") || has("build.gradle.kts") {
+        Kind::Java
+    } else if has_file(dir, &["sln", "slnx", "csproj", "fsproj", "vbproj"]) {
+        Kind::Dotnet
+    } else if has("composer.json") {
+        Kind::Php
+    } else if has("Gemfile") {
+        Kind::Ruby
+    } else if has("Package.swift") {
+        Kind::Swift
+    } else if has_file(dir, &["docx", "tex", "odt"]) {
         Kind::Docs
     } else {
         Kind::Other
     }
 }
 
-fn has_docs(dir: &Path) -> bool {
+/// Whether a file right in `dir` has one of these extensions.
+fn has_file(dir: &Path, extensions: &[&str]) -> bool {
     std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -117,7 +151,7 @@ fn has_docs(dir: &Path) -> bool {
         .any(|e| {
             let p = e.path();
             p.extension()
-                .is_some_and(|x| x == "docx" || x == "tex" || x == "odt")
+                .is_some_and(|x| extensions.iter().any(|e| x == *e))
         })
 }
 
@@ -183,33 +217,88 @@ pub fn find_org_standards(project: &Path, home: Option<&Path>) -> Option<OrgStan
     None
 }
 
+/// The usual check of a project, and whether it runs tests or only builds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Check {
+    pub cmd: String,
+    pub tests: bool,
+}
+
 /// The command that checks the whole project, or `None` when there is no
 /// usual one and the gate falls back to `hk verify`.
-pub fn default_check(kind: Kind, dir: &Path) -> Option<String> {
+pub fn default_check(kind: Kind, dir: &Path) -> Option<Check> {
+    let has = |f: &str| dir.join(f).exists();
+    let wrapper = |script: &str, tool: &str| {
+        if has(script) {
+            format!("./{script}")
+        } else {
+            tool.to_string()
+        }
+    };
     let cmd = match kind {
-        Kind::Rust => "cargo test --workspace",
-        Kind::Deno => "deno test -A",
-        Kind::Python => "pytest -q",
-        Kind::Go => "go test ./...",
-        Kind::Web => {
-            let pkg = std::fs::read_to_string(dir.join("package.json")).unwrap_or_default();
-            let scripts: serde_json::Value = serde_json::from_str(&pkg).unwrap_or_default();
-            let has = |s: &str| scripts["scripts"][s].is_string();
-            // What `npm init` writes; it always fails.
-            let placeholder = scripts["scripts"]["test"]
-                .as_str()
-                .is_some_and(|t| t.contains("no test specified"));
-            if has("test") && !placeholder {
-                "npm test"
-            } else if has("build") {
-                "npm run build"
+        Kind::Rust => "cargo test --workspace".into(),
+        Kind::Deno => "deno test -A".into(),
+        Kind::Go => "go test ./...".into(),
+        Kind::Dotnet => "dotnet test".into(),
+        Kind::Swift => "swift test".into(),
+        Kind::Python if has("uv.lock") => "uv run pytest -q".into(),
+        Kind::Python if has("poetry.lock") => "poetry run pytest -q".into(),
+        Kind::Python => "pytest -q".into(),
+        Kind::Java if has("pom.xml") => wrapper("mvnw", "mvn") + " -q test",
+        Kind::Java => wrapper("gradlew", "gradle") + " test",
+        Kind::Ruby if has("spec") => "bundle exec rspec".into(),
+        Kind::Ruby if has("bin/rails") => "bin/rails test".into(),
+        Kind::Ruby if has("Rakefile") => "bundle exec rake test".into(),
+        Kind::Php => {
+            let composer = json_file(&dir.join("composer.json"));
+            if !composer["scripts"]["test"].is_null() {
+                "composer test".into()
             } else {
-                return None;
+                let tool = ["vendor/bin/pest", "vendor/bin/phpunit"]
+                    .into_iter()
+                    .find(|t| has(t))?;
+                tool.to_string()
             }
         }
-        Kind::Shopify | Kind::Docs | Kind::Other => return None,
+        Kind::Web => return web_check(dir),
+        Kind::Ruby | Kind::Shopify | Kind::Docs | Kind::Other => return None,
     };
-    Some(cmd.to_string())
+    Some(Check { cmd, tests: true })
+}
+
+fn json_file(path: &Path) -> serde_json::Value {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+/// The `test` script, else `build`, with the project's own package manager.
+fn web_check(dir: &Path) -> Option<Check> {
+    let package = json_file(&dir.join("package.json"));
+    let script = |s: &str| package["scripts"][s].as_str();
+    // What `npm init` writes; it always fails.
+    let test = script("test").filter(|t| !t.contains("no test specified"));
+    let name = if test.is_some() {
+        "test"
+    } else {
+        script("build")?;
+        "build"
+    };
+    let has = |f: &str| dir.join(f).exists();
+    let named = package["packageManager"]
+        .as_str()
+        .and_then(|p| p.split('@').next());
+    let manager = match named {
+        Some(m @ ("npm" | "pnpm" | "yarn" | "bun")) => m,
+        _ if has("pnpm-lock.yaml") => "pnpm",
+        _ if has("yarn.lock") => "yarn",
+        _ if has("bun.lock") || has("bun.lockb") => "bun",
+        _ => "npm",
+    };
+    Some(Check {
+        // `run` always: `bun test` is Bun's own test runner, not the script.
+        cmd: format!("{manager} run {name}"),
+        tests: test.is_some(),
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -258,12 +347,45 @@ pub enum Outcome {
     Unverified(String),
 }
 
-/// `hk verify` uses 0 passed, 1 failed, 2 not checked; any other command is
-/// pass or fail, and `None` (it never started or timed out) is not checked.
-pub fn outcome(code: Option<i32>, via_hk_verify: bool, output: &str) -> Outcome {
+/// What an `hk` older than its exit code 2 for "nothing tested this" printed
+/// while exiting 0.
+const HK_CHECKED_NOTHING: [&str; 4] = [
+    "No changed files to check",
+    "No command checks",
+    "no test covers",
+    "tests skipped",
+];
+
+/// What a gate runs, for reading its exit code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gate {
+    /// The command the user gave the milestone: its exit code is the answer.
+    Own,
+    /// The project's usual tests.
+    Tests,
+    /// The project's build: it has no tests.
+    Build,
+    HkVerify,
+}
+
+/// `hk verify` uses 0 passed, 1 failed, 2 not checked, and pytest 5 for no
+/// tests; any other command is pass or fail, and `None` (it never started or
+/// timed out) is not checked. A milestone passes only on something that
+/// tested it: a build that works is said, not taken for a pass.
+pub fn outcome(code: Option<i32>, gate: Gate, output: &str) -> Outcome {
+    // A newer hk starts by saying what it checks, and its exit code holds.
+    let old_hk = !output.lines().any(|l| l.starts_with("Checking "));
+    let nothing = || old_hk && HK_CHECKED_NOTHING.iter().any(|t| output.contains(t));
     match code {
+        Some(0) if gate == Gate::Build => {
+            Outcome::Unverified("It builds, but the project has no tests to run.".into())
+        }
+        Some(0) if gate == Gate::HkVerify && nothing() => Outcome::Unverified(tail(output, 3)),
         Some(0) => Outcome::Passed,
-        Some(2) if via_hk_verify => Outcome::Unverified(tail(output, 3)),
+        Some(2) if gate == Gate::HkVerify => Outcome::Unverified(tail(output, 3)),
+        Some(5) if gate == Gate::Tests && output.contains("no tests ran") => {
+            Outcome::Unverified(tail(output, 3))
+        }
         Some(_) => Outcome::Failed(tail(output, 12)),
         None => Outcome::Unverified(tail(output, 3)),
     }
@@ -343,42 +465,81 @@ mod tests {
         assert_eq!(detect(&dir_with(&["notes.txt"])), Kind::Other);
     }
 
+    fn cmd(kind: Kind, dir: &Path) -> Option<(String, bool)> {
+        default_check(kind, dir).map(|c| (c.cmd, c.tests))
+    }
+
     #[test]
     fn web_check_comes_from_package_scripts() {
         let d = dir_with(&["package.json"]);
-        assert_eq!(default_check(Kind::Web, &d), None);
-        std::fs::write(
-            d.join("package.json"),
-            r#"{"scripts":{"build":"vite build"}}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            default_check(Kind::Web, &d).as_deref(),
-            Some("npm run build")
-        );
-        std::fs::write(
-            d.join("package.json"),
-            r#"{"scripts":{"build":"x","test":"vitest"}}"#,
-        )
-        .unwrap();
-        assert_eq!(default_check(Kind::Web, &d).as_deref(), Some("npm test"));
-        let init = r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#;
-        std::fs::write(d.join("package.json"), init).unwrap();
-        assert_eq!(default_check(Kind::Web, &d), None, "npm init's placeholder");
+        assert_eq!(cmd(Kind::Web, &d), None);
+        let package = |t: &str| std::fs::write(d.join("package.json"), t).unwrap();
+        package(r#"{"scripts":{"build":"vite build"}}"#);
+        assert_eq!(cmd(Kind::Web, &d), Some(("npm run build".into(), false)));
+        package(r#"{"scripts":{"build":"x","test":"vitest"}}"#);
+        assert_eq!(cmd(Kind::Web, &d), Some(("npm run test".into(), true)));
+        std::fs::write(d.join("pnpm-lock.yaml"), "").unwrap();
+        assert_eq!(cmd(Kind::Web, &d), Some(("pnpm run test".into(), true)));
+        package(r#"{"packageManager":"yarn@4.1.0","scripts":{"test":"vitest"}}"#);
+        assert_eq!(cmd(Kind::Web, &d), Some(("yarn run test".into(), true)));
+        package(r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#);
+        assert_eq!(cmd(Kind::Web, &d), None, "npm init's placeholder");
+    }
+
+    #[test]
+    fn checks_use_the_projects_own_runner() {
+        for (files, kind, want) in [
+            (
+                &["pyproject.toml", "uv.lock"][..],
+                Kind::Python,
+                "uv run pytest -q",
+            ),
+            (&["setup.py"], Kind::Python, "pytest -q"),
+            (&["pom.xml", "mvnw"], Kind::Java, "./mvnw -q test"),
+            (&["build.gradle.kts"], Kind::Java, "gradle test"),
+            (&["App.sln"], Kind::Dotnet, "dotnet test"),
+            (
+                &["composer.json", "vendor/bin/phpunit"],
+                Kind::Php,
+                "vendor/bin/phpunit",
+            ),
+            (
+                &["Gemfile", "spec/a_spec.rb"],
+                Kind::Ruby,
+                "bundle exec rspec",
+            ),
+            (&["Package.swift"], Kind::Swift, "swift test"),
+        ] {
+            let d = dir_with(files);
+            assert_eq!(detect(&d), kind, "{files:?}");
+            assert_eq!(cmd(kind, &d), Some((want.into(), true)), "{files:?}");
+        }
+        // Nothing to run: `hk verify` answers, and says when it cannot.
+        assert_eq!(cmd(Kind::Php, &dir_with(&["composer.json"])), None);
     }
 
     #[test]
     fn exit_codes_map_to_outcomes() {
-        assert_eq!(outcome(Some(0), true, ""), Outcome::Passed);
+        let unverified = |c, g, t| matches!(outcome(c, g, t), Outcome::Unverified(_));
+        assert_eq!(outcome(Some(0), Gate::HkVerify, "ok"), Outcome::Passed);
+        assert_eq!(outcome(Some(0), Gate::Own, ""), Outcome::Passed);
+        assert!(unverified(Some(2), Gate::HkVerify, "x"));
         assert!(matches!(
-            outcome(Some(2), true, "x"),
-            Outcome::Unverified(_)
+            outcome(Some(2), Gate::Own, "x"),
+            Outcome::Failed(_)
         ));
-        assert!(matches!(outcome(Some(2), false, "x"), Outcome::Failed(_)));
-        assert!(matches!(
-            outcome(None, false, "timeout"),
-            Outcome::Unverified(_)
-        ));
+        assert!(unverified(None, Gate::Own, "timeout"));
+        // Nothing tested the work: not a pass.
+        for t in [
+            "No changed files to check.",
+            "hk verify: no test covers a.php; only checked that they compile",
+        ] {
+            assert!(unverified(Some(0), Gate::HkVerify, t), "{t}");
+        }
+        let new = "Checking the last commit (2 file(s)).\nhk verify: no test covers b.py";
+        assert_eq!(outcome(Some(0), Gate::HkVerify, new), Outcome::Passed);
+        assert!(unverified(Some(0), Gate::Build, ""));
+        assert!(unverified(Some(5), Gate::Tests, "no tests ran in 0.01s"));
     }
 
     #[test]
