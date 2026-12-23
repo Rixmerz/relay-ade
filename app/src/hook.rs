@@ -50,16 +50,15 @@ pub const INBOX_ENV: &str = "RELAY_INBOX";
 /// machine whose global settings already run the hook, which would otherwise
 /// fire twice and stack every prompt twice.
 pub fn bundled_plugin(hooks: bool) -> std::io::Result<std::path::PathBuf> {
-    let base = dirs::data_dir().unwrap_or_else(std::env::temp_dir);
-    bundled_plugin_in(&base, hooks)
+    bundled_plugin_in(&crate::data_base(), hooks)
 }
 
 fn bundled_plugin_in(base: &std::path::Path, hooks: bool) -> std::io::Result<std::path::PathBuf> {
     // The folder stays named `relay`: Claude Code names the plugin after it.
     let root = base.join(if hooks {
-        "relay/plugin/relay"
+        "plugin/relay"
     } else {
-        "relay/plugin-no-hook/relay"
+        "plugin-no-hook/relay"
     });
     let files: [(&str, &str); 4] = [
         (
@@ -87,7 +86,14 @@ fn bundled_plugin_in(base: &std::path::Path, hooks: bool) -> std::io::Result<std
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(path, body)?;
+        // Running sessions read these files: replace them whole, and only
+        // when they changed.
+        if std::fs::read_to_string(&path).is_ok_and(|old| old == body) {
+            continue;
+        }
+        let staged = path.with_extension("new");
+        std::fs::write(&staged, body)?;
+        std::fs::rename(&staged, &path)?;
     }
     Ok(root)
 }

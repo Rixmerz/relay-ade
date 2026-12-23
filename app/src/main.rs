@@ -236,26 +236,37 @@ fn font_key(session_id: i64) -> String {
 /// Overrides where Relay keeps its database, for an isolated test instance.
 const DATA_DIR_ENV: &str = "RELAY_DATA_DIR";
 
-fn db_path() -> PathBuf {
-    // A test instance gets its own database so it never resumes or rewrites
+/// The folder Relay keeps its database and bundled plugin in.
+pub(crate) fn data_base() -> PathBuf {
+    // A test instance gets its own folder so it never resumes or rewrites
     // the user's sessions.
     if let Some(dir) = std::env::var_os(DATA_DIR_ENV) {
-        let dir = PathBuf::from(dir);
-        let _ = std::fs::create_dir_all(&dir);
-        return dir.join("relay.db");
+        return PathBuf::from(dir);
     }
-    let data = dirs::data_dir().unwrap_or_else(std::env::temp_dir);
-    let dir = data.join("relay");
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("relay-tests-{}", std::process::id()));
+    }
+    dirs::data_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("relay")
+}
+
+fn db_path() -> PathBuf {
+    let dir = data_base();
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        log::error!("cannot create {}: {e}", dir.display());
+    }
     let db = dir.join("relay.db");
-    // Relay was called stax: carry an old database over once so projects survive.
-    let old = data.join("stax").join("stax.db");
-    if !db.exists() && old.exists() {
-        let _ = std::fs::create_dir_all(&dir);
-        if let Err(e) = std::fs::copy(&old, &db) {
-            log::warn!("cannot migrate {}: {e}", old.display());
-        }
+    if std::env::var_os(DATA_DIR_ENV).is_some() || db.exists() {
+        return db;
     }
-    let _ = std::fs::create_dir_all(&dir);
+    // Relay was called stax: carry an old database over once so projects survive.
+    let old = dir.with_file_name("stax").join("stax.db");
+    if old.exists()
+        && let Err(e) = std::fs::copy(&old, &db)
+    {
+        log::warn!("cannot migrate {}: {e}", old.display());
+    }
     db
 }
 

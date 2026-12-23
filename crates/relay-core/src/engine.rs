@@ -59,11 +59,9 @@ impl Goal {
     /// Whether Relay set this leg aside because Claude could only wait on
     /// the user; auto-pass skips it until the user moves it.
     pub fn is_stalled(&self) -> bool {
-        self.reason
-            .as_deref()
-            .is_some_and(|r| {
-                r.starts_with(STALLED) || r.starts_with(CLEARED) || r.starts_with(BLOCKED)
-            })
+        self.reason.as_deref().is_some_and(|r| {
+            r.starts_with(STALLED) || r.starts_with(CLEARED) || r.starts_with(BLOCKED)
+        })
     }
 
     /// Whether starting this leg types it as a plain prompt instead of `/goal`.
@@ -1380,7 +1378,11 @@ mod tests {
         );
         e.on_event(E::UserPrompt(GOAL_CLEAR.into()));
         e.on_event(E::GoalCleared);
-        assert_eq!(e.on_event(E::CommandDone), Vec::new(), "a is not sent again");
+        assert_eq!(
+            e.on_event(E::CommandDone),
+            Vec::new(),
+            "a is not sent again"
+        );
         // Moving the paused card is the user letting it run again.
         let a = e.goals()[0].id;
         e.reorder(a, 0);
@@ -1414,7 +1416,11 @@ mod tests {
         );
         assert_eq!(e.take_stalled().as_deref(), Some("a"));
         e.on_event(not_met("a"));
-        assert_eq!(e.on_event(E::TurnEnd), Vec::new(), "nothing starts before the clear");
+        assert_eq!(
+            e.on_event(E::TurnEnd),
+            Vec::new(),
+            "nothing starts before the clear"
+        );
         e.on_event(E::UserPrompt(GOAL_CLEAR.into()));
         e.on_event(E::GoalCleared);
         e
