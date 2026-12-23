@@ -1870,10 +1870,18 @@ fn render_new_improvements() {
         {"name": "Port 1:1", "gate": "cargo test --workspace", "legs": ["each endpoint answers the recorded requests the same", "errors keep their status codes"]},
         {"name": "Load tests", "legs": ["p95 under 50 ms at 200 rps"]}
     ]});
-    h.state_mut().plan = Some(crate::plan::parse(a, &plan).unwrap());
+    h.state_mut()
+        .plans
+        .add(crate::plan::parse(a, &plan).unwrap());
     h.run();
     h.render().unwrap().save("../target/plan.png").unwrap();
-    h.state_mut().plan = None;
+    h.state_mut()
+        .plans
+        .add(crate::plan::parse(a, &plan).unwrap());
+    h.state_mut().plans.review();
+    h.run();
+    h.render().unwrap().save("../target/plans.png").unwrap();
+    while h.state_mut().plans.take(0).is_some() {}
 
     let rep = h.state_mut().build_report(0);
     h.state_mut().shift_report = Some(rep);
@@ -1894,6 +1902,57 @@ fn a_plan_is_queued_only_after_approval() {
     let goals = app.board(a).goals();
     assert_eq!(goals.len(), before + 1, "only the kept leg is queued");
     assert_eq!(goals.last().unwrap().text, "x one");
+}
+
+/// Clicking outside the dialog used to throw the plan away.
+#[test]
+fn a_plan_closed_unapproved_comes_back_from_the_top_bar() {
+    let (store, a) = busy_day();
+    let mut app = App::new(store);
+    app.selected = Some(a);
+    let before = app.board(a).goals().len();
+    let plan = |goal: &str| {
+        let v = serde_json::json!({"goal": goal, "milestones": [{"name": "Spec", "legs": [goal]}]});
+        crate::plan::parse(a, &v).unwrap()
+    };
+    app.plans.add(plan("first plan"));
+    let mut h = big_window(app);
+    let outside = egui::pos2(5.0, 795.0);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerMoved(outside));
+        h.event(egui::Event::PointerButton {
+            pos: outside,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    h.run();
+    assert!(h.query_by_label("Claude proposes a plan").is_none());
+    assert_eq!(h.state().plans.len(), 1, "closing keeps the plan");
+    h.get_by_label("Review plan").click();
+    h.run();
+    h.get_by_label("Later").click();
+    h.run();
+
+    // A second plan opens itself; with two, the button lists both.
+    h.state_mut().plans.add(plan("second plan"));
+    h.run();
+    h.get_by_label("Later").click();
+    h.run();
+    h.get_by_label("Review 2 plans").click();
+    h.run();
+    h.get_by_label("first plan");
+    h.get_by_label("second plan");
+    h.get_all_by_label("Review").nth(1).unwrap().click();
+    h.run();
+    h.get_by_label("Approve and queue 1 legs").click();
+    h.run();
+    let goals = h.state_mut().board(a).goals().to_vec();
+    assert_eq!(goals.len(), before + 1);
+    assert_eq!(goals.last().unwrap().text, "second plan");
+    h.get_by_label("Plans waiting for you");
+    assert_eq!(h.state().plans.len(), 1, "the other plan still waits");
 }
 
 #[test]

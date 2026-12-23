@@ -188,14 +188,7 @@ fn handle(app: &mut App, verb: &str, c: &Value) -> Answer {
         "card" => card(app, c),
         "plan" => {
             let sid = session_arg(app, c)?;
-            // Swapping the draft under the user's pointer would get approved
-            // something they did not read.
-            if app.plan.is_some() {
-                return Err(
-                    "a plan already waits for the user; they approve or dismiss it first".into(),
-                );
-            }
-            app.plan = Some(crate::plan::parse(sid, c)?);
+            app.plans.add(crate::plan::parse(sid, c)?);
             Ok(
                 json!({"ok": true, "note": "shown to the user as a draft; nothing is queued until they approve it"}),
             )
@@ -213,7 +206,7 @@ fn handle(app: &mut App, verb: &str, c: &Value) -> Answer {
             if !is_test_instance() {
                 return Err("only the user approves a plan, in Relay's window".into());
             }
-            let d = app.plan.take().ok_or("no plan is waiting")?;
+            let d = app.plans.take(0).ok_or("no plan is waiting")?;
             app.approve_plan(&d);
             Ok(json!({"ok": true}))
         }
@@ -461,7 +454,7 @@ Commands (session defaults to the selected one):
   screen session=N                      the terminal's visible text
   --json '{"cmd":"plan","goal":G,"milestones":[{"name":N,"gate":CMD,"legs":[...]}]}'
                                         propose a plan; the user approves it
-  plan_approve                          approve the waiting plan (test instances only)
+  plan_approve                          approve the oldest waiting plan (test instances only)
   shift do=start|end                    night shift; end shows its report
 
 Inside a Relay session, session defaults to that session.
