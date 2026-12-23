@@ -17,7 +17,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long a client waits for the UI thread to answer.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -32,6 +32,8 @@ pub fn socket_path() -> PathBuf {
 pub struct Request {
     cmd: Value,
     reply: Sender<Value>,
+    /// When its caller stops waiting for the answer.
+    until: Instant,
 }
 
 /// What Relay did, in order: events in, actions out, ctl requests. `log`
@@ -99,7 +101,8 @@ fn client_loop(stream: UnixStream, tx: &Sender<Request>, ctx: &eframe::egui::Con
         let answer = match serde_json::from_str::<Value>(&line) {
             Ok(cmd) => {
                 let (reply, wait) = channel();
-                if tx.send(Request { cmd, reply }).is_err() {
+                let until = Instant::now() + REPLY_TIMEOUT;
+                if tx.send(Request { cmd, reply, until }).is_err() {
                     return;
                 }
                 ctx.request_repaint();
@@ -118,6 +121,10 @@ fn client_loop(stream: UnixStream, tx: &Sender<Request>, ctx: &eframe::egui::Con
 pub fn drain(app: &mut App) {
     let Some(rx) = app.control.take() else { return };
     while let Ok(req) = rx.try_recv() {
+        // Its caller was told it failed and may have asked again.
+        if Instant::now() >= req.until {
+            continue;
+        }
         let verb = req.cmd["cmd"].as_str().unwrap_or_default().to_string();
         let sid = req.cmd["session"].as_i64().unwrap_or(0);
         app.trace.push(sid, format!("ctl {}", req.cmd));
@@ -134,6 +141,9 @@ const NOT_OPEN: &str = "the session is not open";
 fn is_test_instance() -> bool {
     std::env::var_os(crate::DATA_DIR_ENV).is_some()
 }
+
+/// Arguments that are always text.
+const TEXT_ARGS: [&str; 5] = ["text", "name", "dir", "reason", "key"];
 
 type Answer = Result<Value, String>;
 
@@ -252,7 +262,9 @@ fn session_arg(app: &App, c: &Value) -> Result<i64, String> {
 }
 
 fn str_arg<'a>(c: &'a Value, key: &str) -> Result<&'a str, String> {
-    c[key].as_str().ok_or_else(|| format!("missing \"{key}\""))
+    c[key]
+        .as_str()
+        .ok_or_else(|| format!("missing \"{key}\" (text)"))
 }
 
 fn add_project(app: &mut App, c: &Value) -> Answer {
@@ -502,10 +514,12 @@ pub fn client(args: &[String]) -> i32 {
                     eprintln!("relay ctl: expected key=value, got {p:?}");
                     return 2;
                 };
-                // Numbers and booleans as such; anything else is text.
+                // Numbers and booleans as such, except where text is meant:
+                // a leg may be just "2024".
                 let val = serde_json::from_str::<Value>(v)
                     .ok()
                     .filter(|x| x.is_number() || x.is_boolean())
+                    .filter(|_| !TEXT_ARGS.contains(&k))
                     .unwrap_or_else(|| json!(v));
                 req.insert(k.into(), val);
             }

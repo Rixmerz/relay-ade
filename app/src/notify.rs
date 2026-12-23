@@ -49,7 +49,8 @@ pub fn send(title: &str, body: &str) {
 #[cfg(not(target_os = "macos"))]
 fn command(title: &str, body: &str) -> std::process::Command {
     let mut c = std::process::Command::new("notify-send");
-    c.args(["--app-name=Relay", "--icon=relay-ade", title, body]);
+    // `--`: a leg may start with a dash.
+    c.args(["--app-name=Relay", "--icon=relay-ade", "--", title, body]);
     c
 }
 
@@ -65,6 +66,7 @@ fn command(title: &str, body: &str) -> std::process::Command {
         "display notification (item 2 of argv) with title (item 1 of argv)",
         "-e",
         "end run",
+        "--",
         title,
         body,
     ]);
