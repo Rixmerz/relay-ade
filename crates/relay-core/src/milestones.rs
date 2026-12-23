@@ -195,7 +195,11 @@ pub fn default_check(kind: Kind, dir: &Path) -> Option<String> {
             let pkg = std::fs::read_to_string(dir.join("package.json")).unwrap_or_default();
             let scripts: serde_json::Value = serde_json::from_str(&pkg).unwrap_or_default();
             let has = |s: &str| scripts["scripts"][s].is_string();
-            if has("test") {
+            // What `npm init` writes; it always fails.
+            let placeholder = scripts["scripts"]["test"]
+                .as_str()
+                .is_some_and(|t| t.contains("no test specified"));
+            if has("test") && !placeholder {
                 "npm test"
             } else if has("build") {
                 "npm run build"
@@ -358,6 +362,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(default_check(Kind::Web, &d).as_deref(), Some("npm test"));
+        let init = r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#;
+        std::fs::write(d.join("package.json"), init).unwrap();
+        assert_eq!(default_check(Kind::Web, &d), None, "npm init's placeholder");
     }
 
     #[test]

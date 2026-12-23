@@ -3139,6 +3139,7 @@ name = "relay"
 version = "0.2.16"
 dependencies = [
  "alacritty_terminal",
+ "arboard",
  "dirs",
  "eframe",
  "egui_kittest",
@@ -3149,6 +3150,7 @@ dependencies = [
  "relay-core",
  "relay-store",
  "rfd",
+ "rusqlite",
  "serde_json",
  "uuid",
  "wayland-backend",

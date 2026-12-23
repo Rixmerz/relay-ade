@@ -54,6 +54,7 @@ fn listen(conn: Connection, tx: Sender<Vec<String>>, ctx: egui::Context) {
         devices: 0,
         mimes: HashMap::new(),
         offer: None,
+        agreed: false,
     };
     if let Err(e) = queue.roundtrip(&mut state) {
         log::warn!("no drag and drop: {e}");
@@ -87,6 +88,9 @@ struct State {
     mimes: HashMap<ObjectId, Vec<String>>,
     /// The offer over the window right now, if it carries a uri-list.
     offer: Option<WlDataOffer>,
+    /// The compositor settled on an action for `offer`. Finishing an offer
+    /// without one is a protocol error, which would end winit's connection.
+    agreed: bool,
 }
 
 impl State {
@@ -110,11 +114,12 @@ impl State {
         offer.receive(URI_LIST.into(), writer.as_fd());
         drop(writer);
         let _ = self.conn.flush();
+        let agreed = std::mem::take(&mut self.agreed);
         let (tx, ctx, conn) = (self.tx.clone(), self.ctx.clone(), self.conn.clone());
         std::thread::spawn(move || {
             let mut text = String::new();
             let _ = reader.read_to_string(&mut text);
-            if offer.version() >= 3 {
+            if agreed && offer.version() >= 3 {
                 offer.finish();
             }
             offer.destroy();
@@ -201,6 +206,7 @@ impl Dispatch<WlDataDevice, ()> for State {
                     .get(&offer.id())
                     .is_some_and(|m| m.iter().any(|t| t == URI_LIST));
                 if takes {
+                    state.agreed = false;
                     offer.accept(serial, Some(URI_LIST.into()));
                     if offer.version() >= 3 {
                         offer.set_actions(DndAction::Copy, DndAction::Copy);
@@ -242,10 +248,16 @@ impl Dispatch<WlDataOffer, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_data_offer::Event::Offer { mime_type } = event
-            && let Some(m) = state.mimes.get_mut(&offer.id())
-        {
-            m.push(mime_type);
+        match event {
+            wl_data_offer::Event::Offer { mime_type } => {
+                if let Some(m) = state.mimes.get_mut(&offer.id()) {
+                    m.push(mime_type);
+                }
+            }
+            wl_data_offer::Event::Action { dnd_action } => {
+                state.agreed = dnd_action.into_result().is_ok_and(|a| a != DndAction::None);
+            }
+            _ => {}
         }
     }
 }

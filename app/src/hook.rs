@@ -13,6 +13,84 @@ pub const SEND_PREFIX: &str = "<<";
 /// Starts an inbox line that says Claude waits for the user (a permission
 /// prompt, a question), not a goal. Typed text cannot contain it.
 pub const NEEDS_MARK: char = '\u{1}';
+/// Starts an inbox line that says which conversation a prompt went to.
+pub const CONVERSATION_MARK: char = '\u{2}';
+
+/// The conversation a prompt was sent in. After `/clear` or `/resume` the
+/// terminal shows another one, with its own transcript, and Relay would wait
+/// on the old one for ever.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Conversation {
+    pub id: String,
+    pub transcript: std::path::PathBuf,
+    /// Bytes the transcript had before this prompt.
+    pub length: u64,
+    /// The hook's parent processes, nearest first.
+    parents: Vec<u32>,
+}
+
+/// Steps from a hook up to the Claude that ran it: itself, or its shell.
+const HOOK_DEPTH: usize = 2;
+
+impl Conversation {
+    fn from_payload(payload: &serde_json::Value) -> Option<Self> {
+        let transcript = std::path::PathBuf::from(payload["transcript_path"].as_str()?);
+        Some(Self {
+            id: payload["session_id"].as_str()?.to_string(),
+            length: transcript.metadata().map_or(0, |m| m.len()),
+            transcript,
+            parents: parents(),
+        })
+    }
+
+    fn to_line(&self) -> String {
+        let v = serde_json::json!({
+            "id": self.id, "transcript": self.transcript,
+            "length": self.length, "parents": self.parents,
+        });
+        format!("{CONVERSATION_MARK}{v}")
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        let v: serde_json::Value = serde_json::from_str(text).ok()?;
+        Some(Self {
+            id: v["id"].as_str()?.to_string(),
+            transcript: v["transcript"].as_str()?.into(),
+            length: v["length"].as_u64()?,
+            parents: v["parents"]
+                .as_array()?
+                .iter()
+                .filter_map(|p| u32::try_from(p.as_u64()?).ok())
+                .collect(),
+        })
+    }
+
+    /// Whether the terminal's own Claude (`pid`) ran the hook. A `claude -p`
+    /// that a tool started inherits the inbox too, but sits further down.
+    pub fn is_from(&self, pid: u32) -> bool {
+        self.parents.iter().take(HOOK_DEPTH).any(|p| *p == pid)
+    }
+}
+
+fn parents() -> Vec<u32> {
+    let mut out = vec![std::os::unix::process::parent_id()];
+    while out.len() < HOOK_DEPTH
+        && let Some(up) = out.last().and_then(|p| parent_of(*p))
+    {
+        out.push(up);
+    }
+    out
+}
+
+fn parent_of(pid: u32) -> Option<u32> {
+    // `ps` and not /proc, which macOS does not have.
+    let out = std::process::Command::new("ps")
+        .args(["-o", "ppid=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
 /// Claude's own reminder that it sat idle; not a reason to call the user.
 const IDLE_NOTICE: &str = "idle_prompt";
 
@@ -50,16 +128,15 @@ pub const INBOX_ENV: &str = "RELAY_INBOX";
 /// machine whose global settings already run the hook, which would otherwise
 /// fire twice and stack every prompt twice.
 pub fn bundled_plugin(hooks: bool) -> std::io::Result<std::path::PathBuf> {
-    let base = dirs::data_dir().unwrap_or_else(std::env::temp_dir);
-    bundled_plugin_in(&base, hooks)
+    bundled_plugin_in(&crate::data_base(), hooks)
 }
 
 fn bundled_plugin_in(base: &std::path::Path, hooks: bool) -> std::io::Result<std::path::PathBuf> {
     // The folder stays named `relay`: Claude Code names the plugin after it.
     let root = base.join(if hooks {
-        "relay/plugin/relay"
+        "plugin/relay"
     } else {
-        "relay/plugin-no-hook/relay"
+        "plugin-no-hook/relay"
     });
     let files: [(&str, &str); 4] = [
         (
@@ -87,35 +164,60 @@ fn bundled_plugin_in(base: &std::path::Path, hooks: bool) -> std::io::Result<std
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(path, body)?;
+        // Running sessions read these files: replace them whole, and only
+        // when they changed.
+        if std::fs::read_to_string(&path).is_ok_and(|old| old == body) {
+            continue;
+        }
+        let staged = path.with_extension("new");
+        std::fs::write(&staged, body)?;
+        std::fs::rename(&staged, &path)?;
     }
     Ok(root)
 }
 
-/// Holds the plain prompt Relay is about to type (Pass now), so the hook lets
-/// it through instead of stacking it back while Claude is busy.
-pub fn sent_marker(inbox: &std::path::Path) -> std::path::PathBuf {
+/// Folder with the plain prompts Relay is about to type (Pass now), one file
+/// each, so the hook lets them through instead of stacking them back while
+/// Claude is busy. One each: a second prompt must not take the first's place.
+pub fn sent_marks(inbox: &std::path::Path) -> std::path::PathBuf {
+    beside(inbox, ".sent.d")
+}
+
+fn beside(inbox: &std::path::Path, suffix: &str) -> std::path::PathBuf {
     let mut p = inbox.as_os_str().to_owned();
-    p.push(".sent");
+    p.push(suffix);
     p.into()
 }
 
-/// Whether `prompt` is the one Relay marked; the mark is used once.
+/// Marks a prompt as Relay's own before it is typed.
+pub fn mark_sent(inbox: &std::path::Path, prompt: &str) -> std::io::Result<()> {
+    let dir = sent_marks(inbox);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join(uuid::Uuid::new_v4().to_string()), prompt)
+}
+
+/// Whether `prompt` is one Relay marked; each mark is used once.
 fn sent_by_relay(inbox: &std::path::Path, prompt: &str) -> bool {
-    let marker = sent_marker(inbox);
-    let prompt = relay_core::transcript::without_paste_tags(prompt);
-    let ours = std::fs::read_to_string(&marker).is_ok_and(|t| t.trim() == prompt.trim());
-    if ours {
-        let _ = std::fs::remove_file(marker);
+    // Compared as typed: control characters are dropped on the way.
+    let plain = |t: &str| crate::term::plain_text(t).trim().to_string();
+    let prompt = plain(&relay_core::transcript::without_paste_tags(prompt));
+    let mark = std::fs::read_dir(sent_marks(inbox))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        // The single file an older Relay, still running after an update, leaves.
+        .chain([beside(inbox, ".sent")])
+        .find(|p| std::fs::read_to_string(p).is_ok_and(|t| plain(&t) == prompt));
+    if let Some(p) = &mark {
+        let _ = std::fs::remove_file(p);
     }
-    ours
+    mark.is_some()
 }
 
 /// Present next to the inbox while Claude is working a turn in that session.
 pub fn busy_flag(inbox: &std::path::Path) -> std::path::PathBuf {
-    let mut p = inbox.as_os_str().to_owned();
-    p.push(".busy");
-    p.into()
+    beside(inbox, ".busy")
 }
 
 /// The legs a prompt stacks: whatever follows the prefix or, while Claude is
@@ -192,14 +294,24 @@ pub fn run() -> i32 {
         }
         return 0;
     }
-    if stacking_off(&inbox) {
-        return 0;
-    }
+    let off = stacking_off(&inbox);
     let prompt = payload["prompt"].as_str().unwrap_or_default().to_string();
     let flag = busy_flag(std::path::Path::new(&inbox));
-    let busy = flag.exists() && !sent_by_relay(std::path::Path::new(&inbox), &prompt);
-    let legs = stacked_text(&prompt, busy);
+    // Looked up even when idle: a mark left behind would later let the same
+    // text through when the user types it.
+    let own = sent_by_relay(std::path::Path::new(&inbox), &prompt);
+    let busy = flag.exists() && !own;
+    let legs = if off {
+        Vec::new()
+    } else {
+        stacked_text(&relay_core::transcript::without_paste_tags(&prompt), busy)
+    };
     if legs.is_empty() {
+        if let Some(c) = Conversation::from_payload(&payload)
+            && let Err(e) = append(&inbox, &[c.to_line()])
+        {
+            eprintln!("relay hook: cannot write {inbox}: {e}");
+        }
         // A prompt reaching Claude starts a turn. Mark it busy now: the
         // transcript, which relay reads, records the turn only a moment later,
         // and a message typed in between must still stack.
@@ -264,17 +376,42 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("relay-sent-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let inbox = dir.join("inbox");
-        std::fs::write(sent_marker(&inbox), "fix the footer\n").unwrap();
+        mark_sent(&inbox, "fix the footer\n").unwrap();
+        mark_sent(&inbox, "and the header").unwrap();
         assert!(!sent_by_relay(&inbox, "something else"));
         assert!(sent_by_relay(&inbox, "fix the footer"));
         assert!(
             !sent_by_relay(&inbox, "fix the footer"),
             "the mark is used once"
         );
+        assert!(
+            sent_by_relay(&inbox, "and the header"),
+            "a second prompt keeps its own mark"
+        );
         // Claude Code hands the hook a long paste wrapped in a tag.
-        std::fs::write(sent_marker(&inbox), "line 1\nline 2").unwrap();
+        mark_sent(&inbox, "line 1\nline 2").unwrap();
         let wrapped = "<pasted_content id=\"85d7\">\nline 1\nline 2\n</pasted_content id=\"85d7\">";
         assert!(sent_by_relay(&inbox, wrapped));
+    }
+
+    #[test]
+    fn only_the_terminals_own_claude_moves_the_conversation() {
+        let c = Conversation {
+            id: "new".into(),
+            transcript: "/t/new.jsonl".into(),
+            length: 7,
+            parents: vec![30, 20],
+        };
+        let line = c.to_line();
+        let back = Conversation::parse(line.strip_prefix(CONVERSATION_MARK).unwrap()).unwrap();
+        assert_eq!(back, c);
+        assert!(back.is_from(20) && back.is_from(30));
+        assert!(!back.is_from(10), "a nested Claude's hook");
+        assert_eq!(
+            parents().first(),
+            Some(&std::os::unix::process::parent_id())
+        );
+        assert_eq!(parents().len(), HOOK_DEPTH);
     }
 
     #[test]

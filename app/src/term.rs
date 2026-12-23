@@ -3,12 +3,12 @@
 use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Direction, Line, Point, Side};
+use alacritty_terminal::index::{Boundary, Column, Direction, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::search::{Match, RegexSearch};
-use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::term::{ClipboardType, Config, Term, TermMode};
 use alacritty_terminal::tty::{self, Options, Shell};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
 use eframe::egui::{self, Color32, FontId, Key, Modifiers, Pos2, Rect, Sense, Vec2};
@@ -16,7 +16,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 pub const FONT_SIZE: f32 = 14.0;
 const FONT_MIN: f32 = 9.0;
@@ -58,6 +58,7 @@ struct Listener {
     ctx: egui::Context,
     writer: Arc<OnceLock<EventLoopSender>>,
     exited: Arc<AtomicBool>,
+    copied: Arc<Mutex<Option<String>>>,
 }
 
 impl EventListener for Listener {
@@ -73,6 +74,22 @@ impl EventListener for Listener {
             TermEvent::Exit | TermEvent::ChildExit(_) => {
                 self.exited.store(true, Ordering::Relaxed);
                 self.ctx.request_repaint();
+            }
+            // A program copies (OSC 52). Reading the clipboard back stays off,
+            // or any output could take what the user copied elsewhere.
+            TermEvent::ClipboardStore(ClipboardType::Clipboard, text) => {
+                *self.copied.lock().unwrap_or_else(PoisonError::into_inner) = Some(text);
+                self.ctx.request_repaint();
+            }
+            TermEvent::ClipboardStore(ClipboardType::Selection, text) => {
+                crate::primary::set(text);
+            }
+            // Programs ask for the background to pick light or dark colors.
+            TermEvent::ColorRequest(index, reply) => {
+                if let Some(w) = self.writer.get() {
+                    let reply = reply(default_rgb(index));
+                    let _ = w.send(Msg::Input(Cow::Owned(reply.into_bytes())));
+                }
             }
             _ => {}
         }
@@ -90,6 +107,8 @@ pub struct Terminal {
     term: Arc<FairMutex<Term<Listener>>>,
     writer: EventLoopSender,
     exited: Arc<AtomicBool>,
+    /// The process running in the terminal.
+    pub pid: u32,
     size: Size,
     cwd: PathBuf,
     /// Font size in points; Ctrl+= / Ctrl+- / Ctrl+0 change it.
@@ -102,6 +121,15 @@ pub struct Terminal {
     /// Wheel and trackpad movement not yet worth a whole line. A trackpad
     /// sends a fraction of a line per frame; rounding each one alone lost it.
     scroll_acc: f32,
+    /// What the program copied, until the window puts it on the clipboard.
+    copied: Arc<Mutex<Option<String>>>,
+    /// The button whose press the program was told about: it owns the pointer
+    /// until the release.
+    mouse_held: Option<u8>,
+    /// The last cell reported, so a move inside it says nothing.
+    mouse_cell: Option<Point>,
+    /// What an input method is composing, drawn at the cursor.
+    composing: String,
 }
 
 /// A URL or an existing path on screen, and the cells it covers.
@@ -136,10 +164,12 @@ impl Terminal {
         };
         let writer_slot = Arc::new(OnceLock::new());
         let exited = Arc::new(AtomicBool::new(false));
+        let copied = Arc::new(Mutex::new(None));
         let listener = Listener {
             ctx: ctx.clone(),
             writer: writer_slot.clone(),
             exited: exited.clone(),
+            copied: copied.clone(),
         };
         let config = Config {
             scrolling_history: 10_000,
@@ -157,6 +187,7 @@ impl Terminal {
             env,
         };
         let pty = tty::new(&opts, window_size(size, Vec2::new(8.0, 16.0)), id)?;
+        let pid = pty.child().id();
         let event_loop = EventLoop::new(term.clone(), listener, pty, true, false)?;
         let writer = event_loop.channel();
         let _ = writer_slot.set(writer.clone());
@@ -165,6 +196,7 @@ impl Terminal {
             term,
             writer,
             exited,
+            pid,
             size,
             cwd: launch.cwd,
             font_size: FONT_SIZE,
@@ -172,7 +204,19 @@ impl Terminal {
             hover_link: None,
             link_menu: None,
             scroll_acc: 0.0,
+            copied,
+            mouse_held: None,
+            mouse_cell: None,
+            composing: String::new(),
         })
+    }
+
+    /// Text the program asked to put on the clipboard since the last call.
+    pub fn take_copied(&self) -> Option<String> {
+        self.copied
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 
     /// Scrolls the view back through history, as a user reading back does.
@@ -205,6 +249,10 @@ impl Terminal {
             return;
         }
         self.size = size;
+        // Lines wrap anew, so the match no longer names the same cells.
+        if let Some(search) = self.search.as_mut() {
+            search.found = None;
+        }
         self.term.lock().resize(size);
         let _ = self.writer.send(Msg::Resize(window_size(size, cell)));
     }
@@ -219,7 +267,8 @@ impl Terminal {
         if resp.clicked() || resp.drag_started() {
             resp.request_focus();
         }
-        let opened_menu = self.handle_link_click(ui, &resp, rect, cell);
+        let opened_menu = !self.report_mouse(ui, &resp, rect, cell)
+            && self.handle_link_click(ui, &resp, rect, cell);
         let size = Size {
             cols: (rect.width() / cell.x).floor().max(1.0) as usize,
             lines: (rect.height() / cell.y).floor().max(1.0) as usize,
@@ -242,9 +291,18 @@ impl Terminal {
             {
                 self.link_menu = None;
             }
+            // With the find bar open, Esc closes it instead of reaching Claude.
+            if self.search.is_some()
+                && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+            {
+                self.search = None;
+            }
             if !self.handle_shortcuts(ui) {
                 self.handle_input(ui);
             }
+            self.offer_ime(ui, rect, cell);
+        } else {
+            self.composing.clear();
         }
         self.hover_link = None;
         if resp.hovered() {
@@ -406,8 +464,18 @@ impl Terminal {
         };
         let mut term = self.term.lock();
         let origin = match (&search.found, dir) {
-            (Some(m), Direction::Right) => *m.end(),
-            (Some(m), Direction::Left) => *m.start(),
+            // One cell past the match, or the same one is found again. The
+            // clamp keeps a match from before the history was cut in the grid.
+            (Some(m), Direction::Right) => {
+                m.end()
+                    .grid_clamp(&*term, Boundary::Grid)
+                    .add(&*term, Boundary::None, 1)
+            }
+            (Some(m), Direction::Left) => {
+                m.start()
+                    .grid_clamp(&*term, Boundary::Grid)
+                    .sub(&*term, Boundary::None, 1)
+            }
             (None, _) => Point::new(Line(term.screen_lines() as i32 - 1), Column(0)),
         };
         let side = if dir == Direction::Right {
@@ -435,6 +503,13 @@ impl Terminal {
     }
 }
 
+/// Cells that only hold the room a wide character takes.
+const SPACERS: Flags = Flags::WIDE_CHAR_SPACER.union(Flags::LEADING_WIDE_CHAR_SPACER);
+/// Stands for such a cell where columns must keep their number.
+const NO_CHAR: char = '\0';
+/// Rows a wrapped link is followed over, each way.
+const LINK_ROWS: i32 = 20;
+
 fn screen_of(term: &Arc<FairMutex<Term<Listener>>>) -> String {
     let term = term.lock();
     // The live bottom of the grid, not the scrolled view: a user reading
@@ -443,7 +518,13 @@ fn screen_of(term: &Arc<FairMutex<Term<Listener>>>) -> String {
     (0..grid.screen_lines() as i32)
         .map(|l| {
             let row = &grid[Line(l)];
-            let line: String = (0..grid.columns()).map(|c| row[Column(c)].c).collect();
+            // A wide character fills two cells; the second holds a blank that
+            // is not part of the text.
+            let line: String = (0..grid.columns())
+                .map(|c| &row[Column(c)])
+                .filter(|c| !c.flags.intersects(SPACERS))
+                .map(|c| c.c)
+                .collect();
             line.trim_end().to_string()
         })
         .collect::<Vec<_>>()
@@ -472,6 +553,10 @@ impl Terminal {
             return false;
         }
         self.handle_selection(resp, rect, cell);
+        if resp.middle_clicked() {
+            resp.request_focus();
+            self.paste_primary();
+        }
         match (pointer, link) {
             (Some(at), Some(link)) => {
                 self.link_menu = Some((at, link));
@@ -510,9 +595,40 @@ impl Terminal {
                 cols: start..end,
             });
         }
-        let line: String = (0..grid.columns()).map(|c| row[Column(c)].c).collect();
+        // A long URL wraps: read the rows it runs over as one line.
+        let last = grid.columns() - 1;
+        let wraps = |l: Line| grid[l][Column(last)].flags.contains(Flags::WRAPLINE);
+        let mut first = point.line;
+        while first > grid.topmost_line() && first > point.line - LINK_ROWS && wraps(first - 1) {
+            first -= 1;
+        }
+        let mut end = point.line;
+        while end < grid.bottommost_line() && end < point.line + LINK_ROWS && wraps(end) {
+            end += 1;
+        }
+        let mut line = String::new();
+        let mut l = first;
+        while l <= end {
+            line.extend((0..=last).map(|c| {
+                let cell = &grid[l][Column(c)];
+                if cell.flags.intersects(SPACERS) {
+                    NO_CHAR
+                } else {
+                    cell.c
+                }
+            }));
+            l += 1;
+        }
+        let width = grid.columns();
         drop(term);
-        let (target, cols) = link_target(&line, col, &self.cwd)?;
+        let above = (point.line - first).0 as usize * width;
+        let (target, all) = link_target(&line, above + col, &self.cwd)?;
+        // The part on the row under the pointer is what gets underlined.
+        // The pointer can be on the dots after the link, a row further down.
+        let cols = all.start.saturating_sub(above)..all.end.saturating_sub(above).min(width);
+        if cols.is_empty() {
+            return None;
+        }
         Some(Link {
             url: target.contains("://"),
             target,
@@ -657,6 +773,12 @@ impl Terminal {
 
     /// Mouse drag selects text; a plain click clears the selection.
     fn handle_selection(&mut self, resp: &egui::Response, rect: Rect, cell: Vec2) {
+        if resp.drag_stopped() {
+            let text = self.term.lock().selection_to_string();
+            if let Some(text) = text.filter(|t| !t.is_empty()) {
+                crate::primary::set(text);
+            }
+        }
         let Some(pos) = resp.interact_pointer_pos() else {
             return;
         };
@@ -681,6 +803,108 @@ impl Terminal {
         }
     }
 
+    /// Tells a program that reads the mouse about presses, drags and
+    /// releases. Shift keeps the pointer for Relay, to select text as in any
+    /// terminal, and so does a link, for its menu. Returns whether the
+    /// program has the pointer.
+    fn report_mouse(
+        &mut self,
+        ui: &egui::Ui,
+        resp: &egui::Response,
+        rect: Rect,
+        cell: Vec2,
+    ) -> bool {
+        let (mode, scrolled) = {
+            let term = self.term.lock();
+            (*term.mode(), term.grid().display_offset() > 0)
+        };
+        if !mode.intersects(TermMode::MOUSE_MODE) {
+            self.mouse_held = None;
+            return false;
+        }
+        let mut owned = self.mouse_held.is_some();
+        for event in ui.input(|i| i.events.clone()) {
+            match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers,
+                } => {
+                    let Some(code) = button_code(button) else {
+                        continue;
+                    };
+                    let at = self.point_at(pos, rect, cell).0;
+                    if !pressed {
+                        if self.mouse_held == Some(code) {
+                            self.mouse_held = None;
+                            self.write(mouse_report(code, modifiers, at, mode, true));
+                        }
+                    } else if self.mouse_held.is_none()
+                        && resp.contains_pointer()
+                        && rect.contains(pos)
+                        && !modifiers.shift
+                        && !scrolled
+                        && self.link_menu.is_none()
+                        && self.link_at(pos, rect, cell).is_none()
+                    {
+                        owned = true;
+                        self.mouse_held = Some(code);
+                        self.mouse_cell = Some(at);
+                        self.write(mouse_report(code, modifiers, at, mode, false));
+                    }
+                }
+                egui::Event::PointerMoved(pos) => {
+                    let at = self.point_at(pos, rect, cell).0;
+                    let wanted = match self.mouse_held {
+                        Some(_) => mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION),
+                        None => {
+                            mode.contains(TermMode::MOUSE_MOTION) && resp.hovered() && !scrolled
+                        }
+                    };
+                    if wanted && self.mouse_cell != Some(at) {
+                        self.mouse_cell = Some(at);
+                        // 32 marks a move; 3 is "no button".
+                        let code = 32 + self.mouse_held.unwrap_or(3);
+                        let modifiers = ui.input(|i| i.modifiers);
+                        self.write(mouse_report(code, modifiers, at, mode, false));
+                    }
+                }
+                _ => {}
+            }
+        }
+        owned
+    }
+
+    /// Pastes the primary selection, as a middle click does in a terminal.
+    fn paste_primary(&self) {
+        let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+        let (term, writer) = (self.term.clone(), PtyWriter(self.writer.clone()));
+        crate::primary::read(move |text| {
+            term.lock().scroll_display(Scroll::Bottom);
+            writer.write(&paste_bytes(&text, bracketed));
+        });
+    }
+
+    /// Lets the input method (Japanese, Chinese, emoji pickers) compose here,
+    /// its window beside the cursor. Without this it stays off.
+    fn offer_ime(&self, ui: &egui::Ui, rect: Rect, cell: Vec2) {
+        let (at, offset) = {
+            let term = self.term.lock();
+            let grid = term.grid();
+            (grid.cursor.point, grid.display_offset() as i32)
+        };
+        let cursor_rect = cell_rect(at, offset, rect, cell);
+        ui.output_mut(|o| {
+            o.ime = Some(egui::output::IMEOutput {
+                purpose: egui::IMEPurpose::Terminal,
+                rect,
+                cursor_rect,
+                should_interrupt_composition: false,
+            });
+        });
+    }
+
     fn handle_input(&mut self, ui: &egui::Ui) {
         let mut events = ui.input(|i| i.events.clone());
         // Ctrl+C with text selected copies it; without a selection it stays SIGINT.
@@ -693,6 +917,14 @@ impl Terminal {
             ui.ctx().copy_text(text);
             self.term.lock().selection = None;
             events.retain(|e| !matches!(e, egui::Event::Copy));
+        }
+        for event in &events {
+            if let egui::Event::Ime(ime) = event {
+                self.composing = match ime {
+                    egui::ImeEvent::Preedit { text, .. } => text.clone(),
+                    _ => String::new(),
+                };
+            }
         }
         let mode = *self.term.lock().mode();
         let typed = input_bytes(&events, mode);
@@ -727,7 +959,7 @@ impl Terminal {
 
         for indexed in content.display_iter {
             let c = indexed.cell;
-            if c.flags.contains(Flags::WIDE_CHAR_SPACER) {
+            if c.flags.intersects(SPACERS) {
                 continue;
             }
             let row = indexed.point.line.0 + offset;
@@ -760,11 +992,14 @@ impl Terminal {
                 continue;
             }
             let style = c.flags & (Flags::BOLD | Flags::ITALIC);
+            // Accents and joiners written after their letter.
+            let marks = c.zerowidth().unwrap_or_default();
+            let ascii = c.c.is_ascii() && marks.is_empty();
             // ASCII shares one advance with the cell, so it can be drawn in runs.
             // Anything else (icons, symbols from fallback fonts) sits in its own cell.
             match runs.last_mut() {
                 Some(r)
-                    if c.c.is_ascii()
+                    if ascii
                         && r.ascii
                         && r.color == fg
                         && r.style == style
@@ -775,14 +1010,17 @@ impl Terminal {
                 }
                 _ => runs.push(Run {
                     pos,
-                    text: c.c.to_string(),
+                    text: std::iter::once(&c.c).chain(marks).collect(),
                     color: fg,
                     style,
-                    ascii: c.c.is_ascii(),
+                    ascii,
                     width: cell_rect.width(),
                 }),
             }
         }
+        // Laying out text is the slow part; the program's output need not wait.
+        let cursor = content.cursor;
+        drop(term);
         for r in runs {
             let font = term_font(self.font_size, r.style);
             if r.ascii {
@@ -793,8 +1031,30 @@ impl Terminal {
                 painter.text(center, egui::Align2::CENTER_CENTER, r.text, font, r.color);
             }
         }
-        paint_cursor(&painter, &content.cursor, offset, rect, cell, focused);
+        paint_cursor(&painter, &cursor, offset, rect, cell, focused);
+        if !self.composing.is_empty() {
+            let at = cell_rect(cursor.point, offset, rect, cell).min;
+            let font = term_font(self.font_size, Flags::empty());
+            let text = painter.layout_no_wrap(self.composing.clone(), font, FG());
+            // Kept inside the terminal when the cursor is near its right edge.
+            let x = at.x.min(rect.max.x - text.size().x).max(rect.min.x);
+            let area = Rect::from_min_size(Pos2::new(x, at.y), text.size());
+            painter.rect_filled(area, 0.0, crate::theme::RAISED());
+            let line = egui::Stroke::new(1.0, crate::theme::BATON());
+            painter.hline(area.x_range(), area.bottom() - 1.0, line);
+            painter.galley(area.min, text, FG());
+        }
     }
+}
+
+/// Where the cell `at` is drawn, with the view `offset` lines back.
+fn cell_rect(at: Point, offset: i32, rect: Rect, cell: Vec2) -> Rect {
+    let pos = rect.min
+        + Vec2::new(
+            at.column.0 as f32 * cell.x,
+            (at.line.0 + offset) as f32 * cell.y,
+        );
+    Rect::from_min_size(pos, cell)
 }
 
 fn paint_cursor(
@@ -808,12 +1068,7 @@ fn paint_cursor(
     if cursor.shape == CursorShape::Hidden {
         return;
     }
-    let Point {
-        line: Line(l),
-        column: Column(c),
-    } = cursor.point;
-    let pos = rect.min + Vec2::new(c as f32 * cell.x, (l + offset) as f32 * cell.y);
-    let r = Rect::from_min_size(pos, cell);
+    let r = cell_rect(cursor.point, offset, rect, cell);
     let color = crate::theme::BATON().gamma_multiply(0.7);
     if focused && cursor.shape == CursorShape::Block {
         painter.rect_filled(r, 0.0, color);
@@ -916,12 +1171,7 @@ fn regex_escape(s: &str) -> String {
 
 /// Hands a URL or path to the desktop's opener, without waiting for it.
 fn open(target: &str) {
-    if let Err(e) = std::process::Command::new(crate::OPENER)
-        .arg(target)
-        .spawn()
-    {
-        log::warn!("cannot open link: {e}");
-    }
+    crate::open_path(target);
 }
 
 /// What a link's menu offers: a URL opens in the browser; a file opens or
@@ -1051,6 +1301,12 @@ fn link_target(
     let token: String = chars[start..end].iter().collect();
     let token = token.trim_end_matches(['.', ',', ';', ':']);
     let cols = start..start + token.chars().count();
+    let token = token.replace(NO_CHAR, "");
+    let token = token.as_str();
+    // Bare punctuation: nothing, not the folder itself.
+    if token.is_empty() {
+        return None;
+    }
     if token.starts_with("https://") || token.starts_with("http://") {
         return Some((token.to_string(), cols));
     }
@@ -1073,24 +1329,58 @@ fn link_target(
         .then(|| (full.to_string_lossy().into_owned(), cols))
 }
 
+/// Rows from the bottom that can be a panel's footer. The same words higher
+/// up are conversation, and the wheel must then scroll the history.
+const FOOTER_ROWS: usize = 4;
+
 /// Whether Claude Code's /btw side-question panel is on the live screen,
 /// known by the footer it always draws.
 fn btw_panel_open(screen: &str) -> bool {
-    screen.contains("Ask a side question") || screen.contains("esc to go back")
+    screen
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(FOOTER_ROWS)
+        .any(|l| l.contains("Ask a side question") || l.contains("esc to go back"))
 }
 
 /// One mouse-wheel notch as the terminal reports it: up for positive
 /// `lines`, at the 1-based cell of `at`; SGR form when the program asked for
 /// it, the legacy byte form otherwise.
-fn wheel_report(lines: i32, at: Point, sgr: bool) -> String {
+fn wheel_report(lines: i32, at: Point, sgr: bool) -> Vec<u8> {
     let button = if lines > 0 { 64 } else { 65 };
+    cell_report(button, at, sgr, false)
+}
+
+/// The number a terminal gives each mouse button.
+fn button_code(button: egui::PointerButton) -> Option<u8> {
+    match button {
+        egui::PointerButton::Primary => Some(0),
+        egui::PointerButton::Middle => Some(1),
+        egui::PointerButton::Secondary => Some(2),
+        _ => None,
+    }
+}
+
+/// A press, move or release of the button `code`, as the program asked for it.
+fn mouse_report(code: u8, held: Modifiers, at: Point, mode: TermMode, release: bool) -> Vec<u8> {
+    let sgr = mode.contains(TermMode::SGR_MOUSE);
+    // The old form cannot say which button was released.
+    let code = if release && !sgr { 3 } else { code };
+    let keys = 4 * u8::from(held.shift) + 8 * u8::from(held.alt) + 16 * u8::from(held.ctrl);
+    cell_report(code + keys, at, sgr, release)
+}
+
+fn cell_report(button: u8, at: Point, sgr: bool, release: bool) -> Vec<u8> {
     let col = at.column.0 + 1;
     let row = (at.line.0.max(0) as usize) + 1;
     if sgr {
-        format!("\x1b[<{button};{col};{row}M")
+        let end = if release { 'm' } else { 'M' };
+        format!("\x1b[<{button};{col};{row}{end}").into_bytes()
     } else {
-        let byte = |n: usize| char::from(u8::try_from(32 + n.min(223)).unwrap_or(255));
-        format!("\x1b[M{}{}{}", byte(button), byte(col), byte(row))
+        // Raw bytes: past column 95 they are not UTF-8.
+        let byte = |n: usize| u8::try_from(32 + n.min(223)).unwrap_or(255);
+        vec![0x1b, b'[', b'M', 32 + button, byte(col), byte(row)]
     }
 }
 
@@ -1129,17 +1419,21 @@ fn input_bytes(events: &[egui::Event], mode: TermMode) -> Vec<Vec<u8>> {
         // arrives as Escape + Text(">"); sending both would emit ESC first.
         let made_text = matches!(events.get(i + 1), Some(egui::Event::Text(_)));
         let bytes: Option<Vec<u8>> = match ev {
+            // Alt+letter reaches programs as Escape and the letter. On a Mac
+            // Option composes characters instead.
+            egui::Event::Text(t) if alt_key(events, i) => Some(format!("\x1b{t}").into_bytes()),
             egui::Event::Text(t) => Some(t.into_bytes()),
-            egui::Event::Paste(t) if mode.contains(TermMode::BRACKETED_PASTE) => {
-                Some(format!("\x1b[200~{t}\x1b[201~").into_bytes())
+            egui::Event::Ime(egui::ImeEvent::Commit(t)) => Some(plain_text(&t).into_bytes()),
+            egui::Event::Paste(t) => {
+                Some(paste_bytes(&t, mode.contains(TermMode::BRACKETED_PASTE)))
             }
-            egui::Event::Paste(t) => Some(t.into_bytes()),
             // An image on the clipboard (a screenshot) has no text to send:
             // pass the Ctrl+V on, and Claude Code reads the image itself.
             egui::Event::PasteImage(_) => Some(vec![0x16]),
             // egui turns Ctrl+C / Ctrl+X into clipboard events.
-            egui::Event::Copy => Some(vec![0x03]),
-            egui::Event::Cut => Some(vec![0x18]),
+            // On a Mac those are Cmd+C and Cmd+X, which must not interrupt.
+            egui::Event::Copy if !cfg!(target_os = "macos") => Some(vec![0x03]),
+            egui::Event::Cut if !cfg!(target_os = "macos") => Some(vec![0x18]),
             egui::Event::Key {
                 key,
                 pressed: true,
@@ -1153,28 +1447,87 @@ fn input_bytes(events: &[egui::Event], mode: TermMode) -> Vec<Vec<u8>> {
     out
 }
 
-fn key_bytes(key: Key, m: Modifiers, mode: TermMode) -> Option<Vec<u8>> {
-    let app = mode.contains(TermMode::APP_CURSOR);
-    let arrow = |c: char| {
-        Some(
-            if app {
-                format!("\x1bO{c}")
-            } else {
-                format!("\x1b[{c}")
-            }
-            .into_bytes(),
+/// Whether the text event at `i` came from a key held with Alt alone.
+fn alt_key(events: &[egui::Event], i: usize) -> bool {
+    !cfg!(target_os = "macos")
+        && matches!(
+            i.checked_sub(1).and_then(|p| events.get(p)),
+            Some(egui::Event::Key { pressed: true, modifiers, .. })
+                if modifiers.alt && !modifiers.ctrl
         )
-    };
-    if m.ctrl && !m.shift {
-        // Ctrl+letter -> control byte. Ctrl+C/X arrive as Copy/Cut events instead.
-        let name = key.name();
-        if name.len() == 1 {
-            let ch = name.as_bytes()[0].to_ascii_lowercase();
-            if ch.is_ascii_lowercase() {
-                return Some(vec![ch - b'a' + 1]);
-            }
-        }
+}
+
+/// Pasted text as the program must receive it. Control characters go: an
+/// escape sequence in the clipboard could end the bracketed paste early, and
+/// what follows would run as if typed. Without bracketed paste a line end is
+/// the Enter key, as every terminal sends it.
+pub(crate) fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    let text = plain_text(text);
+    if bracketed {
+        format!("\x1b[200~{text}\x1b[201~").into_bytes()
+    } else {
+        text.replace('\n', "\r").into_bytes()
     }
+}
+
+/// `text` without control characters, its line ends as `\n`.
+pub(crate) fn plain_text(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
+}
+
+/// The control byte of Ctrl and a key, as terminals have always sent it.
+fn ctrl_byte(key: Key) -> Option<u8> {
+    match key {
+        Key::Space => return Some(0),
+        Key::OpenBracket => return Some(0x1b),
+        Key::Backslash => return Some(0x1c),
+        Key::CloseBracket => return Some(0x1d),
+        Key::Slash => return Some(0x1f),
+        _ => {}
+    }
+    // Ctrl+C/X arrive as Copy/Cut events instead.
+    match key.name().as_bytes() {
+        [c] if c.is_ascii_alphabetic() => Some(c.to_ascii_lowercase() - b'a' + 1),
+        _ => None,
+    }
+}
+
+/// xterm's code for the modifiers held with a function key; 1 is none.
+fn modifier_code(m: Modifiers) -> u8 {
+    1 + u8::from(m.shift) + 2 * u8::from(m.alt) + 4 * u8::from(m.ctrl)
+}
+
+fn key_bytes(key: Key, m: Modifiers, mode: TermMode) -> Option<Vec<u8>> {
+    if m.ctrl
+        && !m.shift
+        && let Some(b) = ctrl_byte(key)
+    {
+        return Some(if m.alt { vec![0x1b, b] } else { vec![b] });
+    }
+    let code = modifier_code(m);
+    // Arrows, Home, End and F1 to F4: a letter, with the modifiers before it.
+    let letter = |c: char, ss3: bool| {
+        let seq = match (code, ss3) {
+            (1, true) => format!("\x1bO{c}"),
+            (1, false) => format!("\x1b[{c}"),
+            _ => format!("\x1b[1;{code}{c}"),
+        };
+        Some(seq.into_bytes())
+    };
+    // The other function keys: a number and `~`.
+    let tilde = |n: u8| {
+        let seq = if code == 1 {
+            format!("\x1b[{n}~")
+        } else {
+            format!("\x1b[{n};{code}~")
+        };
+        Some(seq.into_bytes())
+    };
+    let app = mode.contains(TermMode::APP_CURSOR);
     let s: &[u8] = match key {
         Key::Enter if m.shift || m.alt => b"\x1b\r",
         Key::Enter => b"\r",
@@ -1183,16 +1536,28 @@ fn key_bytes(key: Key, m: Modifiers, mode: TermMode) -> Option<Vec<u8>> {
         Key::Tab if m.shift => b"\x1b[Z",
         Key::Tab => b"\t",
         Key::Escape => b"\x1b",
-        Key::ArrowUp => return arrow('A'),
-        Key::ArrowDown => return arrow('B'),
-        Key::ArrowRight => return arrow('C'),
-        Key::ArrowLeft => return arrow('D'),
-        Key::Home => b"\x1b[H",
-        Key::End => b"\x1b[F",
-        Key::PageUp => b"\x1b[5~",
-        Key::PageDown => b"\x1b[6~",
-        Key::Delete => b"\x1b[3~",
-        Key::Insert => b"\x1b[2~",
+        Key::ArrowUp => return letter('A', app),
+        Key::ArrowDown => return letter('B', app),
+        Key::ArrowRight => return letter('C', app),
+        Key::ArrowLeft => return letter('D', app),
+        Key::Home => return letter('H', app),
+        Key::End => return letter('F', app),
+        Key::F1 => return letter('P', true),
+        Key::F2 => return letter('Q', true),
+        Key::F3 => return letter('R', true),
+        Key::F4 => return letter('S', true),
+        Key::Insert => return tilde(2),
+        Key::Delete => return tilde(3),
+        Key::PageUp => return tilde(5),
+        Key::PageDown => return tilde(6),
+        Key::F5 => return tilde(15),
+        Key::F6 => return tilde(17),
+        Key::F7 => return tilde(18),
+        Key::F8 => return tilde(19),
+        Key::F9 => return tilde(20),
+        Key::F10 => return tilde(21),
+        Key::F11 => return tilde(23),
+        Key::F12 => return tilde(24),
         _ => return None,
     };
     Some(s.to_vec())
@@ -1217,6 +1582,19 @@ fn resolve(color: Color, colors: &alacritty_terminal::term::color::Colors, fg: b
             }
         }
     }
+}
+
+/// The theme's color `index`, for a program that asks. One the program set
+/// itself is not looked up: the question arrives with the terminal locked.
+fn default_rgb(index: usize) -> Rgb {
+    let none = alacritty_terminal::term::color::Colors::default();
+    let c = if index == NamedColor::Background as usize {
+        BG()
+    } else {
+        indexed(index, &none)
+    };
+    let [r, g, b, _] = c.to_array();
+    Rgb { r, g, b }
 }
 
 fn indexed(i: usize, colors: &alacritty_terminal::term::color::Colors) -> Color32 {
@@ -1304,5 +1682,319 @@ mod tests {
         );
         assert_eq!(sent(&[key(Key::Enter, true)]), b"\r");
         assert_eq!(sent(&[key(Key::ArrowUp, true)]), b"\x1b[A");
+    }
+
+    fn with_mods(k: Key, modifiers: Modifiers) -> Vec<u8> {
+        key_bytes(k, modifiers, TermMode::empty()).unwrap_or_default()
+    }
+
+    #[test]
+    fn modified_and_function_keys_are_sent_as_xterm_does() {
+        assert_eq!(with_mods(Key::ArrowLeft, Modifiers::CTRL), b"\x1b[1;5D");
+        assert_eq!(with_mods(Key::ArrowUp, Modifiers::SHIFT), b"\x1b[1;2A");
+        assert_eq!(with_mods(Key::Delete, Modifiers::CTRL), b"\x1b[3;5~");
+        assert_eq!(with_mods(Key::F1, Modifiers::NONE), b"\x1bOP");
+        assert_eq!(with_mods(Key::F12, Modifiers::NONE), b"\x1b[24~");
+        assert_eq!(with_mods(Key::Space, Modifiers::CTRL), b"\0");
+        assert_eq!(with_mods(Key::A, Modifiers::CTRL), b"\x01");
+        let app = key_bytes(Key::Home, Modifiers::NONE, TermMode::APP_CURSOR);
+        assert_eq!(app.as_deref(), Some(b"\x1bOH".as_slice()));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn alt_and_a_letter_send_escape_first() {
+        let mut press = key(Key::B, true);
+        if let egui::Event::Key { modifiers, .. } = &mut press {
+            *modifiers = Modifiers::ALT;
+        }
+        assert_eq!(sent(&[press, egui::Event::Text("b".into())]), b"\x1bb");
+        assert_eq!(
+            sent(&[key(Key::B, true), egui::Event::Text("b".into())]),
+            b"b"
+        );
+    }
+
+    #[test]
+    fn pasted_text_cannot_leave_the_paste() {
+        let evil = egui::Event::Paste("a\x1b[201~\r\nrm x\r".into());
+        let got = input_bytes(std::slice::from_ref(&evil), TermMode::BRACKETED_PASTE).concat();
+        assert_eq!(got, b"\x1b[200~a[201~\nrm x\n\x1b[201~");
+        assert_eq!(sent(&[egui::Event::Paste("a\r\nb\tc".into())]), b"a\rb\tc");
+    }
+
+    #[test]
+    fn far_columns_keep_the_old_wheel_report_in_bytes() {
+        let at = Point::new(Line(0), Column(150));
+        assert_eq!(wheel_report(1, at, false), [0x1b, b'[', b'M', 96, 183, 33]);
+    }
+
+    /// A terminal whose program printed `text` and stays open.
+    fn showing(text: &str, cols: usize) -> Terminal {
+        let launch = Launch {
+            cwd: std::env::temp_dir(),
+            program: Some((
+                "sh".into(),
+                vec!["-c".into(), format!("read go; printf '{text}'; sleep 30")],
+            )),
+            env: Default::default(),
+        };
+        let mut t = Terminal::spawn(&egui::Context::default(), launch, 4242).unwrap();
+        t.resize(Size { cols, lines: 10 }, Vec2::new(8.0, 16.0));
+        t.write(*b"\r");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let tail: String = text.trim_end_matches("\\n").chars().rev().take(4).collect();
+        let tail: String = tail.chars().rev().collect();
+        while !t.screen_text().contains(&tail) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        t
+    }
+
+    /// Whether the program's answer shows up before the deadline.
+    fn shows(t: &Terminal, text: &str) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if t.screen_text().contains(text) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[test]
+    fn mouse_reports_name_the_button_the_cell_and_the_keys() {
+        let at = Point::new(Line(2), Column(4));
+        let sgr = TermMode::SGR_MOUSE;
+        let report = |code, keys, mode, up| {
+            String::from_utf8(mouse_report(code, keys, at, mode, up)).unwrap()
+        };
+        assert_eq!(report(0, Modifiers::NONE, sgr, false), "\x1b[<0;5;3M");
+        assert_eq!(report(2, Modifiers::NONE, sgr, true), "\x1b[<2;5;3m");
+        assert_eq!(report(32, Modifiers::CTRL, sgr, false), "\x1b[<48;5;3M");
+        let old = TermMode::empty();
+        assert_eq!(report(0, Modifiers::NONE, old, false), "\x1b[M %#");
+        assert_eq!(report(0, Modifiers::NONE, old, true), "\x1b[M#%#");
+    }
+
+    fn on_screen(t: Terminal) -> egui_kittest::Harness<'static, Terminal> {
+        egui_kittest::Harness::builder()
+            .with_size(Vec2::new(700.0, 300.0))
+            .build_ui_state(
+                |ui, t: &mut Terminal| {
+                    crate::theme::install(ui.ctx());
+                    t.show(ui);
+                },
+                t,
+            )
+    }
+
+    fn press(
+        pos: Pos2,
+        button: egui::PointerButton,
+        pressed: bool,
+        held: Modifiers,
+    ) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: held,
+        }
+    }
+
+    /// Presses at the first point, moves to the second and releases there.
+    fn drag(
+        h: &mut egui_kittest::Harness<'static, Terminal>,
+        button: egui::PointerButton,
+        held: Modifiers,
+        x: [f32; 2],
+    ) {
+        let [from, to] = x.map(|x| Pos2::new(x, 30.0));
+        for e in [
+            egui::Event::PointerMoved(from),
+            press(from, button, true, held),
+            egui::Event::PointerMoved(to),
+            press(to, button, false, held),
+        ] {
+            h.event(e);
+            h.step();
+        }
+        h.step();
+    }
+
+    #[test]
+    fn a_program_that_reads_the_mouse_gets_the_drag_and_shift_selects() {
+        // What reaches the program is echoed on its screen.
+        let t = showing("\\033[?1002h\\033[?1006hhello world and more text", 80);
+        let mut h = on_screen(t);
+        h.step();
+        let left = egui::PointerButton::Primary;
+        drag(&mut h, left, Modifiers::NONE, [20.0, 120.0]);
+        assert!(shows(h.state(), "[<0;"), "{}", h.state().screen_text());
+        assert!(shows(h.state(), "[<32;"), "{}", h.state().screen_text());
+        assert!(shows(h.state(), "m"), "{}", h.state().screen_text());
+        assert!(h.state().term.lock().selection.is_none());
+        let before = h.state().screen_text();
+        drag(&mut h, left, Modifiers::SHIFT, [20.0, 120.0]);
+        let picked = h.state().term.lock().selection_to_string();
+        assert!(picked.is_some_and(|p| p.contains("lo wor")));
+        assert_eq!(h.state().screen_text(), before);
+    }
+
+    #[test]
+    fn a_middle_click_pastes_what_was_selected() {
+        let mut h = on_screen(showing("hello world and more text\\n", 80));
+        h.step();
+        drag(
+            &mut h,
+            egui::PointerButton::Primary,
+            Modifiers::NONE,
+            [20.0, 200.0],
+        );
+        let picked = h.state().term.lock().selection_to_string().unwrap();
+        assert!(picked.len() > 3, "{picked:?}");
+        drag(
+            &mut h,
+            egui::PointerButton::Middle,
+            Modifiers::NONE,
+            [20.0, 20.0],
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while h.state().screen_text().matches(picked.trim()).count() < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{}",
+                h.state().screen_text()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn an_input_method_composes_at_the_cursor() {
+        let mut h = on_screen(showing("ready", 80));
+        h.step();
+        drag(
+            &mut h,
+            egui::PointerButton::Primary,
+            Modifiers::NONE,
+            [20.0, 20.0],
+        );
+        let ime = h.output().platform_output.ime;
+        assert!(ime.is_some_and(|i| i.cursor_rect.min.x > 20.0));
+        h.event(egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: "nihon".into(),
+            active_range_chars: None,
+        }));
+        h.step();
+        assert_eq!(h.state().composing, "nihon");
+        h.event(egui::Event::Ime(egui::ImeEvent::Commit("done!".into())));
+        h.step();
+        assert_eq!(h.state().composing, "");
+        assert!(shows(h.state(), "readydone!"));
+    }
+
+    #[test]
+    fn a_program_can_copy_but_never_read_the_clipboard() {
+        let t = showing("\\033]52;c;aGVsbG8=\\007\\033]52;c;?\\007done", 80);
+        assert_eq!(t.take_copied().as_deref(), Some("hello"));
+        assert_eq!(t.take_copied(), None);
+        assert!(!t.screen_text().contains("52;"), "{}", t.screen_text());
+    }
+
+    #[test]
+    fn a_program_that_asks_gets_the_background_color() {
+        // The terminal echoes what a program does not read.
+        let t = showing("\\033]11;?\\007done", 80);
+        let Rgb { r, g, b } = default_rgb(NamedColor::Background as usize);
+        assert_eq!(Color32::from_rgb(r, g, b), BG());
+        let answer = format!("11;rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}");
+        assert!(shows(&t, &answer), "{}", t.screen_text());
+    }
+
+    #[test]
+    fn text_from_an_input_method_is_typed_once_composed() {
+        let ime = egui::Event::Ime;
+        let draft = egui::ImeEvent::Preedit {
+            text: "に".into(),
+            active_range_chars: None,
+        };
+        assert_eq!(sent(&[ime(draft)]), b"");
+        let done = egui::ImeEvent::Commit("日本".into());
+        assert_eq!(sent(&[ime(done)]), "日本".as_bytes());
+    }
+
+    fn found(t: &Terminal) -> Option<Match> {
+        t.search.as_ref().and_then(|s| s.found.clone())
+    }
+
+    fn search_for(t: &mut Terminal, query: &str) {
+        t.search = Some(Search {
+            query: query.into(),
+            found: None,
+            focus: false,
+        });
+        t.find(Direction::Left);
+        assert!(found(t).is_some(), "{:?}", t.screen_text());
+    }
+
+    #[test]
+    fn find_steps_through_every_match_both_ways() {
+        let mut t = showing("needle\\nneedle\\nneedle\\n", 80);
+        search_for(&mut t, "needle");
+        let last = found(&t);
+        t.find(Direction::Left);
+        let previous = found(&t);
+        assert_ne!(last, previous);
+        t.find(Direction::Right);
+        assert_eq!(found(&t), last);
+    }
+
+    #[test]
+    fn find_after_the_terminal_shrank_does_not_panic() {
+        let mut t = showing("%60sneedle\\n", 80);
+        search_for(&mut t, "needle");
+        t.resize(Size { cols: 40, lines: 5 }, Vec2::new(8.0, 16.0));
+        t.find(Direction::Right);
+        t.find(Direction::Left);
+        assert!(found(&t).is_some());
+    }
+
+    #[test]
+    fn wide_characters_read_without_gaps() {
+        let t = showing("日本.txt", 80);
+        assert!(
+            t.screen_text().contains("日本.txt"),
+            "{:?}",
+            t.screen_text()
+        );
+    }
+
+    #[test]
+    fn a_wrapped_url_is_one_link() {
+        let url = "https://example.com/a/very/long/path/that/wraps";
+        let t = showing(url, 20);
+        let cell = Vec2::new(8.0, 16.0);
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(160.0, 160.0));
+        let row = t
+            .screen_text()
+            .lines()
+            .position(|l| l.contains("https"))
+            .unwrap();
+        for (line, cols) in [(row, 0..20), (row + 1, 0..20), (row + 2, 0..7)] {
+            let at = Pos2::new(12.0, line as f32 * 16.0 + 4.0);
+            let link = t.link_at(at, rect, cell).unwrap();
+            assert_eq!((link.target.as_str(), link.cols), (url, cols));
+        }
+        let blank = std::path::Path::new("/tmp");
+        assert_eq!(link_target("a , b", 2, blank), None);
+    }
+
+    #[test]
+    fn words_of_the_btw_footer_higher_up_are_conversation() {
+        assert!(btw_panel_open("answer\n\n esc to go back\n\n"));
+        assert!(!btw_panel_open("press esc to go back\n1\n2\n3\n4\n"));
     }
 }
