@@ -49,16 +49,40 @@ pub fn inbox_path(session_id: i64) -> PathBuf {
 pub const RUNTIME_DIR_ENV: &str = "RELAY_RUNTIME_DIR";
 
 pub fn runtime_dir() -> PathBuf {
-    let dir = std::env::var_os(RUNTIME_DIR_ENV).map_or_else(
-        || {
-            dirs::runtime_dir()
-                .unwrap_or_else(std::env::temp_dir)
-                .join("relay")
-        },
-        PathBuf::from,
-    );
-    let _ = std::fs::create_dir_all(&dir);
+    let dir = std::env::var_os(RUNTIME_DIR_ENV).map_or_else(default_runtime_dir, PathBuf::from);
+    // Prompts and the control socket live here: only the user may read them.
+    let made =
+        std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
+            .create(&dir);
+    if let Err(e) = made {
+        log::warn!("cannot create {}: {e}", dir.display());
+    }
     dir
+}
+
+/// The user's own runtime folder. Without one, Linux falls back to the cache
+/// folder and not to /tmp, where another user could own `relay` first; macOS
+/// gives every user a private temp folder.
+#[cfg(not(test))]
+fn default_runtime_dir() -> PathBuf {
+    let fallback = || {
+        if cfg!(target_os = "macos") {
+            std::env::temp_dir()
+        } else {
+            dirs::cache_dir().unwrap_or_else(std::env::temp_dir)
+        }
+    };
+    dirs::runtime_dir().unwrap_or_else(fallback).join("relay")
+}
+
+/// Tests must never reach the running Relay: their sessions are also numbered
+/// 1 and 2, and opening one deletes that session's inbox. Each test has its
+/// own thread, so each gets its own folder.
+#[cfg(test)]
+fn default_runtime_dir() -> PathBuf {
+    std::env::temp_dir()
+        .join(format!("relay-tests-{}", std::process::id()))
+        .join(format!("{:?}", std::thread::current().id()))
 }
 
 /// Reads complete new lines of `path` past `offset`, keeping a partial line.
@@ -273,7 +297,18 @@ pub fn input_box(screen: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::input_box;
+    use super::{input_box, runtime_dir};
+
+    #[test]
+    fn tests_never_use_the_folder_of_the_running_relay() {
+        let dir = runtime_dir();
+        assert_ne!(
+            Some(dir.clone()),
+            dirs::runtime_dir().map(|d| d.join("relay"))
+        );
+        let other = std::thread::spawn(runtime_dir).join().unwrap();
+        assert_ne!(dir, other, "two tests share a folder");
+    }
 
     #[test]
     fn reads_the_input_box_and_sees_a_dialog_as_none() {

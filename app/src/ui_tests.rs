@@ -2043,7 +2043,10 @@ fn project_dots_show_on_hover() {
     h.run_steps(3);
     assert_eq!(h.query_all_by_label("⋯").count(), before);
     let name = h.get_by_label("dotsproject").rect();
-    h.event(egui::Event::PointerMoved(egui::pos2(name.right() + 90.0, name.center().y)));
+    h.event(egui::Event::PointerMoved(egui::pos2(
+        name.right() + 90.0,
+        name.center().y,
+    )));
     h.run_steps(3);
     assert_eq!(
         h.query_all_by_label("⋯").count(),
@@ -2378,10 +2381,15 @@ fn wheel_scrolls_a_real_btw_panel() {
         false
     };
     assert!(wait_for(&mut h, "❯", 30), "{}", h.state().screen_text());
-    h.state().write(b"/btw list 60 numbered one-line facts about the sea, nothing else");
+    h.state()
+        .write(b"/btw list 60 numbered one-line facts about the sea, nothing else");
     std::thread::sleep(std::time::Duration::from_millis(500));
     h.state().write(b"\r");
-    assert!(wait_for(&mut h, " more", 120), "{}", h.state().screen_text());
+    assert!(
+        wait_for(&mut h, " more", 120),
+        "{}",
+        h.state().screen_text()
+    );
     std::thread::sleep(std::time::Duration::from_secs(2));
     h.run_steps(3);
     let before = h.state().screen_text();
@@ -2421,11 +2429,17 @@ fn many_legs_do_not_overlap_the_wordmark() {
         bar.run();
         let wordmark = bar.get_by_label("Relay").rect().right();
         let view = bar.get_by_label("Milestones").rect().left();
-        assert!(view > wordmark, "at {width}px Milestones starts at {view}, wordmark ends at {wordmark}");
+        assert!(
+            view > wordmark,
+            "at {width}px Milestones starts at {view}, wordmark ends at {wordmark}"
+        );
         let leg = bar.get_by_label("Leg 1 of 39").rect().left();
         assert!(leg > view, "the leg label sits right of the view buttons");
         if width > 1500.0 {
-            bar.render().expect("render").save("../target/topbar-many.png").unwrap();
+            bar.render()
+                .expect("render")
+                .save("../target/topbar-many.png")
+                .unwrap();
         }
     }
 }
