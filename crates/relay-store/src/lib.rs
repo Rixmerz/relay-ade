@@ -122,7 +122,15 @@ CREATE TABLE IF NOT EXISTS milestone_legs (
   goal_id INTEGER NOT NULL,
   milestone_id INTEGER NOT NULL REFERENCES milestones(id) ON DELETE CASCADE,
   PRIMARY KEY (session_id, goal_id));
+CREATE INDEX IF NOT EXISTS milestone_legs_by_milestone ON milestone_legs(milestone_id);
 ";
+
+/// The setting holding the highest session id ever given. SQLite reuses the
+/// id of a deleted last row, and the new session would inherit what is kept
+/// under the old one's.
+const LAST_SESSION_ID: &str = "last_session_id";
+/// Settings kept per session, as `prefix` + session id.
+const PER_SESSION: [&str; 3] = ["claude_options:", "leg_limit:", "font_size:"];
 
 pub struct Store {
     conn: Connection,
@@ -147,20 +155,34 @@ fn status_from(s: &str) -> GoalStatus {
 /// Brings a database made by an older Relay up to the current schema.
 /// Columns are only ever added, so older builds can still read it.
 fn migrate(conn: &Connection) -> Result<()> {
-    let mut st = conn.prepare("SELECT name FROM pragma_table_info('goals')")?;
-    let cols: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<Result<_>>()?;
-    let added = [
-        ("started_at", "INTEGER"),
-        ("finished_at", "INTEGER"),
-        ("tokens", "INTEGER"),
-        ("files", "TEXT"),
-        ("checkpoint", "INTEGER NOT NULL DEFAULT 0"),
-        ("stacked", "INTEGER NOT NULL DEFAULT 0"),
-        ("as_prompt", "INTEGER"),
-    ];
-    for (col, ty) in added {
-        if !cols.iter().any(|c| c == col) {
-            conn.execute_batch(&format!("ALTER TABLE goals ADD COLUMN {col} {ty}"))?;
+    add_columns(
+        conn,
+        "goals",
+        &[
+            ("started_at", "INTEGER"),
+            ("finished_at", "INTEGER"),
+            ("tokens", "INTEGER"),
+            ("files", "TEXT"),
+            ("checkpoint", "INTEGER NOT NULL DEFAULT 0"),
+            ("stacked", "INTEGER NOT NULL DEFAULT 0"),
+            ("as_prompt", "INTEGER"),
+        ],
+    )?;
+    add_columns(
+        conn,
+        "sessions",
+        &[("last_goal_id", "INTEGER NOT NULL DEFAULT 0")],
+    )
+}
+
+fn add_columns(conn: &Connection, table: &str, columns: &[(&str, &str)]) -> Result<()> {
+    let mut st = conn.prepare("SELECT name FROM pragma_table_info(?1)")?;
+    let there: Vec<String> = st
+        .query_map([table], |r| r.get(0))?
+        .collect::<Result<_>>()?;
+    for (col, ty) in columns {
+        if !there.iter().any(|c| c == col) {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {ty}"))?;
         }
     }
     Ok(())
@@ -176,7 +198,9 @@ impl Store {
     }
 
     fn init(conn: Connection) -> Result<Self> {
-        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;",
+        )?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
         Ok(Self { conn })
@@ -217,7 +241,7 @@ impl Store {
     pub fn projects(&self) -> Result<Vec<Project>> {
         let mut st = self
             .conn
-            .prepare("SELECT id, name FROM projects ORDER BY position")?;
+            .prepare_cached("SELECT id, name FROM projects ORDER BY position, id")?;
         st.query_map([], |r| {
             Ok(Project {
                 id: r.get(0)?,
@@ -239,10 +263,28 @@ impl Store {
         tx.commit()
     }
 
-    pub fn delete_project(&self, id: i64) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM projects WHERE id=?1", [id])
-            .map(drop)
+    pub fn delete_project(&mut self, id: i64) -> Result<()> {
+        self.delete_with_sessions("projects", id)
+    }
+
+    /// Deletes a row and the settings of the sessions that go with it.
+    fn delete_with_sessions(&mut self, table: &str, id: i64) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(&format!("DELETE FROM {table} WHERE id=?1"), [id])?;
+        for prefix in PER_SESSION {
+            tx.execute(
+                "DELETE FROM settings WHERE substr(key, 1, length(?1)) = ?1
+                 AND CAST(substr(key, length(?1) + 1) AS INTEGER) NOT IN (SELECT id FROM sessions)",
+                [prefix],
+            )?;
+        }
+        // Undo points: `rewind:<session>:<leg>`; the cast stops at the colon.
+        tx.execute(
+            "DELETE FROM settings WHERE key LIKE 'rewind:%'
+             AND CAST(substr(key, 8) AS INTEGER) NOT IN (SELECT id FROM sessions)",
+            [],
+        )?;
+        tx.commit()
     }
 
     pub fn add_route(&self, project_id: i64, path: &str) -> Result<i64> {
@@ -255,8 +297,8 @@ impl Store {
     }
 
     pub fn routes(&self, project_id: i64) -> Result<Vec<Route>> {
-        let mut st = self.conn.prepare(
-            "SELECT id, project_id, path FROM routes WHERE project_id=?1 ORDER BY position",
+        let mut st = self.conn.prepare_cached(
+            "SELECT id, project_id, path FROM routes WHERE project_id=?1 ORDER BY position, id",
         )?;
         st.query_map([project_id], |r| {
             Ok(Route {
@@ -282,24 +324,32 @@ impl Store {
         )
     }
 
-    pub fn delete_route(&self, id: i64) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM routes WHERE id=?1", [id])
-            .map(drop)
+    pub fn delete_route(&mut self, id: i64) -> Result<()> {
+        self.delete_with_sessions("routes", id)
     }
 
     pub fn add_session(&self, route_id: i64, name: &str, claude_id: Option<&str>) -> Result<i64> {
         let pos = self.next_pos("sessions", Some(("route_id", route_id)))?;
-        self.conn.execute(
-            "INSERT INTO sessions(route_id, name, claude_id, position) VALUES (?1, ?2, ?3, ?4)",
-            params![route_id, name, claude_id, pos],
+        let tx = self.conn.unchecked_transaction()?;
+        let id: i64 = tx.query_row(
+            "SELECT 1 + MAX(
+               (SELECT COALESCE(MAX(id), 0) FROM sessions),
+               (SELECT COALESCE(MAX(CAST(value AS INTEGER)), 0) FROM settings WHERE key=?1))",
+            [LAST_SESSION_ID],
+            |r| r.get(0),
         )?;
-        Ok(self.conn.last_insert_rowid())
+        tx.execute(
+            "INSERT INTO sessions(id, route_id, name, claude_id, position) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, route_id, name, claude_id, pos],
+        )?;
+        self.set_setting(LAST_SESSION_ID, &id.to_string())?;
+        tx.commit()?;
+        Ok(id)
     }
 
     pub fn sessions(&self, route_id: i64) -> Result<Vec<Session>> {
-        let mut st = self.conn.prepare(
-            "SELECT id, route_id, name, claude_id FROM sessions WHERE route_id=?1 ORDER BY position",
+        let mut st = self.conn.prepare_cached(
+            "SELECT id, route_id, name, claude_id FROM sessions WHERE route_id=?1 ORDER BY position, id",
         )?;
         st.query_map([route_id], |r| {
             Ok(Session {
@@ -339,9 +389,18 @@ impl Store {
             .map(drop)
     }
 
-    pub fn delete_session(&self, id: i64) -> Result<()> {
+    pub fn delete_session(&mut self, id: i64) -> Result<()> {
+        // The id may be the highest one given by a Relay that did not record it.
+        let last = self.setting(LAST_SESSION_ID)?;
+        if last.and_then(|v| v.parse().ok()).unwrap_or(0) < id {
+            self.set_setting(LAST_SESSION_ID, &id.to_string())?;
+        }
+        self.delete_with_sessions("sessions", id)
+    }
+
+    pub fn delete_setting(&self, key: &str) -> Result<()> {
         self.conn
-            .execute("DELETE FROM sessions WHERE id=?1", [id])
+            .execute("DELETE FROM settings WHERE key=?1", [key])
             .map(drop)
     }
 
@@ -395,9 +454,9 @@ impl Store {
     }
 
     pub fn milestones(&self, project_id: i64) -> Result<Vec<Milestone>> {
-        let mut st = self.conn.prepare(
+        let mut st = self.conn.prepare_cached(
             "SELECT id, project_id, name, gate, state, fixes, note FROM milestones
-             WHERE project_id=?1 ORDER BY position",
+             WHERE project_id=?1 ORDER BY position, id",
         )?;
         st.query_map([project_id], Self::milestone_from_row)?
             .collect()
@@ -475,9 +534,9 @@ impl Store {
         &self,
         session_id: i64,
     ) -> Result<std::collections::HashMap<i64, i64>> {
-        let mut st = self
-            .conn
-            .prepare("SELECT goal_id, milestone_id FROM milestone_legs WHERE session_id=?1")?;
+        let mut st = self.conn.prepare_cached(
+            "SELECT goal_id, milestone_id FROM milestone_legs WHERE session_id=?1",
+        )?;
         st.query_map([session_id], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect()
     }
@@ -499,9 +558,9 @@ impl Store {
         let sql = format!(
             "SELECT {GOAL_COLS}, g.session_id FROM milestone_legs m
              JOIN goals g ON g.session_id = m.session_id AND g.id = m.goal_id
-             WHERE m.milestone_id=?1 ORDER BY g.session_id, g.position"
+             WHERE m.milestone_id=?1 ORDER BY g.session_id, g.position, g.id"
         );
-        let mut st = self.conn.prepare(&sql)?;
+        let mut st = self.conn.prepare_cached(&sql)?;
         st.query_map([milestone_id], |r| {
             Ok(MilestoneLeg {
                 goal: goal_from_row(r)?,
@@ -515,36 +574,55 @@ impl Store {
     pub fn save_goals(&mut self, session_id: i64, goals: &[Goal]) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM goals WHERE session_id=?1", [session_id])?;
-        for (pos, g) in goals.iter().enumerate() {
-            tx.execute(
+        let mut insert = tx.prepare_cached(
                 "INSERT INTO goals(session_id, id, position, text, status, summary, reason,
                                    started_at, finished_at, tokens, files, checkpoint, stacked, as_prompt)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-                params![
-                    session_id,
-                    g.id,
-                    pos as i64,
-                    g.text,
-                    status_str(g.status),
-                    g.summary,
-                    g.reason,
-                    g.started_at,
-                    g.finished_at,
-                    g.tokens,
-                    files_to_text(&g.files),
-                    g.checkpoint,
-                    g.stacked,
-                    g.as_prompt
-                ],
-            )?;
+        )?;
+        for (pos, g) in goals.iter().enumerate() {
+            insert.execute(params![
+                session_id,
+                g.id,
+                pos as i64,
+                g.text,
+                status_str(g.status),
+                g.summary,
+                g.reason,
+                g.started_at,
+                g.finished_at,
+                g.tokens,
+                files_to_text(&g.files),
+                g.checkpoint,
+                g.stacked,
+                g.as_prompt
+            ])?;
         }
+        drop(insert);
+        let last = goals.iter().map(|g| g.id).max().unwrap_or(0);
+        tx.execute(
+            "UPDATE sessions SET last_goal_id=?2 WHERE id=?1 AND last_goal_id < ?2",
+            [session_id, last],
+        )?;
         tx.commit()
     }
 
+    /// The highest leg id a session ever had, deleted legs included.
+    pub fn last_goal_id(&self, session_id: i64) -> Result<i64> {
+        self.conn.query_row(
+            "SELECT MAX(
+               COALESCE((SELECT last_goal_id FROM sessions WHERE id=?1), 0),
+               COALESCE((SELECT MAX(goal_id) FROM milestone_legs WHERE session_id=?1), 0),
+               COALESCE((SELECT MAX(id) FROM goals WHERE session_id=?1), 0))",
+            [session_id],
+            |r| r.get(0),
+        )
+    }
+
     pub fn goals(&self, session_id: i64) -> Result<Vec<Goal>> {
-        let sql =
-            format!("SELECT {GOAL_COLS} FROM goals g WHERE g.session_id=?1 ORDER BY g.position");
-        let mut st = self.conn.prepare(&sql)?;
+        let sql = format!(
+            "SELECT {GOAL_COLS} FROM goals g WHERE g.session_id=?1 ORDER BY g.position, g.id"
+        );
+        let mut st = self.conn.prepare_cached(&sql)?;
         st.query_map([session_id], goal_from_row)?.collect()
     }
 
@@ -555,30 +633,32 @@ impl Store {
         if q.is_empty() {
             return Ok(Vec::new());
         }
-        let escaped = q
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        let like = format!("%{escaped}%");
+        // SQLite's LIKE only folds ASCII case, so "Á" would not find "á".
+        let q = q.to_lowercase();
         let sql = format!(
             "SELECT {GOAL_COLS}, s.id, s.name, p.name FROM goals g
              JOIN sessions s ON s.id = g.session_id
              JOIN routes r ON r.id = s.route_id
              JOIN projects p ON p.id = r.project_id
-             WHERE (g.text LIKE ?1 ESCAPE '\\' OR g.summary LIKE ?1 ESCAPE '\\')
-               AND g.checkpoint = 0
-             ORDER BY COALESCE(g.finished_at, g.started_at, 0) DESC
-             LIMIT ?2"
+             WHERE g.checkpoint = 0
+             ORDER BY COALESCE(g.finished_at, g.started_at, 0) DESC"
         );
-        let mut st = self.conn.prepare(&sql)?;
-        st.query_map(params![like, limit as i64], |r| {
+        let mut st = self.conn.prepare_cached(&sql)?;
+        let all = st.query_map([], |r| {
             Ok(Found {
                 goal: goal_from_row(r)?,
                 session_id: r.get(12)?,
                 session: r.get(13)?,
                 project: r.get(14)?,
             })
-        })?
+        })?;
+        let has = |t: &str| t.to_lowercase().contains(&q);
+        all.filter(|f| {
+            f.as_ref().map_or(true, |f| {
+                has(&f.goal.text) || f.goal.summary.as_deref().is_some_and(has)
+            })
+        })
+        .take(limit)
         .collect()
     }
 }
@@ -685,6 +765,63 @@ mod tests {
         s.delete_project(a)?;
         assert!(s.session(sid)?.is_none());
         assert!(s.goals(sid)?.is_empty());
+        Ok(())
+    }
+
+    fn session(s: &Store) -> Result<(i64, i64)> {
+        let p = s.add_project("p")?;
+        let r = s.add_route(p, "/x")?;
+        Ok((r, s.add_session(r, "a", None)?))
+    }
+
+    #[test]
+    fn a_new_session_never_inherits_from_a_deleted_one() -> Result<()> {
+        let mut s = Store::in_memory()?;
+        let (r, a) = session(&s)?;
+        let kept = s.add_session(r, "kept", None)?;
+        for id in [a, kept] {
+            s.set_setting(&format!("claude_options:{id}"), "{}")?;
+            s.set_setting(&format!("rewind:{id}:1"), "abc")?;
+        }
+        let b = s.add_session(r, "b", None)?;
+        s.delete_session(b)?;
+        s.delete_session(a)?;
+        assert!(s.add_session(r, "c", None)? > b, "id given twice");
+        assert_eq!(s.setting(&format!("claude_options:{a}"))?, None);
+        assert_eq!(s.setting(&format!("rewind:{a}:1"))?, None);
+        assert!(s.setting(&format!("claude_options:{kept}"))?.is_some());
+        assert!(s.setting(&format!("rewind:{kept}:1"))?.is_some());
+        s.delete_project(1)?;
+        assert_eq!(s.setting(&format!("rewind:{kept}:1"))?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn the_highest_leg_id_outlives_the_leg() -> Result<()> {
+        let mut s = Store::in_memory()?;
+        let (_, sid) = session(&s)?;
+        let leg = |id| Goal {
+            id,
+            text: "t".into(),
+            ..Goal::default()
+        };
+        s.save_goals(sid, &[leg(1), leg(5)])?;
+        s.save_goals(sid, &[leg(1)])?;
+        assert_eq!(s.last_goal_id(sid)?, 5);
+        Ok(())
+    }
+
+    #[test]
+    fn search_ignores_case_in_any_alphabet() -> Result<()> {
+        let mut s = Store::in_memory()?;
+        let (_, sid) = session(&s)?;
+        let g = Goal {
+            id: 1,
+            text: "Revisar MIGRACIÓN".into(),
+            ..Goal::default()
+        };
+        s.save_goals(sid, &[g])?;
+        assert_eq!(s.search_goals("migración", 5)?.len(), 1);
         Ok(())
     }
 }

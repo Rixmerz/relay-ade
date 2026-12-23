@@ -28,7 +28,7 @@ use eframe::egui;
 use relay_core::engine::{Action, Engine};
 use relay_store::Store;
 use session::{Incoming, SessionEvent};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -189,6 +189,13 @@ pub struct App {
     /// Actions held while the terminal shows no input box (Claude starting,
     /// or a dialog whose default answer an Enter would pick).
     held: HashMap<i64, Vec<Action>>,
+    /// The leg start last recorded for undo, per session: (leg, started at).
+    noted: HashMap<i64, (i64, Option<i64>)>,
+    /// Boards that could not be read. What is in memory for them is not what
+    /// is stored, so it must never be saved over it.
+    unread: HashSet<i64>,
+    /// Each board as last saved, so an unchanged one is not written again.
+    saved: HashMap<i64, Vec<relay_core::engine::Goal>>,
 }
 
 /// Path of the running binary for the hook to call. After a rebuild while relay
@@ -316,6 +323,9 @@ impl App {
             trace: control::Trace::default(),
             unsent: HashMap::new(),
             held: HashMap::new(),
+            noted: HashMap::new(),
+            unread: HashSet::new(),
+            saved: HashMap::new(),
         }
     }
 
@@ -331,13 +341,74 @@ impl App {
     }
 
     pub(crate) fn board(&mut self, session_id: i64) -> &mut Engine {
-        if !self.boards.contains_key(&session_id) {
-            let goals = self.store.goals(session_id).unwrap_or_default();
-            let mut board = Engine::new(goals);
-            board.compact_above = self.compact_above();
-            self.boards.insert(session_id, board);
+        if !self.boards.contains_key(&session_id) || self.unread.contains(&session_id) {
+            self.load_board(session_id);
         }
         self.boards.entry(session_id).or_default()
+    }
+
+    /// Reads a board from the database. On failure the session gets an empty
+    /// one that is never saved, and the next use tries to read it again.
+    fn load_board(&mut self, session_id: i64) {
+        let read = self.store.goals(session_id).and_then(|goals| {
+            let last = self.store.last_goal_id(session_id)?;
+            Ok((goals, last))
+        });
+        match read {
+            Ok((goals, last_id)) => {
+                self.saved.insert(session_id, goals.clone());
+                let mut board = Engine::new(goals);
+                board.reserve_ids(last_id);
+                board.compact_above = self.compact_above();
+                self.unread.remove(&session_id);
+                // Legs added while the board could not be read.
+                if let Some(meanwhile) = self.boards.remove(&session_id) {
+                    for g in meanwhile.goals() {
+                        board.push_goal(g.clone());
+                    }
+                }
+                self.boards.insert(session_id, board);
+            }
+            Err(e) => {
+                self.boards.entry(session_id).or_default();
+                if self.unread.insert(session_id) {
+                    log::error!("cannot read the legs of session {session_id}: {e}");
+                    self.error = Some(format!(
+                        "Cannot read this session's legs ({e}). They are not changed; Relay keeps trying"
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Drops everything kept about sessions that no longer exist.
+    pub(crate) fn forget_deleted(&mut self) {
+        let store = &self.store;
+        let gone: Vec<i64> = self
+            .boards
+            .keys()
+            .copied()
+            .filter(|id| matches!(store.session(*id), Ok(None)))
+            .collect();
+        for id in gone {
+            self.live.remove(&id);
+            self.boards.remove(&id);
+            self.saved.remove(&id);
+            self.unread.remove(&id);
+            self.forget_run(id);
+            if self.selected == Some(id) {
+                self.selected = None;
+            }
+        }
+    }
+
+    /// Drops what only holds while a session's terminal runs.
+    fn forget_run(&mut self, session_id: i64) {
+        self.needs_you.remove(&session_id);
+        self.limit_until.remove(&session_id);
+        self.unsent.remove(&session_id);
+        self.held.remove(&session_id);
+        self.noted.remove(&session_id);
     }
 
     /// Every session, as (id, "project / folder / session"), in sidebar order.
@@ -419,45 +490,62 @@ impl App {
             .any(|id| self.board(id).doing().is_some())
     }
 
-    /// Records where the running leg started in git, once per leg, so it can
-    /// be undone later.
+    /// Records where the running leg started in git, once per start, so it
+    /// can be undone later.
     fn note_leg_start(&mut self, session_id: i64) {
-        let Some(gid) = self.board(session_id).doing().map(|g| g.id) else {
+        let Some((gid, started)) = self.board(session_id).doing().map(|g| (g.id, g.started_at))
+        else {
             return;
         };
-        let key = rewind::key(session_id, gid);
-        if self.store.setting(&key).ok().flatten().is_some() {
+        if self.noted.get(&session_id) == Some(&(gid, started)) {
             return;
         }
+        self.noted.insert(session_id, (gid, started));
         let Some((_, dir)) = self.store.session_place(session_id).ok().flatten() else {
             return;
         };
-        if let Some(snap) = rewind::snapshot(std::path::Path::new(&dir)) {
-            let r = self.store.set_setting(&key, &snap);
-            self.report(r);
-        }
+        let key = rewind::key(session_id, gid);
+        // A leg sent again starts from here, not from its first try: legs
+        // that ran in between must not be undone with it.
+        let r = match rewind::snapshot(std::path::Path::new(&dir)) {
+            Some(mut start) => {
+                start.started_at = started;
+                self.store.set_setting(&key, &start.to_text())
+            }
+            None => self.store.delete_setting(&key),
+        };
+        self.report(r);
     }
 
     /// Undoes a finished leg in its folder and queues it again.
     pub(crate) fn rewind_leg(&mut self, session_id: i64, goal_id: i64) {
-        let snap = self
+        let start = self
             .store
             .setting(&rewind::key(session_id, goal_id))
             .ok()
-            .flatten();
+            .flatten()
+            .and_then(|t| rewind::Start::parse(&t));
         let place = self.store.session_place(session_id).ok().flatten();
-        let (Some(snap), Some((_, dir))) = (snap, place) else {
-            self.error = Some("No starting point was recorded for this leg (not a git folder, or it ran before Relay kept them)".into());
-            return;
-        };
         let leg = self
             .board(session_id)
             .goals()
             .iter()
             .find(|g| g.id == goal_id)
-            .map(|g| g.text.clone())
+            .cloned()
             .unwrap_or_default();
-        match rewind::rewind(std::path::Path::new(&dir), &snap, &leg) {
+        // A record of another start is some older leg's, not this one's.
+        let start = start.filter(|s| s.started_at.is_none() || s.started_at == leg.started_at);
+        let (Some(start), Some((_, dir))) = (start, place) else {
+            self.error = Some("No starting point was recorded for this leg (not a git folder, or it ran before Relay kept them)".into());
+            return;
+        };
+        if let Some(other) = self.working_in(&dir) {
+            self.error = Some(format!(
+                "\"{other}\" is working in this folder; stop it before undoing a leg"
+            ));
+            return;
+        }
+        match rewind::rewind(std::path::Path::new(&dir), &start, &leg.text) {
             Ok(note) => {
                 self.trace
                     .push(session_id, format!("rewound leg {goal_id}: {note}"));
@@ -466,6 +554,17 @@ impl App {
             }
             Err(e) => self.error = Some(format!("Could not undo the leg: {e}")),
         }
+    }
+
+    /// A session whose Claude is at work in `dir`, by name.
+    fn working_in(&mut self, dir: &str) -> Option<String> {
+        self.live_ids().into_iter().find_map(|id| {
+            let place = self.store.session_place(id).ok().flatten()?;
+            if place.1 != dir || !self.board(id).is_busy() {
+                return None;
+            }
+            Some(self.store.session(id).ok().flatten()?.name)
+        })
     }
 
     /// The context size that makes Relay compact between legs; `None` is off.
@@ -636,6 +735,7 @@ impl App {
     pub(crate) fn close_session(&mut self, session_id: i64) {
         let _ = std::fs::remove_file(hook::busy_flag(&session::inbox_path(session_id)));
         if self.live.remove(&session_id).is_some() {
+            self.forget_run(session_id);
             self.board(session_id).detach();
             self.persist(session_id);
             self.remember_open();
@@ -691,9 +791,16 @@ impl App {
     }
 
     pub(crate) fn persist(&mut self, session_id: i64) {
-        let goals = self.board(session_id).goals().to_vec();
+        let goals = self.board(session_id).goals();
+        // Most transcript events change nothing on the board.
+        let goals = goals.to_vec();
+        if self.unread.contains(&session_id) || self.saved.get(&session_id) == Some(&goals) {
+            return;
+        }
         let r = self.store.save_goals(session_id, &goals);
-        self.report(r);
+        if self.report(r).is_some() {
+            self.saved.insert(session_id, goals);
+        }
     }
 
     fn drain_events(&mut self) {

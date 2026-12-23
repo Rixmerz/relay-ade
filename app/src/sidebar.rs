@@ -539,6 +539,7 @@ fn project_row(app: &mut App, ui: &mut egui::Ui, projects: &[relay_store::Projec
                 }
                 let r = app.store.delete_project(p.id);
                 app.report(r);
+                app.forget_deleted();
                 return;
             }
             if is_armed(&app.ui_state.armed, target) {
@@ -742,6 +743,7 @@ fn route_row(app: &mut App, ui: &mut egui::Ui, r: &relay_store::Route) {
                 }
                 let res = app.store.delete_route(r.id);
                 app.report(res);
+                app.forget_deleted();
                 return;
             }
             if is_armed(&app.ui_state.armed, target) {
@@ -865,11 +867,12 @@ fn session_row(app: &mut App, ui: &mut egui::Ui, s: &relay_store::Session) {
         );
         if confirm_delete(&mut child, &mut app.ui_state.armed, target) {
             app.close_session(s.id);
+            let res = app.store.delete_session(s.id);
+            app.report(res);
             if app.selected == Some(s.id) {
                 app.selected = None;
             }
-            let res = app.store.delete_session(s.id);
-            app.report(res);
+            app.forget_deleted();
         }
     }
 }

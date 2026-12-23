@@ -1920,7 +1920,7 @@ fn undoing_a_leg_resets_its_folder_and_queues_it_again() {
     store.save_goals(sid, &[leg]).unwrap();
     let snap = crate::rewind::snapshot(&dir).unwrap();
     store
-        .set_setting(&crate::rewind::key(sid, 1), &snap)
+        .set_setting(&crate::rewind::key(sid, 1), &snap.to_text())
         .unwrap();
     std::fs::write(dir.join("a.txt"), "after").unwrap();
     let mut app = App::new(store);
@@ -2442,4 +2442,51 @@ fn many_legs_do_not_overlap_the_wordmark() {
                 .unwrap();
         }
     }
+}
+
+#[test]
+fn a_board_that_cannot_be_read_is_never_saved_over() {
+    let db = std::env::temp_dir().join(format!("relay-unread-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&db);
+    let mut store = Store::open(&db).unwrap();
+    let p = store.add_project("p").unwrap();
+    let r = store.add_route(p, "/tmp").unwrap();
+    let sid = store.add_session(r, "s", None).unwrap();
+    let leg = relay_core::engine::Goal {
+        id: 1,
+        text: "precious".into(),
+        ..Default::default()
+    };
+    store.save_goals(sid, &[leg]).unwrap();
+    let other = rusqlite::Connection::open(&db).unwrap();
+    other
+        .execute_batch("ALTER TABLE goals RENAME TO goals_away")
+        .unwrap();
+    let mut app = App::new(store);
+    assert!(app.board(sid).goals().is_empty());
+    assert!(app.error.is_some(), "the user is told");
+    let actions = app.board(sid).add_goal("typed meanwhile");
+    // Writing works again before reading was tried again.
+    other
+        .execute_batch("ALTER TABLE goals_away RENAME TO goals")
+        .unwrap();
+    app.apply(sid, actions);
+    let stored = app.store.goals(sid).unwrap();
+    let texts: Vec<&str> = stored.iter().map(|g| g.text.as_str()).collect();
+    assert_eq!(texts, ["precious", "typed meanwhile"]);
+    let _ = std::fs::remove_file(&db);
+}
+
+#[test]
+fn a_leg_restarted_later_is_undone_to_its_last_start() {
+    let (mut app, sid) = app_with_goals(&["a"]);
+    let id = app.board(sid).goals()[0].id;
+    let mut start = crate::rewind::Start::parse("abc").unwrap();
+    start.started_at = Some(1);
+    app.store
+        .set_setting(&crate::rewind::key(sid, id), &start.to_text())
+        .unwrap();
+    // This leg started at another time: the record is not its own.
+    app.rewind_leg(sid, id);
+    assert!(app.error.unwrap().contains("No starting point"));
 }
