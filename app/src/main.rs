@@ -219,8 +219,12 @@ pub(crate) const OPENER: &str = if cfg!(target_os = "macos") {
 
 /// Opens a file, folder or link with the desktop's default program.
 pub(crate) fn open_path(target: &str) {
-    if let Err(e) = std::process::Command::new(OPENER).arg(target).spawn() {
-        log::warn!("cannot open {target}: {e}");
+    match std::process::Command::new(OPENER).arg(target).spawn() {
+        // Waited for on a thread, or each one leaves a zombie process.
+        Ok(mut child) => {
+            std::thread::spawn(move || child.wait());
+        }
+        Err(e) => log::warn!("cannot open {target}: {e}"),
     }
 }
 
