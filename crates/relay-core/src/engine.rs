@@ -59,9 +59,9 @@ impl Goal {
     /// Whether Relay set this leg aside because Claude could only wait on
     /// the user; auto-pass skips it until the user moves it.
     pub fn is_stalled(&self) -> bool {
-        self.reason.as_deref().is_some_and(|r| {
-            r.starts_with(STALLED) || r.starts_with(CLEARED) || r.starts_with(BLOCKED)
-        })
+        self.reason
+            .as_deref()
+            .is_some_and(|r| SET_ASIDE.iter().any(|why| r.starts_with(why)))
     }
 
     /// Whether starting this leg types it as a plain prompt instead of `/goal`.
@@ -96,14 +96,13 @@ pub fn split_goals(text: &str) -> Vec<String> {
     if is_list {
         return lines
             .iter()
-            .map(|l| strip_marker(l).trim().to_string())
+            .filter(|l| !is_ticked(l))
+            .map(|l| words(strip_marker(l)))
+            .filter(|l| !l.is_empty())
             .collect();
     }
     let one = lines.join(" ");
-    let one = strip_marker(&one)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let one = words(strip_marker(&one));
     if one.is_empty() {
         Vec::new()
     } else {
@@ -111,9 +110,22 @@ pub fn split_goals(text: &str) -> Vec<String> {
     }
 }
 
+/// `text` with single spaces: how a leg and what Claude echoes are compared.
+fn words(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// An item of a checklist that is already done.
+fn is_ticked(line: &str) -> bool {
+    let l = line.trim_start();
+    ["- [x] ", "- [X] ", "* [x] ", "* [X] "]
+        .iter()
+        .any(|m| l.starts_with(m))
+}
+
 fn strip_marker(line: &str) -> &str {
     let l = line.trim_start();
-    for m in ["- [ ] ", "- ", "* ", "• ", "+ "] {
+    for m in ["- [ ] ", "* [ ] ", "- ", "* ", "• ", "+ "] {
         if let Some(rest) = l.strip_prefix(m) {
             return rest;
         }
@@ -164,10 +176,31 @@ pub const COMPACT_ABOVE: u64 = 150_000;
 /// can mark a leg met on a bare "done". The card keeps the text as typed.
 pub const GOAL_PROOF: &str = " (Met only when the closing message names each check that was run with its real result, and any check that could not be run.)";
 
-/// The leg's text as typed, from a condition that may carry `GOAL_PROOF`.
-fn as_typed(condition: &str) -> &str {
+/// The leg's text, from a condition that may carry `GOAL_PROOF`.
+fn as_typed(condition: &str) -> String {
     let c = condition.trim();
-    c.strip_suffix(GOAL_PROOF.trim()).unwrap_or(c).trim()
+    words(c.strip_suffix(GOAL_PROOF.trim()).unwrap_or(c))
+}
+
+/// The words Claude Code takes for `/goal clear`.
+const CLEAR_WORDS: [&str; 6] = ["clear", "stop", "off", "reset", "none", "cancel"];
+
+/// Whether a prompt is `/goal clear` in any of its forms.
+fn is_goal_clear(prompt: &str) -> bool {
+    prompt
+        .trim()
+        .strip_prefix("/goal ")
+        .is_some_and(|w| CLEAR_WORDS.iter().any(|c| w.trim().eq_ignore_ascii_case(c)))
+}
+
+/// Characters of a tool's target shown as the session's activity.
+const ACTIVITY_MAX: usize = 80;
+
+fn cut(text: &str) -> String {
+    match text.char_indices().nth(ACTIVITY_MAX) {
+        Some((i, _)) => format!("{}…", &text[..i]),
+        None => text.to_string(),
+    }
 }
 /// Time for the TUI to settle after Ctrl+B / Esc before the next input.
 const SETTLE_SHORT_MS: u64 = 400;
@@ -217,6 +250,19 @@ pub struct Engine {
     /// compacts its context are lost: the leg then waited for a verdict on a
     /// goal Claude never had, and the queue stopped.
     unconfirmed: Option<u8>,
+    /// Claude has not said "Goal set" for the running leg's `/goal` yet. If
+    /// the command ends without it, Claude refused the goal.
+    awaiting_set: bool,
+    /// The goal Claude noted last, before it logs the command that set it.
+    just_set: Option<String>,
+    /// A Stop hook blocked, so the turn end that comes next is not one.
+    stop_blocked: bool,
+    /// The turn went on past a blocked stop: when Claude gives up on the
+    /// hook, only its closing line says that the turn is over.
+    held_open: bool,
+    /// Background work Claude started and has not heard back from. Claude
+    /// Code gives no verdict on a goal while some runs.
+    background: u32,
     /// Tools Claude started in the turn under way.
     turn_tools: u32,
     /// Verdicts in a row that found the running leg not met after a turn in
@@ -253,8 +299,17 @@ pub const STALLED: &str = "Paused: Claude was only waiting on you";
 pub const CLEARED: &str = "Set aside: you cleared its /goal";
 /// The reason on a leg Claude reported blocked on the user.
 pub const BLOCKED: &str = "Blocked: Claude needs you";
+/// The reason on a leg whose `/goal` Claude Code did not take.
+pub const REFUSED: &str =
+    "Refused: Claude did not take this /goal (it may be too long, or hooks are off)";
+/// The reason on a leg typed several times that never reached Claude.
+pub const LOST: &str = "Not delivered: Claude never got this prompt";
+/// What the reason of a leg auto-pass skips starts with.
+const SET_ASIDE: [&str; 5] = [STALLED, CLEARED, BLOCKED, REFUSED, LOST];
 /// Turns with no verdict before a confirmed `/goal` counts as lost.
 const SILENT_LIMIT: u8 = 2;
+/// The same while background work runs.
+const SILENT_LIMIT_WAITING: u8 = 6;
 
 /// Times a lost `/goal` is typed again before Relay stops trying.
 const GOAL_RESENDS: u8 = 2;
@@ -327,9 +382,14 @@ impl Engine {
         if self.rate_limited.take().is_none() {
             return Vec::new();
         }
-        if self.doing_index().is_some() {
+        if let Some(d) = self.doing_index() {
             self.busy = true;
-            return vec![Action::Send("continue".into())];
+            // A prompt the limit kept from Claude is typed again, not continued.
+            let text = match &self.plain {
+                Some(p) if !p.seen => self.goals[d].text.clone(),
+                _ => "continue".into(),
+            };
+            return vec![Action::Send(text)];
         }
         self.pump()
     }
@@ -357,7 +417,7 @@ impl Engine {
     pub fn add_goal(&mut self, text: &str) -> Vec<Action> {
         // `/goal` takes one line, and the evaluator echoes the condition back
         // as typed; one-line text keeps that echo matching the card.
-        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let text = words(text);
         // The same prompt stacked twice (sent again, or pasted again) would
         // run twice; one queued copy is enough.
         if text.is_empty() || self.is_queued(&text) {
@@ -375,7 +435,6 @@ impl Engine {
 
     /// Whether a leg with this text (spacing aside) already waits in the queue.
     pub fn is_queued(&self, text: &str) -> bool {
-        let words = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
         let text = words(text);
         self.goals
             .iter()
@@ -406,6 +465,10 @@ impl Engine {
 
     /// Removes a queued leg so it can move to another session.
     pub fn take_goal(&mut self, id: i64) -> Option<Goal> {
+        // Already typed into Claude here: elsewhere it would run twice.
+        if self.is_passing(id) {
+            return None;
+        }
         let i = self
             .goals
             .iter()
@@ -459,8 +522,9 @@ impl Engine {
     /// Rewrites a queued goal's text. Running and finished goals keep theirs,
     /// since Claude has already seen them.
     pub fn edit(&mut self, id: i64, text: &str) {
-        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if text.is_empty() {
+        let text = words(text);
+        // A passed leg is known by its text when Claude takes it.
+        if text.is_empty() || self.is_passing(id) {
             return;
         }
         if let Some(g) = self
@@ -521,10 +585,7 @@ impl Engine {
         }
         let mut action = self.start(idx);
         // Pass now sends the text as typed, not as a /goal.
-        self.plain = Some(PlainLeg {
-            text: text.clone(),
-            seen: false,
-        });
+        self.start_plain(text.clone());
         if let Action::Send(t) = &mut action {
             *t = text;
         }
@@ -583,29 +644,39 @@ impl Engine {
         a.push(Action::WaitMs(SETTLE_LONG_MS));
         self.running_tools.clear();
         self.busy = false;
+        self.stop_blocked = false;
+        self.held_open = false;
         a
+    }
+
+    /// The running leg went as a plain prompt.
+    fn start_plain(&mut self, text: String) {
+        self.plain = Some(PlainLeg { text, seen: false });
+        self.awaiting_set = false;
     }
 
     fn start(&mut self, idx: usize) -> Action {
         self.goals[idx].status = GoalStatus::Doing;
         self.goals[idx].started_at = Some(now_secs());
+        // What an earlier try left on the card says nothing about this one.
+        self.goals[idx].finished_at = None;
+        self.goals[idx].reason = None;
+        self.goals[idx].summary = None;
+        self.unconfirmed = Some(0);
+        self.stalls = 0;
+        self.silent_turns = 0;
+        self.revived = false;
+        self.awaiting_set = false;
         self.busy = true;
         self.clear_pending = false;
         self.last_text = None;
         self.pending_reason = None;
         let text = self.goals[idx].text.clone();
         if self.goals[idx].sends_as_prompt() {
-            self.plain = Some(PlainLeg {
-                text: text.clone(),
-                seen: false,
-            });
+            self.start_plain(text.clone());
             return Action::Send(text);
         }
         self.plain = None;
-        self.unconfirmed = Some(0);
-        self.stalls = 0;
-        self.silent_turns = 0;
-        self.revived = false;
         Action::Send(format!("/goal {text}{GOAL_PROOF}"))
     }
 
@@ -686,7 +757,10 @@ impl Engine {
             self.goals[d].files.push(file.clone());
         }
         self.turn_tools += 1;
-        self.activity = Some((name.clone(), detail));
+        self.activity = Some((name.clone(), detail.as_deref().map(cut)));
+        // Claude works: also when it woke up by itself, or after a limit.
+        self.busy = true;
+        self.rate_limited = None;
         self.running_tools.insert(id, name);
     }
 
@@ -706,36 +780,51 @@ impl Engine {
     pub fn on_event(&mut self, ev: TranscriptEvent) -> Vec<Action> {
         use TranscriptEvent as E;
         match ev {
-            E::UserPrompt(p) => {
-                self.busy = true;
-                self.took_along(&p);
-                if let Some(pl) = self.plain.as_mut()
-                    && pl.text.trim() == p.trim()
-                {
-                    pl.seen = true;
-                }
-                if p.trim() == GOAL_CLEAR {
-                    self.block_clear = false;
-                    self.clearing_own = self.own_clears > 0;
-                    self.own_clears = self.own_clears.saturating_sub(1);
-                } else if let Some(condition) = p.trim().strip_prefix("/goal ") {
-                    self.goal_typed(condition);
-                }
-            }
+            E::UserPrompt(p) => self.on_prompt(&p),
             // In Claude's own queue the prompt is delivered: keeping the card
             // until Claude reads it made it look unsent for a whole long step.
-            E::PromptQueued(p) => self.took_along(&p),
+            E::PromptQueued(p) => {
+                self.took_along(&p);
+                if self
+                    .plain
+                    .as_ref()
+                    .is_some_and(|l| words(&l.text) == words(&p))
+                {
+                    self.unconfirmed = None;
+                }
+            }
             E::ToolStart { id, name, detail } => self.on_tool_start(id, name, detail),
+            E::BackgroundStarted => self.background += 1,
+            E::Woken => {
+                self.busy = true;
+                self.background = self.background.saturating_sub(1);
+                // The turns before this one were waiting for that work.
+                self.silent_turns = 0;
+            }
             E::Usage {
                 message_id,
                 output,
                 context,
             } => self.on_usage(message_id, output, context),
-            E::RateLimited(msg) => self.rate_limited = Some(msg),
+            E::RateLimited(msg) => {
+                // Often no turn end follows, and a prompt cut short by the
+                // limit is not done.
+                self.rate_limited = Some(msg);
+                self.busy = false;
+                self.running_tools.clear();
+                self.activity = None;
+            }
             E::ToolEnd { id } => {
                 self.running_tools.remove(&id);
             }
-            E::AssistantText(t) => self.last_text = Some(t),
+            E::AssistantText(t) => {
+                self.awaiting_set = false;
+                self.last_text = Some(t);
+            }
+            E::GoalSet(condition) => {
+                self.goal_seen(&condition);
+                self.just_set = Some(as_typed(&condition));
+            }
             E::GoalStatus {
                 met: true,
                 condition,
@@ -747,72 +836,151 @@ impl Engine {
             }
             E::GoalStatus {
                 reason, condition, ..
-            } => {
-                self.goal_seen(&condition);
-                self.silent_turns = 0;
-                self.verdict_this_turn = true;
-                if self.doing_index().is_some() {
-                    self.stalls = if self.turn_tools == 0 {
-                        self.stalls.saturating_add(1)
-                    } else {
-                        0
-                    };
-                    self.pending_reason = reason;
-                }
-            }
+            } => self.goal_unmet(&condition, reason),
             E::GoalCleared => self.goal_cleared(),
             // The old context size no longer holds: without this the next
             // check would see it and compact again.
             E::Compacted(after) => self.context_tokens = after.unwrap_or(0),
-            E::TurnEnd if self.plain.as_ref().is_some_and(|p| p.seen) => {
-                self.plain = None;
-                if let Some(d) = self.doing_index() {
-                    let g = &mut self.goals[d];
-                    g.status = GoalStatus::Done;
-                    g.summary = self.last_text.take();
-                    g.finished_at = Some(now_secs());
-                }
-                self.busy = false;
-                self.running_tools.clear();
-                self.activity = None;
-                return self.pump();
+            E::StopBlocked => self.stop_blocked = true,
+            E::TurnEnd if std::mem::take(&mut self.stop_blocked) => {
+                self.held_open = true;
+                return self.turn_goes_on();
             }
-            end @ (E::Interrupted | E::TurnEnd | E::CommandDone) => {
-                // A turn end inside a compaction is not its end; the command's
-                // output (or the user's Esc) is.
-                if !matches!(end, E::TurnEnd) {
-                    self.compacting = false;
-                }
-                // Claude Code submits a prompt queued at the end of a turn as
-                // the next one, so a passed leg gets one more turn end to show
-                // up; after that it was lost and goes back to waiting.
-                if !matches!(end, E::CommandDone) {
-                    for a in &mut self.along {
-                        a.2 += 1;
-                    }
-                    self.along.retain(|a| a.2 < ALONG_TURNS);
-                }
-                self.busy = false;
-                self.running_tools.clear();
-                self.activity = None;
-                self.turn_tools = 0;
-                if self.stalls >= STALL_LIMIT && self.doing_index().is_some() {
-                    return self.pause_stalled();
-                }
-                if self.goal_went_silent(&end) {
-                    if self.revived {
-                        return self.pause_stalled();
-                    }
-                    self.revived = true;
-                    self.unconfirmed = Some(0);
-                }
-                if let Some(again) = self.resend_lost_goal(&end) {
-                    return again;
-                }
-                return self.pump();
-            }
+            // The usual closing line: the turn end before it did the work,
+            // and by now Claude may be on the next leg.
+            E::TurnClosed if !self.held_open => {}
+            E::TurnEnd | E::TurnClosed => return self.turn_over(&E::TurnEnd),
+            end @ (E::Interrupted | E::CommandDone) => return self.turn_over(&end),
         }
         Vec::new()
+    }
+
+    /// Claude took a prompt.
+    fn on_prompt(&mut self, p: &str) {
+        self.busy = true;
+        // If the limit still holds, Claude's answer says so again.
+        if !p.starts_with('/') {
+            self.rate_limited = None;
+        }
+        self.took_along(p);
+        if let Some(pl) = self.plain.as_mut()
+            && words(&pl.text) == words(p)
+        {
+            pl.seen = true;
+            self.unconfirmed = None;
+        }
+        if is_goal_clear(p) {
+            self.block_clear = false;
+            self.clearing_own = self.own_clears > 0;
+            self.own_clears = self.own_clears.saturating_sub(1);
+        } else if let Some(condition) = p.trim().strip_prefix("/goal ") {
+            self.goal_typed(condition);
+        }
+    }
+
+    /// The evaluator found the goal not met yet.
+    fn goal_unmet(&mut self, condition: &str, reason: Option<String>) {
+        self.awaiting_set = false;
+        self.goal_seen(condition);
+        self.silent_turns = 0;
+        self.verdict_this_turn = true;
+        if self.doing_index().is_some() {
+            self.stalls = if self.turn_tools == 0 {
+                self.stalls.saturating_add(1)
+            } else {
+                0
+            };
+            self.pending_reason = reason;
+        }
+    }
+
+    /// A Stop hook sent Claude back to work: nothing ended, but a goal Claude
+    /// can only wait on shows here, one idle verdict after another.
+    fn turn_goes_on(&mut self) -> Vec<Action> {
+        self.turn_tools = 0;
+        self.verdict_this_turn = false;
+        if self.stalls >= STALL_LIMIT && self.doing_index().is_some() {
+            let clear = self.pause_stalled();
+            // It waits in Claude's input; the next leg must not pass it.
+            self.block_clear = true;
+            return clear;
+        }
+        Vec::new()
+    }
+
+    /// The turn, or a local command, is over: the next leg may start.
+    fn turn_over(&mut self, end: &TranscriptEvent) -> Vec<Action> {
+        use TranscriptEvent as E;
+        self.stop_blocked = false;
+        self.held_open = false;
+        self.running_tools.clear();
+        self.activity = None;
+        self.turn_tools = 0;
+        self.busy = false;
+        if self.rate_limited.is_some() {
+            return Vec::new();
+        }
+        let turn_end = matches!(end, E::TurnEnd);
+        if turn_end && self.plain.as_ref().is_some_and(|p| p.seen) {
+            self.plain = None;
+            if let Some(d) = self.doing_index() {
+                let g = &mut self.goals[d];
+                g.status = GoalStatus::Done;
+                g.summary = self.last_text.take();
+                g.finished_at = Some(now_secs());
+            }
+            return self.pump();
+        }
+        // A turn end inside a compaction is not its end; the command's
+        // output (or the user's Esc) is.
+        if !turn_end {
+            self.compacting = false;
+        }
+        // Claude Code submits a prompt queued at the end of a turn as
+        // the next one, so a passed leg gets one more turn end to show
+        // up; after that it was lost and goes back to waiting.
+        if !matches!(end, E::CommandDone) {
+            for a in &mut self.along {
+                a.2 += 1;
+            }
+            self.along.retain(|a| a.2 < ALONG_TURNS);
+        }
+        // The `/goal` command ended without setting a goal.
+        if std::mem::take(&mut self.awaiting_set) && matches!(end, E::CommandDone) {
+            self.set_aside(REFUSED.to_string());
+            return self.pump();
+        }
+        if self.stalls >= STALL_LIMIT && self.doing_index().is_some() {
+            return self.pause_stalled();
+        }
+        if self.goal_went_silent(end) {
+            if self.revived {
+                return self.pause_stalled();
+            }
+            self.revived = true;
+            self.unconfirmed = Some(0);
+        }
+        self.verdict_this_turn = false;
+        if let Some(again) = self.resend_lost(end) {
+            return again;
+        }
+        self.pump()
+    }
+
+    /// Puts the running leg back at the head of the queue, where auto-pass
+    /// skips it, with `why` on its card.
+    fn set_aside(&mut self, why: String) {
+        if self.doing_index().is_none() {
+            return;
+        }
+        self.stalls = 0;
+        self.unconfirmed = None;
+        self.plain = None;
+        self.requeue_doing();
+        if let Some(g) = self.goals.first_mut() {
+            g.reason = Some(why);
+            self.stalled = Some(g.text.clone());
+        }
     }
 
     /// Sets aside a leg Claude can only wait on: clears its `/goal` and puts
@@ -821,16 +989,10 @@ impl Engine {
     /// without the user; moving the paused card lets it run again.
     fn pause_stalled(&mut self) -> Vec<Action> {
         let why = self.pending_reason.take();
-        self.stalls = 0;
-        self.unconfirmed = None;
-        self.requeue_doing();
-        if let Some(g) = self.goals.first_mut() {
-            g.reason = Some(match &why {
-                Some(w) => format!("{STALLED}. {w}"),
-                None => STALLED.to_string(),
-            });
-            self.stalled = Some(g.text.clone());
-        }
+        self.set_aside(match &why {
+            Some(w) => format!("{STALLED}. {w}"),
+            None => STALLED.to_string(),
+        });
         self.own_clears += 1;
         self.busy = true;
         vec![Action::Send(GOAL_CLEAR.into())]
@@ -845,19 +1007,13 @@ impl Engine {
         if self.doing_index().is_none() {
             return Vec::new();
         }
-        self.stalls = 0;
         self.pending_reason = None;
-        self.unconfirmed = None;
-        self.requeue_doing();
-        if let Some(g) = self.goals.first_mut() {
-            let why = why.trim();
-            g.reason = Some(if why.is_empty() {
-                BLOCKED.to_string()
-            } else {
-                format!("{BLOCKED}. {why}")
-            });
-            self.stalled = Some(g.text.clone());
-        }
+        let why = why.trim();
+        self.set_aside(if why.is_empty() {
+            BLOCKED.to_string()
+        } else {
+            format!("{BLOCKED}. {why}")
+        });
         if holds_queue {
             self.autorun = false;
         }
@@ -876,7 +1032,7 @@ impl Engine {
     fn goal_seen(&mut self, condition: &str) {
         if self
             .doing_index()
-            .is_some_and(|d| self.goals[d].text.trim() == as_typed(condition))
+            .is_some_and(|d| words(&self.goals[d].text) == as_typed(condition))
         {
             self.unconfirmed = None;
         }
@@ -895,16 +1051,23 @@ impl Engine {
             return false;
         }
         self.silent_turns = self.silent_turns.saturating_add(1);
-        if self.silent_turns < SILENT_LIMIT {
+        // Background work holds the verdict back; that is not silence. A
+        // server never reports an end, though, so patience has a limit too.
+        let limit = if self.background > 0 {
+            SILENT_LIMIT_WAITING
+        } else {
+            SILENT_LIMIT
+        };
+        if self.silent_turns < limit {
             return false;
         }
         self.silent_turns = 0;
         true
     }
 
-    /// A turn ended and the running leg's `/goal` never showed up: type it
+    /// A turn ended and the running leg's prompt never showed up: type it
     /// again, a bounded number of times.
-    fn resend_lost_goal(&mut self, end: &TranscriptEvent) -> Option<Vec<Action>> {
+    fn resend_lost(&mut self, end: &TranscriptEvent) -> Option<Vec<Action>> {
         // An interrupt is the user stopping Claude: typing the goal again
         // would undo that.
         if !matches!(end, TranscriptEvent::TurnEnd) {
@@ -913,13 +1076,17 @@ impl Engine {
         let d = self.doing_index()?;
         let tries = self.unconfirmed?;
         if tries >= GOAL_RESENDS {
-            self.unconfirmed = None;
-            return None;
+            self.set_aside(LOST.to_string());
+            return Some(self.pump());
         }
         self.unconfirmed = Some(tries + 1);
         self.busy = true;
         let text = &self.goals[d].text;
-        Some(vec![Action::Send(format!("/goal {text}{GOAL_PROOF}"))])
+        Some(vec![Action::Send(if self.plain.is_some() {
+            text.clone()
+        } else {
+            format!("/goal {text}{GOAL_PROOF}")
+        })])
     }
 
     /// Marks a passed leg done once the transcript shows Claude Code has it.
@@ -927,7 +1094,7 @@ impl Engine {
         let Some(k) = self
             .along
             .iter()
-            .position(|(_, t, _)| t.trim() == prompt.trim())
+            .position(|(_, t, _)| words(t) == words(prompt))
         else {
             return;
         };
@@ -948,7 +1115,7 @@ impl Engine {
         self.goal_seen(condition);
         let Some(d) = self.doing_index() else { return };
         // Only a goal relay sent may move the board; correlate by its text.
-        if self.goals[d].text.trim() != as_typed(condition) {
+        if words(&self.goals[d].text) != as_typed(condition) {
             return;
         }
         let g = &mut self.goals[d];
@@ -965,11 +1132,12 @@ impl Engine {
     /// of the queue; a queued leg with the same text is taken instead of
     /// copied.
     fn goal_typed(&mut self, condition: &str) {
-        let words = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
-        let text = words(as_typed(condition));
-        if text.is_empty() || text == "clear" {
+        let text = as_typed(condition);
+        if text.is_empty() {
             return;
         }
+        // Claude Code notes a goal it takes before the command itself.
+        self.awaiting_set = self.just_set.take().as_deref() != Some(text.as_str());
         if self
             .doing_index()
             .is_some_and(|d| words(&self.goals[d].text) == text)
@@ -993,8 +1161,11 @@ impl Engine {
         g.status = GoalStatus::Doing;
         g.started_at = Some(now_secs());
         g.as_prompt = Some(false);
+        g.reason = None;
+        self.stalls = 0;
         self.silent_turns = 0;
         self.revived = false;
+        self.unconfirmed = None;
         let at = self
             .goals
             .iter()
@@ -1028,6 +1199,7 @@ impl Engine {
             let mut g = self.goals.remove(d);
             g.status = GoalStatus::Queued;
             self.goals.insert(0, g);
+            self.plain = None;
         }
     }
 
@@ -1035,16 +1207,18 @@ impl Engine {
     /// waits for the user to turn autorun back on.
     pub fn detach(&mut self) {
         self.requeue_doing();
-        self.autorun = false;
-        self.busy = false;
-        self.running_tools.clear();
-        self.clear_pending = false;
-        self.own_clears = 0;
-        self.clearing_own = false;
-        self.block_clear = false;
-        self.compacting = false;
+        // Everything else was about that terminal: a leg passed into it, a
+        // usage limit or a count of silent turns must not reach the next one.
+        *self = Self {
+            goals: std::mem::take(&mut self.goals),
+            last_id: self.last_id,
+            context_tokens: self.context_tokens,
+            compact_above: self.compact_above,
+            ..Self::default()
+        };
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1809,5 +1983,126 @@ mod tests {
         e.on_event(E::UserPrompt("/goal clear".into()));
         e.on_event(E::GoalCleared);
         assert_eq!(e.halt(), vec![]);
+    }
+
+    #[test]
+    fn every_word_that_clears_a_goal_sets_the_leg_aside() {
+        for w in CLEAR_WORDS {
+            let mut e = running(&["a", "b"]);
+            e.on_event(E::UserPrompt(sent("a")));
+            e.on_event(E::UserPrompt(format!("/goal {w}")));
+            e.on_event(E::GoalCleared);
+            assert_eq!(e.goals().len(), 2, "{w} is not a leg");
+            assert_eq!(e.on_event(E::CommandDone), vec![Action::Send(sent("b"))]);
+        }
+    }
+
+    #[test]
+    fn a_goal_claude_refuses_is_set_aside_and_the_queue_goes_on() {
+        let mut e = running(&["a", "b"]);
+        e.on_event(E::UserPrompt(sent("a")));
+        // "Goal condition is limited to 4000 characters", with no goal set.
+        assert_eq!(e.on_event(E::CommandDone), vec![Action::Send(sent("b"))]);
+        let a = e.goals().iter().find(|g| g.text == "a").unwrap();
+        assert!(a.is_stalled() && a.reason.as_deref() == Some(REFUSED));
+        // One that is set and only then runs is not refused.
+        e.on_event(E::GoalSet(sent("b").trim_start_matches("/goal ").into()));
+        e.on_event(E::UserPrompt(sent("b")));
+        assert!(e.on_event(E::CommandDone).is_empty());
+        assert_eq!(e.doing().map(|g| g.text.as_str()), Some("b"));
+    }
+
+    #[test]
+    fn a_lost_plain_prompt_is_typed_again_then_set_aside() {
+        let mut e = running(&["ready?", "b"]);
+        let again = vec![Action::Send("ready?".into())];
+        assert_eq!(e.on_event(E::TurnEnd), again);
+        assert_eq!(e.on_event(E::TurnEnd), again);
+        assert_eq!(e.on_event(E::TurnEnd), vec![Action::Send(sent("b"))]);
+        assert_eq!(e.goals()[0].reason.as_deref(), Some(LOST));
+    }
+
+    #[test]
+    fn a_plain_leg_a_stop_hook_holds_open_is_not_done_yet() {
+        let mut e = running(&["ready?"]);
+        e.on_event(E::UserPrompt("ready?".into()));
+        e.on_event(E::StopBlocked);
+        assert!(e.on_event(E::TurnEnd).is_empty());
+        assert!(e.is_busy() && e.doing().is_some());
+        // Claude Code gave up on the hook: only the closing line follows.
+        e.on_event(E::TurnClosed);
+        assert!(!e.is_busy() && e.doing().is_none());
+    }
+
+    #[test]
+    fn a_goal_stuck_behind_its_stop_hook_is_paused_once_cleared() {
+        let mut e = running(&["a", "b"]);
+        e.on_event(E::UserPrompt(sent("a")));
+        let mut typed = Vec::new();
+        for _ in 0..STALL_LIMIT {
+            e.on_event(E::StopBlocked);
+            e.on_event(not_met("a"));
+            typed.extend(e.on_event(E::TurnEnd));
+        }
+        assert_eq!(typed, vec![Action::Send(GOAL_CLEAR.into())]);
+        e.on_event(E::UserPrompt(GOAL_CLEAR.into()));
+        e.on_event(E::GoalCleared);
+        assert_eq!(e.on_event(E::CommandDone), vec![Action::Send(sent("b"))]);
+    }
+
+    #[test]
+    fn nothing_of_a_closed_terminal_reaches_the_next_one() {
+        let mut e = running(&["a", "b"]);
+        let b = e.goals()[1].id;
+        e.send_goal_now(b);
+        e.on_event(E::RateLimited("hit your limit".into()));
+        e.detach();
+        assert!(!e.is_passing(b) && e.rate_limited().is_none() && !e.autorun);
+        assert_eq!(e.set_autorun(true), vec![Action::Send(sent("a"))]);
+        e.add_goal("c");
+        assert_eq!(e.goals()[2].id, b + 1, "ids go on");
+    }
+
+    #[test]
+    fn a_leg_on_its_way_to_claude_stays_as_it_is() {
+        let mut e = running(&["a", "b"]);
+        let b = e.goals()[1].id;
+        e.send_goal_now(b);
+        e.edit(b, "other");
+        assert!(e.take_goal(b).is_none());
+        assert_eq!(e.goals()[1].text, "b");
+    }
+
+    #[test]
+    fn a_leg_started_again_drops_what_the_last_try_left() {
+        let mut e = running(&["a"]);
+        e.on_event(E::UserPrompt(GOAL_CLEAR.into()));
+        e.on_event(E::GoalCleared);
+        e.on_event(E::CommandDone);
+        assert!(e.goals()[0].is_stalled());
+        e.on_event(E::UserPrompt(sent("a")));
+        let a = e.doing().unwrap();
+        assert!(a.reason.is_none() && !a.is_stalled());
+    }
+
+    #[test]
+    fn done_items_of_a_checklist_are_not_queued() {
+        assert_eq!(
+            split_goals("- [x] old\n- [ ] fix   a\n* [ ] fix b"),
+            ["fix a", "fix b"]
+        );
+    }
+
+    #[test]
+    fn a_leg_keeps_the_whole_path_of_its_files() {
+        let mut e = running(&["a"]);
+        let path = format!("/{}/x.rs", "deep/".repeat(30));
+        e.on_event(E::ToolStart {
+            id: "t".into(),
+            name: "Edit".into(),
+            detail: Some(path.clone()),
+        });
+        assert_eq!(e.goals()[0].files, [path]);
+        assert!(e.activity().unwrap().1.unwrap().chars().count() <= ACTIVITY_MAX + 1);
     }
 }
