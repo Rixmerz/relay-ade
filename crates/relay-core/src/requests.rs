@@ -18,6 +18,8 @@ const STACK_PREFIX: &str = ">>";
 pub struct Request {
     pub id: u64,
     pub text: String,
+    /// Unix seconds when hk recorded it; 0 when it does not say.
+    pub at: i64,
 }
 
 /// The open requests of `session` in the output of `hk requests list --json`.
@@ -32,6 +34,7 @@ pub fn open_requests(json: &str, session: &str) -> Vec<Request> {
             Some(Request {
                 id: r["id"].as_u64()?,
                 text: r["text"].as_str()?.to_string(),
+                at: r["ts"].as_i64().unwrap_or(0),
             })
         })
         .collect()
@@ -51,18 +54,24 @@ fn words(t: &str) -> String {
 
 /// The requests the leg `met` completes: those whose prompt stacked it. A
 /// prompt that stacked several legs closes only once all of them are done
-/// (`done` holds the texts of the session's finished legs), so a list is not
-/// closed by its first item.
-pub fn completed_by(open: &[Request], met: &str, done: &[&str]) -> Vec<u64> {
+/// (`done` holds the session's finished legs and when each one finished), so a
+/// list is not closed by its first item. A leg that finished before the
+/// request was made says nothing about it.
+pub fn completed_by(open: &[Request], met: &str, done: &[(&str, i64)]) -> Vec<u64> {
     let met = words(met);
     if met.is_empty() {
         return Vec::new();
     }
-    let finished = |leg: &String| *leg == met || done.iter().any(|d| words(d) == *leg);
+    let finished = |leg: &String, since: i64| {
+        *leg == met
+            || done
+                .iter()
+                .any(|(text, at)| *at >= since && words(text) == *leg)
+    };
     open.iter()
         .filter(|r| {
             let legs = legs_of(&r.text);
-            legs.contains(&met) && legs.iter().all(finished)
+            legs.contains(&met) && legs.iter().all(|l| finished(l, r.at))
         })
         .map(|r| r.id)
         .collect()
@@ -81,13 +90,14 @@ mod tests {
         Request {
             id,
             text: text.into(),
+            at: 100,
         }
     }
 
     #[test]
     fn reads_the_open_requests_of_one_session() {
         let json = r#"[
-            {"id":1,"session":"s1","text":"fix the footer","status":"open"},
+            {"id":1,"session":"s1","text":"fix the footer","status":"open","ts":100},
             {"id":2,"session":"s2","text":"fix the footer","status":"open"},
             {"id":3,"session":"s1","text":"old","status":"done"},
             {"id":4,"session":"s1","status":"open"}
@@ -119,7 +129,9 @@ mod tests {
     fn a_stacked_list_closes_once_every_item_is_done() {
         let open = [req(7, ">> - fix a\n- fix b")];
         assert!(completed_by(&open, "fix a", &[]).is_empty());
-        assert_eq!(completed_by(&open, "fix b", &["fix a"]), [7]);
+        assert_eq!(completed_by(&open, "fix b", &[("fix a", 101)]), [7]);
+        // "fix a" was also done once before this list was asked for.
+        assert!(completed_by(&open, "fix b", &[("fix a", 99)]).is_empty());
         // Prose is one leg, not one per line.
         let prose = [req(8, "rework the header\nso it wraps on phones")];
         assert_eq!(

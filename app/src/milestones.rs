@@ -370,19 +370,19 @@ impl App {
         else {
             return;
         };
-        let done: Vec<String> = self
+        let done: Vec<(String, i64)> = self
             .board(session_id)
             .goals()
             .iter()
             .filter(|g| g.status == GoalStatus::Done && !g.checkpoint)
-            .map(|g| g.text.clone())
+            .map(|g| (g.text.clone(), g.finished_at.unwrap_or(0)))
             .collect();
         let met = met.to_string();
         std::thread::spawn(move || close_requests(Path::new(&dir), &claude, &met, &done));
     }
 }
 
-fn close_requests(dir: &Path, session: &str, met: &str, done: &[String]) {
+fn close_requests(dir: &Path, session: &str, met: &str, done: &[(String, i64)]) {
     let hk = |args: &[&str]| {
         Command::new("hk")
             .arg("requests")
@@ -406,7 +406,7 @@ fn close_requests(dir: &Path, session: &str, met: &str, done: &[String]) {
         }
     };
     let open = relay_core::requests::open_requests(&list, session);
-    let done: Vec<&str> = done.iter().map(String::as_str).collect();
+    let done: Vec<(&str, i64)> = done.iter().map(|(t, at)| (t.as_str(), *at)).collect();
     let evidence = relay_core::requests::evidence(met);
     for id in relay_core::requests::completed_by(&open, met, &done) {
         let id = id.to_string();

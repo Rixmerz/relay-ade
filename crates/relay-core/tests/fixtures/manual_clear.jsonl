@@ -1,0 +1,10 @@
+{"type": "attachment", "attachment": {"type": "goal_status", "met": false, "sentinel": true, "condition": "GOAL"}}
+{"type": "user", "message": {"content": "a prompt"}}
+{"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "oynrR9", "name": "Bash", "input": {}}]}}
+{"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "oynrR9"}]}}
+{"type": "assistant", "message": {"content": [{"type": "text", "text": "some text"}]}}
+{"type": "system", "subtype": "stop_hook_summary"}
+{"type": "system", "subtype": "turn_duration"}
+{"type": "attachment", "attachment": {"type": "goal_status", "met": true, "sentinel": true, "condition": "GOAL"}}
+{"type": "system", "subtype": "local_command", "content": "<command-name>/goal</command-name><command-args>clear</command-args>"}
+{"type": "system", "subtype": "local_command", "content": "<local-command-stdout>Goal cleared: GOAL</local-command-stdout>"}

@@ -2521,3 +2521,16 @@ fn only_one_relay_uses_a_data_folder() {
     assert!(crate::lock_instance(&dir).is_ok());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_weekly_limit_waits_until_its_day() {
+    use relay_core::transcript::parse_reset;
+    let now = jiff::civil::date(2026, 10, 4).at(15, 0, 0, 0);
+    let wait = |msg: &str, now| crate::minutes_to(parse_reset(msg).unwrap(), now);
+    assert_eq!(wait("resets Oct 6, 3pm", now), Some(2 * 1440 + 1));
+    assert_eq!(wait("resets 4pm", now), Some(61));
+    // Just past, and across the new year.
+    assert_eq!(wait("resets Oct 4, 2:30pm", now), Some(1));
+    let eve = jiff::civil::date(2026, 12, 31).at(23, 0, 0, 0);
+    assert_eq!(wait("resets Jan 1, 1am", eve), Some(121));
+}

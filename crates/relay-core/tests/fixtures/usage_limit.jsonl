@@ -1,0 +1,5 @@
+{"type": "user", "message": {"content": "a prompt"}}
+{"type": "assistant", "message": {"content": [{"type": "text", "text": "You've hit your 5-hour limit \u00b7 resets 7:20pm (UTC)"}]}, "isApiErrorMessage": true}
+{"type": "system", "subtype": "turn_duration"}
+{"type": "user", "message": {"content": "<task-notification></task-notification>"}}
+{"type": "user", "message": {"content": "a prompt"}}
