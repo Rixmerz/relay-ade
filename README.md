@@ -202,6 +202,8 @@ are in good-practices-rules.
   of each, following the good-practices rules. It arrives as a draft
   (`relay ctl plan`): untick what to leave out, then approve. Nothing queues
   before that, so the agent never signs off on its own definition of done.
+  Closing the draft keeps it: *Review plan* in the top bar brings it back, and
+  lists them all when several wait (until Relay closes).
   "Use the migration path" starts from Spec of current behavior → Port 1:1 →
   UI parity → Backend parity → Test coverage → Real-world tests → Load tests
   → Local deploy.
