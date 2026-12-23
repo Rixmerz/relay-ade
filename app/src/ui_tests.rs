@@ -864,7 +864,13 @@ fn new_project_dialog_creates_project_folder_and_session() {
     let mut h = Harness::builder()
         .with_size(egui::vec2(900.0, 600.0))
         .with_context_setup(crate::theme::install)
-        .build_ui_state(|ui, app: &mut App| crate::sidebar::show(app, ui), app);
+        .build_ui_state(
+            |ui, app: &mut App| {
+                crate::resume::take_found(app, ui.ctx());
+                crate::sidebar::show(app, ui);
+            },
+            app,
+        );
     h.run();
     h.get_by_label("New project").click();
     h.run();
@@ -882,6 +888,12 @@ fn new_project_dialog_creates_project_folder_and_session() {
     }
     h.get_by_label("Create project").click();
     h.run();
+    // A thread looks for earlier conversations of the folder first.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !h.state().ui_state.looking.is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        h.step();
+    }
     let projects = h.state().store.projects().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(projects.len(), 1);
@@ -2533,4 +2545,79 @@ fn a_weekly_limit_waits_until_its_day() {
     assert_eq!(wait("resets Oct 4, 2:30pm", now), Some(1));
     let eve = jiff::civil::date(2026, 12, 31).at(23, 0, 0, 0);
     assert_eq!(wait("resets Jan 1, 1am", eve), Some(121));
+}
+
+#[test]
+fn a_draft_stays_with_its_own_session() {
+    let (mut app, a) = app_with_goals(&["leg of a"]);
+    let b = app.store.add_session(1, "b", None).unwrap();
+    app.board(b).add_goal("leg of b");
+    let id = app.board(a).goals()[0].id;
+    assert_eq!(
+        id,
+        app.board(b).goals()[0].id,
+        "each session counts its own"
+    );
+    app.selected = Some(a);
+    let mut h = harness(app);
+    h.state_mut().board_state.editing = Some((id, "draft of a".into()));
+    h.state_mut().selected = Some(b);
+    h.run();
+    assert!(h.state().board_state.editing.is_none());
+    assert_eq!(queue(&mut h, b), ["leg of b"]);
+}
+
+#[test]
+fn shift_enter_adds_a_line_to_a_leg_and_enter_saves_it() {
+    let (app, sid) = app_with_goals(&["fix"]);
+    let mut h = harness(app);
+    let id = h.state_mut().board(sid).goals()[0].id;
+    h.state_mut().board_state.editing = Some((id, "fix".into()));
+    h.run();
+    h.key_press(egui::Key::End);
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Enter);
+    h.run();
+    assert!(h.state().board_state.editing.is_some(), "still editing");
+    h.event(egui::Event::Text("it".into()));
+    h.run();
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert_eq!(queue(&mut h, sid), ["fix it"]);
+}
+
+/// How long a frame of a busy window takes, for a look at what the queries
+/// and copies made in each one cost.
+#[test]
+#[ignore = "prints a measurement; run by hand in release"]
+fn measure_a_frame() {
+    let path = std::env::temp_dir().join(format!("relay-frame-{}.db", std::process::id()));
+    let store = Store::open(&path).unwrap();
+    for p in 0..10 {
+        let project = store.add_project(&format!("project {p}")).unwrap();
+        for r in 0..2 {
+            let route = store.add_route(project, &format!("/tmp/{p}-{r}")).unwrap();
+            for s in 0..5 {
+                store.add_session(route, &format!("s{s}"), None).unwrap();
+            }
+        }
+    }
+    let mut app = App::new(store);
+    app.selected = Some(1);
+    for n in 0..200 {
+        app.board(1)
+            .add_goal(&format!("leg number {n} of a long queue"));
+    }
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1400.0, 900.0))
+        .build_eframe(|cc| {
+            crate::theme::install(&cc.egui_ctx);
+            app
+        });
+    h.step();
+    let start = std::time::Instant::now();
+    for _ in 0..200 {
+        h.step();
+    }
+    println!("{:?} per frame", start.elapsed() / 200);
+    let _ = std::fs::remove_file(&path);
 }

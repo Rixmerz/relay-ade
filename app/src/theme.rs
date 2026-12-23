@@ -406,3 +406,27 @@ pub fn window_icon() -> egui::IconData {
         height: 64,
     }
 }
+
+/// A spinner that asks for ten frames a second. egui's own asks for every
+/// frame, and a leg can run for hours.
+pub fn spinner(ui: &mut egui::Ui) {
+    const SIZE: f32 = 14.0;
+    const STEPS: u64 = 10;
+    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(SIZE), egui::Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let wait = std::time::Duration::from_millis(1000 / STEPS);
+    ui.ctx().request_repaint_after(wait);
+    let turn = ui
+        .input(|i| (i.time * STEPS as f64).floor() / STEPS as f64)
+        .fract() as f32;
+    let points = (0..=20)
+        .map(|n| {
+            let angle = (turn + n as f32 / 27.0) * std::f32::consts::TAU;
+            rect.center() + egui::Vec2::angled(angle) * (SIZE / 2.0 - 2.0)
+        })
+        .collect();
+    ui.painter()
+        .add(egui::Shape::line(points, egui::Stroke::new(2.0, BATON())));
+}
