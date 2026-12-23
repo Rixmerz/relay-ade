@@ -3,6 +3,10 @@
 use relay_core::engine::{Goal, GoalStatus};
 pub use relay_core::milestones::State as MsState;
 use rusqlite::{Connection, OptionalExtension, params};
+use std::borrow::Borrow;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::Hash;
 use std::path::Path;
 
 pub use rusqlite::Error;
@@ -134,6 +138,22 @@ const PER_SESSION: [&str; 3] = ["claude_options:", "leg_limit:", "font_size:"];
 
 pub struct Store {
     conn: Connection,
+    cache: RefCell<Cache>,
+}
+
+/// Rows the window reads again on every frame, as last read. Good until this
+/// connection writes anything; only one Relay at a time has the file open.
+#[derive(Default)]
+struct Cache {
+    /// `Connection::total_changes` when the rows were read.
+    changes: u64,
+    projects: HashMap<(), Vec<Project>>,
+    routes: HashMap<i64, Vec<Route>>,
+    sessions: HashMap<i64, Vec<Session>>,
+    places: HashMap<i64, Option<(i64, String)>>,
+    settings: HashMap<String, Option<String>>,
+    milestones: HashMap<i64, Vec<Milestone>>,
+    leg_milestones: HashMap<i64, HashMap<i64, i64>>,
 }
 
 fn status_str(s: GoalStatus) -> &'static str {
@@ -203,7 +223,41 @@ impl Store {
         )?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            cache: RefCell::default(),
+        })
+    }
+
+    /// The rows under `key` in the part of the cache `pick` names, read with
+    /// `load` when a write came since. An error is not kept.
+    fn cached<K, Q, V>(
+        &self,
+        pick: fn(&mut Cache) -> &mut HashMap<K, V>,
+        key: &Q,
+        load: impl FnOnce() -> Result<V>,
+    ) -> Result<V>
+    where
+        K: Borrow<Q> + Eq + Hash,
+        Q: ToOwned<Owned = K> + Eq + Hash + ?Sized,
+        V: Clone,
+    {
+        let changes = self.conn.total_changes();
+        {
+            let mut cache = self.cache.borrow_mut();
+            if cache.changes != changes {
+                *cache = Cache {
+                    changes,
+                    ..Cache::default()
+                };
+            }
+            if let Some(rows) = pick(&mut cache).get(key) {
+                return Ok(rows.clone());
+            }
+        }
+        let rows = load()?;
+        pick(&mut self.cache.borrow_mut()).insert(key.to_owned(), rows.clone());
+        Ok(rows)
     }
 
     fn next_pos(&self, table: &str, parent_col: Option<(&str, i64)>) -> Result<i64> {
@@ -239,16 +293,22 @@ impl Store {
     }
 
     pub fn projects(&self) -> Result<Vec<Project>> {
-        let mut st = self
-            .conn
-            .prepare_cached("SELECT id, name FROM projects ORDER BY position, id")?;
-        st.query_map([], |r| {
-            Ok(Project {
-                id: r.get(0)?,
-                name: r.get(1)?,
-            })
-        })?
-        .collect()
+        self.cached(
+            |c| &mut c.projects,
+            &(),
+            || {
+                let mut st = self
+                    .conn
+                    .prepare_cached("SELECT id, name FROM projects ORDER BY position, id")?;
+                st.query_map([], |r| {
+                    Ok(Project {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                    })
+                })?
+                .collect()
+            },
+        )
     }
 
     /// Persists a new project order (ids in display order).
@@ -297,17 +357,23 @@ impl Store {
     }
 
     pub fn routes(&self, project_id: i64) -> Result<Vec<Route>> {
-        let mut st = self.conn.prepare_cached(
+        self.cached(
+            |c| &mut c.routes,
+            &project_id,
+            || {
+                let mut st = self.conn.prepare_cached(
             "SELECT id, project_id, path FROM routes WHERE project_id=?1 ORDER BY position, id",
         )?;
-        st.query_map([project_id], |r| {
-            Ok(Route {
-                id: r.get(0)?,
-                project_id: r.get(1)?,
-                path: r.get(2)?,
-            })
-        })?
-        .collect()
+                st.query_map([project_id], |r| {
+                    Ok(Route {
+                        id: r.get(0)?,
+                        project_id: r.get(1)?,
+                        path: r.get(2)?,
+                    })
+                })?
+                .collect()
+            },
+        )
     }
 
     pub fn route(&self, id: i64) -> Result<Route> {
@@ -348,6 +414,7 @@ impl Store {
     }
 
     pub fn sessions(&self, route_id: i64) -> Result<Vec<Session>> {
+        self.cached(|c| &mut c.sessions, &route_id, || {
         let mut st = self.conn.prepare_cached(
             "SELECT id, route_id, name, claude_id FROM sessions WHERE route_id=?1 ORDER BY position, id",
         )?;
@@ -360,6 +427,7 @@ impl Store {
             })
         })?
         .collect()
+        })
     }
 
     pub fn session(&self, id: i64) -> Result<Option<Session>> {
@@ -405,11 +473,17 @@ impl Store {
     }
 
     pub fn setting(&self, key: &str) -> Result<Option<String>> {
-        self.conn
-            .query_row("SELECT value FROM settings WHERE key=?1", [key], |r| {
-                r.get(0)
-            })
-            .optional()
+        self.cached(
+            |c| &mut c.settings,
+            key,
+            || {
+                self.conn
+                    .query_row("SELECT value FROM settings WHERE key=?1", [key], |r| {
+                        r.get(0)
+                    })
+                    .optional()
+            },
+        )
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
@@ -454,12 +528,18 @@ impl Store {
     }
 
     pub fn milestones(&self, project_id: i64) -> Result<Vec<Milestone>> {
-        let mut st = self.conn.prepare_cached(
-            "SELECT id, project_id, name, gate, state, fixes, note FROM milestones
+        self.cached(
+            |c| &mut c.milestones,
+            &project_id,
+            || {
+                let mut st = self.conn.prepare_cached(
+                    "SELECT id, project_id, name, gate, state, fixes, note FROM milestones
              WHERE project_id=?1 ORDER BY position, id",
-        )?;
-        st.query_map([project_id], Self::milestone_from_row)?
-            .collect()
+                )?;
+                st.query_map([project_id], Self::milestone_from_row)?
+                    .collect()
+            },
+        )
     }
 
     pub fn milestone(&self, id: i64) -> Result<Option<Milestone>> {
@@ -534,16 +614,26 @@ impl Store {
         &self,
         session_id: i64,
     ) -> Result<std::collections::HashMap<i64, i64>> {
-        let mut st = self.conn.prepare_cached(
-            "SELECT goal_id, milestone_id FROM milestone_legs WHERE session_id=?1",
-        )?;
-        st.query_map([session_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect()
+        self.cached(
+            |c| &mut c.leg_milestones,
+            &session_id,
+            || {
+                let mut st = self.conn.prepare_cached(
+                    "SELECT goal_id, milestone_id FROM milestone_legs WHERE session_id=?1",
+                )?;
+                st.query_map([session_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect()
+            },
+        )
     }
 
     /// The project a session belongs to, and the folder it runs in.
     pub fn session_place(&self, session_id: i64) -> Result<Option<(i64, String)>> {
-        self.conn
+        self.cached(
+            |c| &mut c.places,
+            &session_id,
+            || {
+                self.conn
             .query_row(
                 "SELECT r.project_id, r.path FROM sessions s JOIN routes r ON r.id = s.route_id
                  WHERE s.id=?1",
@@ -551,6 +641,8 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
+            },
+        )
     }
 
     /// A milestone's legs that are still on a board; deleted legs drop out.
@@ -823,5 +915,42 @@ mod tests {
         s.save_goals(sid, &[g])?;
         assert_eq!(s.search_goals("migración", 5)?.len(), 1);
         Ok(())
+    }
+
+    #[test]
+    fn what_was_read_before_a_write_is_read_again() {
+        let mut store = Store::in_memory().unwrap();
+        assert!(store.projects().unwrap().is_empty());
+        let p = store.add_project("p").unwrap();
+        assert_eq!(store.projects().unwrap().len(), 1);
+        store.rename_project(p, "q").unwrap();
+        assert_eq!(store.projects().unwrap()[0].name, "q");
+        assert!(store.routes(p).unwrap().is_empty());
+        let r = store.add_route(p, "/tmp").unwrap();
+        assert_eq!(store.routes(p).unwrap().len(), 1);
+        let s = store.add_session(r, "s", None).unwrap();
+        assert_eq!(store.sessions(r).unwrap()[0].claude_id, None);
+        store.set_claude_id(s, "u").unwrap();
+        assert_eq!(
+            store.sessions(r).unwrap()[0].claude_id.as_deref(),
+            Some("u")
+        );
+        assert_eq!(store.setting("k").unwrap(), None);
+        store.set_setting("k", "v").unwrap();
+        assert_eq!(store.setting("k").unwrap().as_deref(), Some("v"));
+        store.delete_setting("k").unwrap();
+        assert_eq!(store.setting("k").unwrap(), None);
+        let m = store.add_milestone(p, "m").unwrap();
+        assert!(store.session_leg_milestones(s).unwrap().is_empty());
+        store.assign_leg(s, 1, Some(m)).unwrap();
+        assert_eq!(store.session_leg_milestones(s).unwrap()[&1], m);
+        assert_eq!(store.milestones(p).unwrap().len(), 1);
+        assert!(store.session_place(s).unwrap().is_some());
+        // Gone by the cascade of another table's delete.
+        store.delete_project(p).unwrap();
+        assert!(store.session_place(s).unwrap().is_none());
+        assert!(store.sessions(r).unwrap().is_empty());
+        assert!(store.milestones(p).unwrap().is_empty());
+        assert!(store.session_leg_milestones(s).unwrap().is_empty());
     }
 }
