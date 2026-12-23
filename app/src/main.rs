@@ -183,8 +183,8 @@ pub struct App {
     pub(crate) split: Option<i64>,
     /// The milestones view replaces the terminal while open.
     pub(crate) milestones_view: milestones::ViewState,
-    /// A plan Claude proposed, waiting for the user's approval.
-    pub(crate) plan: Option<plan::Draft>,
+    /// The plans Claude proposed, waiting for the user's approval.
+    pub(crate) plans: plan::Pending,
     /// The night shift's report, while it is shown.
     pub(crate) shift_report: Option<shift::Report>,
     /// The phone page's link, once it listens.
@@ -339,7 +339,7 @@ impl App {
             overview: false,
             split: None,
             milestones_view: Default::default(),
-            plan: None,
+            plans: Default::default(),
             shift_report: None,
             phone_addr: None,
             update: update::Updater::default(),
@@ -415,6 +415,8 @@ impl App {
     /// Drops everything kept about sessions that no longer exist.
     pub(crate) fn forget_deleted(&mut self) {
         let store = &self.store;
+        self.plans
+            .retain_sessions(|id| !matches!(store.session(id), Ok(None)));
         let gone: Vec<i64> = self
             .boards
             .keys()
@@ -1203,6 +1205,7 @@ impl App {
                 }
                 ui.add_space(8.0);
                 update::bar_button(self, ui);
+                plan::bar_button(self, ui, compact);
                 // The leg dots give way first when the window narrows.
                 if ui.available_width() > 560.0 {
                     leg_progress(ui, &legs);
