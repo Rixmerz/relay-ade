@@ -1713,7 +1713,7 @@ fn earlier_conversations_are_added_only_when_picked() {
         h.state().ui_state.past.is_some(),
         "Enter does not answer it"
     );
-    h.get_by_label("Revsa IoT Gabriel Riquelme").click();
+    h.get_by_label("Fix the sensor readings").click();
     h.run();
     h.get_by_label("Add conversation").click();
     h.run();
@@ -1736,8 +1736,7 @@ fn render_picker() {
     let route = app.store.session(sid).unwrap().unwrap().route_id;
     app.ui_state.past = Some(crate::resume::Picker::sample(route));
     let mut h = picker_window(app);
-    h.get_by_label("Entregas de evaluaciones INACAP Ñuñoa")
-        .click();
+    h.get_by_label("Weekly deliveries").click();
     h.run();
     h.render()
         .expect("render")
