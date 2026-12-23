@@ -239,3 +239,39 @@ fn a_prompt_the_usage_limit_stopped_is_not_done() {
         vec![Action::Send("continue".into())]
     );
 }
+
+/// Relay reads a format Claude Code does not document. After a Claude Code
+/// update, run this on the transcript of an interactive session that used a
+/// tool and ended a turn (`claude -p` does not record the end); what it names is what Relay no longer sees:
+///
+/// `RELAY_CANARY=~/.claude/projects/<p>/<id>.jsonl cargo test -p relay-core
+/// --test replay canary -- --ignored`
+#[test]
+#[ignore = "needs a transcript of the installed Claude Code"]
+fn canary_a_current_transcript_still_parses() {
+    use relay_core::transcript::TranscriptEvent as E;
+    let Ok(path) = std::env::var("RELAY_CANARY") else {
+        eprintln!("canary skipped: RELAY_CANARY names no transcript");
+        return;
+    };
+    let text = std::fs::read_to_string(path).unwrap();
+    let events: Vec<E> = text.lines().flat_map(parse_line).collect();
+    type Seen = (&'static str, fn(&E) -> bool);
+    let expected: [Seen; 6] = [
+        ("a prompt", |e| matches!(e, E::UserPrompt(_))),
+        ("Claude's text", |e| matches!(e, E::AssistantText(_))),
+        ("a tool's start", |e| matches!(e, E::ToolStart { .. })),
+        ("a tool's end", |e| matches!(e, E::ToolEnd { .. })),
+        (
+            "token usage",
+            |e| matches!(e, E::Usage { context, .. } if *context > 0),
+        ),
+        ("a turn's end", |e| matches!(e, E::TurnEnd | E::TurnClosed)),
+    ];
+    let missing: Vec<&str> = expected
+        .iter()
+        .filter(|(_, is)| !events.iter().any(is))
+        .map(|(what, _)| *what)
+        .collect();
+    assert!(missing.is_empty(), "not seen any more: {missing:?}");
+}

@@ -27,7 +27,7 @@ pub struct IntroState {
 }
 
 pub fn settings_path() -> Option<PathBuf> {
-    Some(dirs::home_dir()?.join(".claude/settings.json"))
+    Some(crate::session::claude_dir()?.join("settings.json"))
 }
 
 fn is_ours(entry: &Value) -> bool {

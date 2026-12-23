@@ -30,7 +30,9 @@ pub enum Incoming {
     Gate {
         milestone: i64,
         code: Option<i32>,
-        via_hk_verify: bool,
+        gate: relay_core::milestones::Gate,
+        /// The files changed while it ran.
+        moved: bool,
         check: String,
         output: String,
     },
@@ -116,10 +118,18 @@ fn read_new_lines(path: &PathBuf, offset: &mut u64, pending: &mut Vec<u8>) -> Ve
         .collect()
 }
 
+/// Claude Code's own folder: `CLAUDE_CONFIG_DIR`, else `~/.claude`.
+pub fn claude_dir() -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| Some(dirs::home_dir()?.join(".claude")))
+}
+
 /// Finds `~/.claude/projects/<any>/<uuid>.jsonl`. Claude mangles the cwd into
 /// the folder name; searching avoids depending on that mangling.
 pub fn find_transcript(uuid: &str) -> Option<PathBuf> {
-    let root = dirs::home_dir()?.join(".claude/projects");
+    let root = claude_dir()?.join("projects");
     let name = format!("{uuid}.jsonl");
     std::fs::read_dir(root)
         .ok()?

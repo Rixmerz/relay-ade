@@ -215,6 +215,10 @@ pub struct App {
     update_asked: std::time::Instant,
     /// Milestones with a leg that finished during their check.
     pub(crate) recheck: HashSet<i64>,
+    /// Milestones whose check failed on files a leg was changing, with the
+    /// session each belongs to: checked again once the folder is quiet.
+    pub(crate) unsettled: Vec<(i64, i64)>,
+    pub(crate) settle_asked: std::time::Instant,
 }
 
 /// Path of the running binary for the hook to call. After a rebuild while relay
@@ -351,6 +355,8 @@ impl App {
             saved: HashMap::new(),
             update_asked: std::time::Instant::now(),
             recheck: HashSet::new(),
+            unsettled: Vec::new(),
+            settle_asked: std::time::Instant::now(),
         }
     }
 
@@ -586,10 +592,16 @@ impl App {
     }
 
     /// A session whose Claude is at work in `dir`, by name.
-    fn working_in(&mut self, dir: &str) -> Option<String> {
+    /// Two folders of one repository share its commits and files.
+    pub(crate) fn working_in(&mut self, dir: &str) -> Option<String> {
+        let place_of = |d: &str| {
+            let d = std::path::Path::new(d);
+            rewind::repo_root(d).unwrap_or_else(|| d.to_path_buf())
+        };
+        let here = place_of(dir);
         self.live_ids().into_iter().find_map(|id| {
             let place = self.store.session_place(id).ok().flatten()?;
-            if place.1 != dir || !self.board(id).is_busy() {
+            if !self.board(id).is_busy() || (place.1 != dir && place_of(&place.1) != here) {
                 return None;
             }
             Some(self.store.session(id).ok().flatten()?.name)
@@ -698,6 +710,11 @@ impl App {
         }
         if let Some((k, v)) = classic_renderer(|k| std::env::var_os(k).is_some()) {
             env.insert(k.into(), v.into());
+        }
+        // Relay compacts between legs: hk may say so to the person, but not
+        // send the same turn back to compact again.
+        if self.compact_above().is_some() {
+            env.insert("HK_COMPACT_MODE".into(), "suggest".into());
         }
         let launch = Launch {
             cwd: PathBuf::from(&route.path),
@@ -863,14 +880,16 @@ impl App {
                 Incoming::Gate {
                     milestone,
                     code,
-                    via_hk_verify,
+                    gate,
+                    moved,
                     check,
                     output,
                 } => {
                     let gate = milestones::GateResult {
                         milestone,
                         code,
-                        via_hk_verify,
+                        gate,
+                        moved,
                         check,
                         output,
                     };
@@ -1048,6 +1067,7 @@ impl App {
     /// Resumes sessions whose usage limit has reset, and stops legs that ran
     /// past their session's time limit.
     fn timers(&mut self, ctx: &egui::Context) {
+        self.settled_gates();
         let now = std::time::SystemTime::now();
         let due: Vec<i64> = self
             .limit_until
