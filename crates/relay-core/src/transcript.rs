@@ -38,6 +38,9 @@ pub enum TranscriptEvent {
         condition: String,
         reason: Option<String>,
     },
+    /// A command that reached Claude inside a paste, where it is plain text:
+    /// Claude reads it as a prompt and no command runs.
+    PastedCommand(String),
     /// Claude Code took a `/goal`. Not a verdict: no turn ran on it yet.
     GoalSet(String),
     GoalCleared,
@@ -96,7 +99,7 @@ pub fn parse_line(line: &str) -> Vec<TranscriptEvent> {
                 && a["commandMode"] == "prompt"
                 && let Some(p) = a["prompt"].as_str()
             {
-                out.push(TranscriptEvent::UserPrompt(without_paste_tags(p)));
+                out.push(prompt_event(p));
             }
         }
         Some("queue-operation") if v["operation"] == "enqueue" => {
@@ -302,7 +305,17 @@ pub fn without_paste_tags(prompt: &str) -> String {
     kept.join("\n").trim().to_string()
 }
 
+fn prompt_event(raw: &str) -> TranscriptEvent {
+    let text = without_paste_tags(raw);
+    if raw.trim_start().starts_with("<pasted_content id=") && text.starts_with('/') {
+        TranscriptEvent::PastedCommand(text)
+    } else {
+        TranscriptEvent::UserPrompt(text)
+    }
+}
+
 fn parse_user_string(s: &str, out: &mut Vec<TranscriptEvent>) {
+    let raw = s;
     let s = without_paste_tags(s);
     let s = s.as_str();
     if s.starts_with("[Request interrupted by user") {
@@ -335,7 +348,7 @@ fn parse_user_string(s: &str, out: &mut Vec<TranscriptEvent>) {
     } else if is_harness_text(s) || s.starts_with("A session-scoped Stop hook") {
         // Task notifications, hook feedback and other harness-injected text.
     } else {
-        out.push(TranscriptEvent::UserPrompt(s.to_string()));
+        out.push(prompt_event(raw));
     }
 }
 
@@ -458,6 +471,16 @@ mod tests {
         assert_eq!(minutes_until(at(15, 0), at(14, 0)), 61);
         assert_eq!(minutes_until(at(15, 0), at(16, 0)), 23 * 60 + 1);
         assert_eq!(minutes_until(0, at(23, 0)), 61);
+    }
+
+    #[test]
+    fn a_command_inside_a_paste_is_not_a_command() {
+        let text = "\n<pasted_content id=\"1\">\n/goal long\n</pasted_content id=\"1\">\n";
+        let line = serde_json::json!({"type":"user","message":{"content":text}}).to_string();
+        assert_eq!(
+            parse_line(&line),
+            [TranscriptEvent::PastedCommand("/goal long".into())]
+        );
     }
 
     #[test]

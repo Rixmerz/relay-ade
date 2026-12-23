@@ -297,11 +297,14 @@ pub fn run() -> i32 {
     let off = stacking_off(&inbox);
     let prompt = payload["prompt"].as_str().unwrap_or_default().to_string();
     let flag = busy_flag(std::path::Path::new(&inbox));
-    let busy = flag.exists() && !sent_by_relay(std::path::Path::new(&inbox), &prompt);
+    // Looked up even when idle: a mark left behind would later let the same
+    // text through when the user types it.
+    let own = sent_by_relay(std::path::Path::new(&inbox), &prompt);
+    let busy = flag.exists() && !own;
     let legs = if off {
         Vec::new()
     } else {
-        stacked_text(&prompt, busy)
+        stacked_text(&relay_core::transcript::without_paste_tags(&prompt), busy)
     };
     if legs.is_empty() {
         if let Some(c) = Conversation::from_payload(&payload)

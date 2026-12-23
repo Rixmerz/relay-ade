@@ -576,7 +576,11 @@ impl Terminal {
         let above = (point.line - first).0 as usize * width;
         let (target, all) = link_target(&line, above + col, &self.cwd)?;
         // The part on the row under the pointer is what gets underlined.
-        let cols = all.start.saturating_sub(above)..(all.end - above).min(width);
+        // The pointer can be on the dots after the link, a row further down.
+        let cols = all.start.saturating_sub(above)..all.end.saturating_sub(above).min(width);
+        if cols.is_empty() {
+            return None;
+        }
         Some(Link {
             url: target.contains("://"),
             target,
