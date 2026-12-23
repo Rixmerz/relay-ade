@@ -56,9 +56,9 @@ pub fn pick_asset(release: &Value, suffix: &str) -> Result<Asset, Option<String>
     })
 }
 
-/// Whether a downloaded file is the asset: its length, and its SHA-256 when
-/// both the release and this machine can tell (`sha256` is `None` when no
-/// hashing tool ran).
+/// Whether a downloaded file is the asset: its length and its SHA-256. A
+/// release without a digest, or a machine that cannot compute one (`sha256`
+/// is `None`), is refused: the file would be installed unchecked.
 pub fn check_download(asset: &Asset, len: u64, sha256: Option<&str>) -> Result<(), String> {
     if len != asset.size {
         return Err(format!(
@@ -66,9 +66,19 @@ pub fn check_download(asset: &Asset, len: u64, sha256: Option<&str>) -> Result<(
             asset.tag, asset.size
         ));
     }
-    if let (Some(want), Some(got)) = (asset.sha256.as_deref(), sha256)
-        && !want.eq_ignore_ascii_case(got.trim())
-    {
+    let Some(want) = asset.sha256.as_deref() else {
+        return Err(format!(
+            "{} has no published checksum to verify it with; nothing was changed",
+            asset.tag
+        ));
+    };
+    let Some(got) = sha256 else {
+        return Err(format!(
+            "neither sha256sum nor shasum runs here, so {} cannot be verified; nothing was changed",
+            asset.tag
+        ));
+    };
+    if !want.eq_ignore_ascii_case(got.trim()) {
         return Err(format!(
             "the download of {} does not match its published checksum; nothing was changed",
             asset.tag
@@ -139,11 +149,10 @@ mod tests {
         assert!(check_download(&a, 42, Some(SHA)).is_ok());
         assert!(check_download(&a, 41, Some(SHA)).is_err(), "truncated");
         assert!(check_download(&a, 42, Some(&"0".repeat(64))).is_err());
-        // No tool to hash with: the size still has to match.
-        assert!(check_download(&a, 42, None).is_ok());
+        // Nothing is installed unchecked: no tool to hash with, no digest.
+        assert!(check_download(&a, 42, None).is_err());
         a.sha256 = None;
-        assert!(check_download(&a, 42, Some(&"0".repeat(64))).is_ok());
-        assert!(check_download(&a, 0, None).is_err());
+        assert!(check_download(&a, 42, Some(SHA)).is_err());
     }
 
     #[test]
