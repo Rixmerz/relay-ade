@@ -130,7 +130,8 @@ impl Updater {
     }
 }
 
-/// The daily check at startup, unless turned off or done in the last day.
+/// The daily check, unless turned off or done in the last day. Asked at
+/// startup and every hour: Relay often stays open for weeks.
 pub fn check_daily(app: &mut crate::App, ctx: &egui::Context) {
     if app.store.setting(AUTO).ok().flatten().as_deref() == Some("0") {
         return;
@@ -162,9 +163,26 @@ fn asset_suffix() -> &'static str {
     }
 }
 
+/// Gives up on a stalled transfer, not on a slow one: the package is large.
+const PATIENCE: [&str; 8] = [
+    "--connect-timeout",
+    "20",
+    "--speed-limit",
+    "1000",
+    "--speed-time",
+    "30",
+    "--max-time",
+    "3600",
+];
+
+/// Tests download from disk.
+const PROTOCOLS: &str = if cfg!(test) { "=https,file" } else { "=https" };
+
 fn curl(args: &[&str]) -> Result<Vec<u8>, String> {
     let out = Command::new("curl")
-        .args(["-fsSL", "--max-time", "120", "-A", "relay-ade-updater"])
+        .args(["-fsSL", "--proto", PROTOCOLS, "--proto-redir", "=https"])
+        .args(["-A", "relay-ade-updater"])
+        .args(PATIENCE)
         .args(args)
         .output()
         .map_err(|e| format!("could not run curl: {e}"))?;
@@ -205,7 +223,7 @@ fn download(asset: &Asset, file: &Path) -> Result<(), String> {
 }
 
 /// The file's SHA-256 from `sha256sum` (Linux) or `shasum -a 256` (macOS);
-/// `None` when neither runs, and then only the size is checked.
+/// `None` when neither runs, and then nothing is installed.
 fn sha256_of(file: &Path) -> Option<String> {
     let tries: [(&str, &[&str]); 2] = [("sha256sum", &[]), ("shasum", &["-a", "256"])];
     tries.iter().find_map(|(bin, args)| {
@@ -235,9 +253,12 @@ pub fn newer(tag: &str, current: &str) -> bool {
 }
 
 fn install(asset: &Asset) -> Result<Status, String> {
-    let dir = std::env::temp_dir().join(format!("relay-update-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // A name nobody can guess, in a folder only the user can enter: what is
+    // unpacked here gets installed.
+    let dir = std::env::temp_dir().join(format!("relay-update-{}", uuid::Uuid::new_v4()));
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+        .create(&dir)
+        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let result = if cfg!(target_os = "macos") {
         let bundle = std::env::current_exe().ok().and_then(|e| bundle_of(&e));
         match bundle {
@@ -248,9 +269,11 @@ fn install(asset: &Asset) -> Result<Status, String> {
             None => open_dmg(asset),
         }
     } else {
-        std::env::current_exe()
-            .map_err(|e| e.to_string())
-            .and_then(|exe| replace_binary(asset, &dir, &exe))
+        // Not `current_exe`: after one update Linux calls the running file
+        // "relay (deleted)", and the next would be installed under that name.
+        crate::current_exe_path()
+            .ok_or_else(|| "cannot tell where Relay is installed".to_string())
+            .and_then(|exe| replace_binary(asset, &dir, Path::new(&exe)))
     };
     let _ = std::fs::remove_dir_all(&dir);
     result
@@ -470,6 +493,12 @@ mod tests {
         assert!(a.url.ends_with(asset_suffix()));
         let none = serde_json::json!({"tag_name": "v0.3.0", "assets": []});
         assert!(pick(&none).is_err());
+    }
+
+    #[test]
+    fn a_second_update_goes_to_the_installed_name() {
+        assert_eq!(crate::installed_path("/b/relay (deleted)"), "/b/relay");
+        assert_eq!(crate::installed_path("/b/relay"), "/b/relay");
     }
 
     #[test]

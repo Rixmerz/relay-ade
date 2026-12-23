@@ -11,6 +11,7 @@ mod overview;
 mod palette;
 mod phone;
 mod plan;
+mod primary;
 mod resume;
 mod rewind;
 mod session;
@@ -28,7 +29,7 @@ use eframe::egui;
 use relay_core::engine::{Action, Engine};
 use relay_store::Store;
 use session::{Incoming, SessionEvent};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -101,10 +102,24 @@ impl SessionState {
 /// When a usage limit names no reset time, try again after this long.
 const LIMIT_RETRY_MIN: u32 = 30;
 
-/// Minute of the local day, for usage limit reset times.
-fn local_minute() -> u32 {
-    let now = jiff::ZonedDateTime::now();
-    now.hour() as u32 * 60 + now.minute() as u32
+/// Minutes from `now`, in local time, until a usage limit resets.
+fn minutes_to(reset: relay_core::transcript::Reset, now: jiff::civil::DateTime) -> Option<u32> {
+    let Some((month, day)) = reset.date else {
+        let minute = now.hour() as u32 * 60 + now.minute() as u32;
+        return Some(relay_core::transcript::minutes_until(reset.minute, minute));
+    };
+    let (month, day) = (i8::try_from(month).ok()?, i8::try_from(day).ok()?);
+    let (hour, minute) = (reset.minute / 60, reset.minute % 60);
+    let at = |year| {
+        let date = jiff::civil::Date::new(year, month, day).ok()?;
+        Some(date.at(i8::try_from(hour).ok()?, i8::try_from(minute).ok()?, 0, 0))
+    };
+    // A message late in December names a day of January.
+    let left = [now.year(), now.year() + 1].into_iter().find_map(|y| {
+        let secs = now.duration_until(at(y)?).as_secs();
+        (secs > -3600).then_some(secs.max(0))
+    })?;
+    u32::try_from(left / 60 + 1).ok()
 }
 
 /// Quotes a dropped path for the shell when it needs it.
@@ -159,7 +174,8 @@ pub struct App {
     /// Sessions where Claude waits for the user, with what it asked.
     needs_you: HashMap<i64, String>,
     /// Sessions held by a usage limit, and when to pick the work up again.
-    limit_until: HashMap<i64, std::time::Instant>,
+    /// Wall clock, since `Instant` stands still while the machine sleeps.
+    limit_until: HashMap<i64, std::time::SystemTime>,
     pub(crate) palette: palette::PaletteState,
     /// The center shows every session at a glance instead of a terminal.
     pub(crate) overview: bool,
@@ -189,6 +205,16 @@ pub struct App {
     /// Actions held while the terminal shows no input box (Claude starting,
     /// or a dialog whose default answer an Enter would pick).
     held: HashMap<i64, Vec<Action>>,
+    /// The leg start last recorded for undo, per session: (leg, started at).
+    noted: HashMap<i64, (i64, Option<i64>)>,
+    /// Boards that could not be read. What is in memory for them is not what
+    /// is stored, so it must never be saved over it.
+    unread: HashSet<i64>,
+    /// Each board as last saved, so an unchanged one is not written again.
+    saved: HashMap<i64, Vec<relay_core::engine::Goal>>,
+    update_asked: std::time::Instant,
+    /// Milestones with a leg that finished during their check.
+    pub(crate) recheck: HashSet<i64>,
 }
 
 /// Path of the running binary for the hook to call. After a rebuild while relay
@@ -196,11 +222,11 @@ pub struct App {
 /// at the plain path, which is the one that works.
 fn current_exe_path() -> Option<String> {
     let exe = std::env::current_exe().ok()?.to_string_lossy().into_owned();
-    Some(
-        exe.strip_suffix(" (deleted)")
-            .map(str::to_owned)
-            .unwrap_or(exe),
-    )
+    Some(installed_path(&exe).to_string())
+}
+
+fn installed_path(exe: &str) -> &str {
+    exe.strip_suffix(" (deleted)").unwrap_or(exe)
 }
 
 /// The desktop's "open with the default program" command.
@@ -212,8 +238,12 @@ pub(crate) const OPENER: &str = if cfg!(target_os = "macos") {
 
 /// Opens a file, folder or link with the desktop's default program.
 pub(crate) fn open_path(target: &str) {
-    if let Err(e) = std::process::Command::new(OPENER).arg(target).spawn() {
-        log::warn!("cannot open {target}: {e}");
+    match std::process::Command::new(OPENER).arg(target).spawn() {
+        // Waited for on a thread, or each one leaves a zombie process.
+        Ok(mut child) => {
+            std::thread::spawn(move || child.wait());
+        }
+        Err(e) => log::warn!("cannot open {target}: {e}"),
     }
 }
 
@@ -236,26 +266,37 @@ fn font_key(session_id: i64) -> String {
 /// Overrides where Relay keeps its database, for an isolated test instance.
 const DATA_DIR_ENV: &str = "RELAY_DATA_DIR";
 
-fn db_path() -> PathBuf {
-    // A test instance gets its own database so it never resumes or rewrites
+/// The folder Relay keeps its database and bundled plugin in.
+pub(crate) fn data_base() -> PathBuf {
+    // A test instance gets its own folder so it never resumes or rewrites
     // the user's sessions.
     if let Some(dir) = std::env::var_os(DATA_DIR_ENV) {
-        let dir = PathBuf::from(dir);
-        let _ = std::fs::create_dir_all(&dir);
-        return dir.join("relay.db");
+        return PathBuf::from(dir);
     }
-    let data = dirs::data_dir().unwrap_or_else(std::env::temp_dir);
-    let dir = data.join("relay");
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("relay-tests-{}", std::process::id()));
+    }
+    dirs::data_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("relay")
+}
+
+fn db_path() -> PathBuf {
+    let dir = data_base();
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        log::error!("cannot create {}: {e}", dir.display());
+    }
     let db = dir.join("relay.db");
-    // Relay was called stax: carry an old database over once so projects survive.
-    let old = data.join("stax").join("stax.db");
-    if !db.exists() && old.exists() {
-        let _ = std::fs::create_dir_all(&dir);
-        if let Err(e) = std::fs::copy(&old, &db) {
-            log::warn!("cannot migrate {}: {e}", old.display());
-        }
+    if std::env::var_os(DATA_DIR_ENV).is_some() || db.exists() {
+        return db;
     }
-    let _ = std::fs::create_dir_all(&dir);
+    // Relay was called stax: carry an old database over once so projects survive.
+    let old = dir.with_file_name("stax").join("stax.db");
+    if old.exists()
+        && let Err(e) = std::fs::copy(&old, &db)
+    {
+        log::warn!("cannot migrate {}: {e}", old.display());
+    }
     db
 }
 
@@ -305,6 +346,11 @@ impl App {
             trace: control::Trace::default(),
             unsent: HashMap::new(),
             held: HashMap::new(),
+            noted: HashMap::new(),
+            unread: HashSet::new(),
+            saved: HashMap::new(),
+            update_asked: std::time::Instant::now(),
+            recheck: HashSet::new(),
         }
     }
 
@@ -320,13 +366,74 @@ impl App {
     }
 
     pub(crate) fn board(&mut self, session_id: i64) -> &mut Engine {
-        if !self.boards.contains_key(&session_id) {
-            let goals = self.store.goals(session_id).unwrap_or_default();
-            let mut board = Engine::new(goals);
-            board.compact_above = self.compact_above();
-            self.boards.insert(session_id, board);
+        if !self.boards.contains_key(&session_id) || self.unread.contains(&session_id) {
+            self.load_board(session_id);
         }
         self.boards.entry(session_id).or_default()
+    }
+
+    /// Reads a board from the database. On failure the session gets an empty
+    /// one that is never saved, and the next use tries to read it again.
+    fn load_board(&mut self, session_id: i64) {
+        let read = self.store.goals(session_id).and_then(|goals| {
+            let last = self.store.last_goal_id(session_id)?;
+            Ok((goals, last))
+        });
+        match read {
+            Ok((goals, last_id)) => {
+                self.saved.insert(session_id, goals.clone());
+                let mut board = Engine::new(goals);
+                board.reserve_ids(last_id);
+                board.compact_above = self.compact_above();
+                self.unread.remove(&session_id);
+                // Legs added while the board could not be read.
+                if let Some(meanwhile) = self.boards.remove(&session_id) {
+                    for g in meanwhile.goals() {
+                        board.push_goal(g.clone());
+                    }
+                }
+                self.boards.insert(session_id, board);
+            }
+            Err(e) => {
+                self.boards.entry(session_id).or_default();
+                if self.unread.insert(session_id) {
+                    log::error!("cannot read the legs of session {session_id}: {e}");
+                    self.error = Some(format!(
+                        "Cannot read this session's legs ({e}). They are not changed; Relay keeps trying"
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Drops everything kept about sessions that no longer exist.
+    pub(crate) fn forget_deleted(&mut self) {
+        let store = &self.store;
+        let gone: Vec<i64> = self
+            .boards
+            .keys()
+            .copied()
+            .filter(|id| matches!(store.session(*id), Ok(None)))
+            .collect();
+        for id in gone {
+            self.live.remove(&id);
+            self.boards.remove(&id);
+            self.saved.remove(&id);
+            self.unread.remove(&id);
+            self.forget_run(id);
+            if self.selected == Some(id) {
+                self.selected = None;
+            }
+        }
+    }
+
+    /// Drops what only holds while a session's terminal runs.
+    fn forget_run(&mut self, session_id: i64) {
+        self.needs_you.remove(&session_id);
+        self.limit_until.remove(&session_id);
+        self.unsent.remove(&session_id);
+        self.held.remove(&session_id);
+        self.noted.remove(&session_id);
     }
 
     /// Every session, as (id, "project / folder / session"), in sidebar order.
@@ -395,7 +502,9 @@ impl App {
     /// Local clock time a held session resumes at, as "15:05".
     pub(crate) fn resume_time(&self, session_id: i64) -> Option<String> {
         let at = self.limit_until.get(&session_id)?;
-        let left = at.saturating_duration_since(std::time::Instant::now());
+        let left = at
+            .duration_since(std::time::SystemTime::now())
+            .unwrap_or_default();
         let when = jiff::ZonedDateTime::now()
             .checked_add(jiff::SignedDuration::try_from(left).ok()?)
             .ok()?;
@@ -408,45 +517,62 @@ impl App {
             .any(|id| self.board(id).doing().is_some())
     }
 
-    /// Records where the running leg started in git, once per leg, so it can
-    /// be undone later.
+    /// Records where the running leg started in git, once per start, so it
+    /// can be undone later.
     fn note_leg_start(&mut self, session_id: i64) {
-        let Some(gid) = self.board(session_id).doing().map(|g| g.id) else {
+        let Some((gid, started)) = self.board(session_id).doing().map(|g| (g.id, g.started_at))
+        else {
             return;
         };
-        let key = rewind::key(session_id, gid);
-        if self.store.setting(&key).ok().flatten().is_some() {
+        if self.noted.get(&session_id) == Some(&(gid, started)) {
             return;
         }
+        self.noted.insert(session_id, (gid, started));
         let Some((_, dir)) = self.store.session_place(session_id).ok().flatten() else {
             return;
         };
-        if let Some(snap) = rewind::snapshot(std::path::Path::new(&dir)) {
-            let r = self.store.set_setting(&key, &snap);
-            self.report(r);
-        }
+        let key = rewind::key(session_id, gid);
+        // A leg sent again starts from here, not from its first try: legs
+        // that ran in between must not be undone with it.
+        let r = match rewind::snapshot(std::path::Path::new(&dir)) {
+            Some(mut start) => {
+                start.started_at = started;
+                self.store.set_setting(&key, &start.to_text())
+            }
+            None => self.store.delete_setting(&key),
+        };
+        self.report(r);
     }
 
     /// Undoes a finished leg in its folder and queues it again.
     pub(crate) fn rewind_leg(&mut self, session_id: i64, goal_id: i64) {
-        let snap = self
+        let start = self
             .store
             .setting(&rewind::key(session_id, goal_id))
             .ok()
-            .flatten();
+            .flatten()
+            .and_then(|t| rewind::Start::parse(&t));
         let place = self.store.session_place(session_id).ok().flatten();
-        let (Some(snap), Some((_, dir))) = (snap, place) else {
-            self.error = Some("No starting point was recorded for this leg (not a git folder, or it ran before Relay kept them)".into());
-            return;
-        };
         let leg = self
             .board(session_id)
             .goals()
             .iter()
             .find(|g| g.id == goal_id)
-            .map(|g| g.text.clone())
+            .cloned()
             .unwrap_or_default();
-        match rewind::rewind(std::path::Path::new(&dir), &snap, &leg) {
+        // A record of another start is some older leg's, not this one's.
+        let start = start.filter(|s| s.started_at.is_none() || s.started_at == leg.started_at);
+        let (Some(start), Some((_, dir))) = (start, place) else {
+            self.error = Some("No starting point was recorded for this leg (not a git folder, or it ran before Relay kept them)".into());
+            return;
+        };
+        if let Some(other) = self.working_in(&dir) {
+            self.error = Some(format!(
+                "\"{other}\" is working in this folder; stop it before undoing a leg"
+            ));
+            return;
+        }
+        match rewind::rewind(std::path::Path::new(&dir), &start, &leg.text) {
             Ok(note) => {
                 self.trace
                     .push(session_id, format!("rewound leg {goal_id}: {note}"));
@@ -455,6 +581,17 @@ impl App {
             }
             Err(e) => self.error = Some(format!("Could not undo the leg: {e}")),
         }
+    }
+
+    /// A session whose Claude is at work in `dir`, by name.
+    fn working_in(&mut self, dir: &str) -> Option<String> {
+        self.live_ids().into_iter().find_map(|id| {
+            let place = self.store.session_place(id).ok().flatten()?;
+            if place.1 != dir || !self.board(id).is_busy() {
+                return None;
+            }
+            Some(self.store.session(id).ok().flatten()?.name)
+        })
     }
 
     /// The context size that makes Relay compact between legs; `None` is off.
@@ -549,6 +686,7 @@ impl App {
         let inbox = session::inbox_path(session_id);
         // Goals stacked before a restart were already read or are stale.
         let _ = std::fs::remove_file(&inbox);
+        let _ = std::fs::remove_dir_all(hook::sent_marks(&inbox));
         let _ = std::fs::remove_file(hook::busy_flag(&inbox));
         env.insert(hook::INBOX_ENV.into(), inbox.to_string_lossy().into_owned());
         // An inherited RELAY_BIN wins, so tests can point the hook at the real binary.
@@ -574,9 +712,12 @@ impl App {
         let stop = Arc::new(AtomicBool::new(false));
         if let Some(uuid) = &s.claude_id {
             session::spawn_tailer(
-                session_id,
-                uuid.clone(),
-                inbox,
+                session::Tail {
+                    session_id,
+                    uuid: uuid.clone(),
+                    inbox,
+                    pid: terminal.pid,
+                },
                 self.tx.clone(),
                 ctx.clone(),
                 stop.clone(),
@@ -625,6 +766,7 @@ impl App {
     pub(crate) fn close_session(&mut self, session_id: i64) {
         let _ = std::fs::remove_file(hook::busy_flag(&session::inbox_path(session_id)));
         if self.live.remove(&session_id).is_some() {
+            self.forget_run(session_id);
             self.board(session_id).detach();
             self.persist(session_id);
             self.remember_open();
@@ -635,30 +777,49 @@ impl App {
     /// a closed terminal are dropped: the engine only emits them while autorun
     /// is on, and autorun turns off when the terminal is gone.
     pub(crate) fn apply(&mut self, session_id: i64, actions: Vec<Action>) {
+        self.act(session_id, actions, true);
+    }
+
+    /// `mark` tells the hook that plain prompts among `actions` are Relay's
+    /// own; actions held earlier were marked already.
+    fn act(&mut self, session_id: i64, mut actions: Vec<Action>, mark: bool) {
         // A plain prompt (Pass now) would be stacked back by the hook while
         // Claude is busy; mark it as Relay's own first.
         for a in &actions {
             if let Action::Send(t) = a
+                && mark
                 && !t.starts_with('/')
                 && self.live.contains_key(&session_id)
+                && let Err(e) = hook::mark_sent(&session::inbox_path(session_id), t)
             {
-                let marker = hook::sent_marker(&session::inbox_path(session_id));
-                if let Err(e) = std::fs::write(&marker, t) {
-                    log::warn!("cannot mark the prompt as Relay's: {e}");
-                }
+                log::warn!("cannot mark the prompt as Relay's: {e}");
             }
         }
         let typing = actions.iter().any(|a| matches!(a, Action::Send(_)));
+        // What a dialog refused goes before anything newer.
+        self.collect_refused(session_id);
         let no_box = self
             .live
             .get(&session_id)
             .is_some_and(|l| session::input_box(&l.terminal.screen_text()).is_none());
-        if typing && (no_box || self.held.contains_key(&session_id)) {
+        if typing
+            && (no_box || self.held.contains_key(&session_id) || self.unsent_in_box(session_id))
+        {
             self.trace.push(
                 session_id,
                 format!("held until the input box shows {actions:?}"),
             );
-            self.held.entry(session_id).or_default().extend(actions);
+            // Stopping a leg starts with Esc, which a dialog must get: it is
+            // what turns the dialog down. Only the typing waits.
+            let from = actions
+                .iter()
+                .position(|a| matches!(a, Action::Send(_)))
+                .unwrap_or(0);
+            let typing = actions.split_off(from);
+            if let Some(l) = self.live.get(&session_id) {
+                l.input.actions(actions);
+            }
+            self.held.entry(session_id).or_default().extend(typing);
             self.persist(session_id);
             return;
         }
@@ -680,9 +841,16 @@ impl App {
     }
 
     pub(crate) fn persist(&mut self, session_id: i64) {
-        let goals = self.board(session_id).goals().to_vec();
+        let goals = self.board(session_id).goals();
+        // Most transcript events change nothing on the board.
+        let goals = goals.to_vec();
+        if self.unread.contains(&session_id) || self.saved.get(&session_id) == Some(&goals) {
+            return;
+        }
         let r = self.store.save_goals(session_id, &goals);
-        self.report(r);
+        if self.report(r).is_some() {
+            self.saved.insert(session_id, goals);
+        }
     }
 
     fn drain_events(&mut self) {
@@ -705,6 +873,12 @@ impl App {
                         output,
                     };
                     self.on_gate(session_id, gate);
+                    continue;
+                }
+                Incoming::Conversation(uuid) => {
+                    // The next launch resumes what the terminal shows now.
+                    let r = self.store.set_claude_id(session_id, &uuid);
+                    self.report(r);
                     continue;
                 }
                 Incoming::NeedsYou(msg) => {
@@ -838,15 +1012,21 @@ impl App {
             .iter()
             .any(|g| g.status == done && !before.iter().any(|b| b.id == g.id && b.status == done));
         let limited = board.rate_limited().map(str::to_string);
+        if limited.is_none() {
+            // The user went on by hand before the time was up.
+            self.limit_until.remove(&session_id);
+        }
         let quiet = self.notify_needs_only();
         if let Some((title, body)) = note.filter(|_| !self.window_focused && !quiet) {
             notify::send(&title, &body);
         }
         if let Some(msg) = limited.filter(|_| !self.limit_until.contains_key(&session_id)) {
-            let wait = relay_core::transcript::minutes_until_reset(&msg, local_minute())
+            let now = jiff::ZonedDateTime::now().datetime();
+            let wait = relay_core::transcript::parse_reset(&msg)
+                .and_then(|r| minutes_to(r, now))
                 .unwrap_or(LIMIT_RETRY_MIN);
             let at =
-                std::time::Instant::now() + std::time::Duration::from_secs(u64::from(wait) * 60);
+                std::time::SystemTime::now() + std::time::Duration::from_secs(u64::from(wait) * 60);
             self.limit_until.insert(session_id, at);
             let when = self.resume_time(session_id).unwrap_or_default();
             notify::send(
@@ -866,7 +1046,7 @@ impl App {
     /// Resumes sessions whose usage limit has reset, and stops legs that ran
     /// past their session's time limit.
     fn timers(&mut self, ctx: &egui::Context) {
-        let now = std::time::Instant::now();
+        let now = std::time::SystemTime::now();
         let due: Vec<i64> = self
             .limit_until
             .iter()
@@ -879,6 +1059,11 @@ impl App {
             self.apply(id, actions);
         }
         let mut next_check = None;
+        for l in self.live.values() {
+            if let Some(text) = l.terminal.take_copied() {
+                ctx.copy_text(text);
+            }
+        }
         for id in self.live_ids() {
             let limit: u64 = self
                 .store
@@ -893,7 +1078,7 @@ impl App {
             };
             let ran = (relay_core::engine::now_secs() - started).max(0) as u64;
             if ran >= limit * 60 {
-                let actions = self.board(id).halt();
+                let actions = self.halt(id);
                 self.apply(id, actions);
                 notify::send(
                     "Relay: leg stopped",
@@ -907,7 +1092,7 @@ impl App {
         let limit_wait = self
             .limit_until
             .values()
-            .map(|at| at.saturating_duration_since(now).as_secs())
+            .map(|at| at.duration_since(now).unwrap_or_default().as_secs())
             .min();
         if let Some(secs) = next_check.into_iter().chain(limit_wait).min() {
             ctx.request_repaint_after(std::time::Duration::from_secs(secs.clamp(1, 60)));
@@ -923,17 +1108,26 @@ impl App {
                 .iter()
                 .map(|f| f.path())
                 .filter(|p| !p.as_os_str().is_empty())
-                .map(|p| shell_quote(&p.to_string_lossy()))
+                .map(|p| p.to_string_lossy().into_owned())
                 .collect()
         });
         if let Some(rx) = &self.wl_dropped {
-            dropped.extend(rx.try_iter().flatten().map(|p| shell_quote(&p)));
+            dropped.extend(rx.try_iter().flatten());
+        }
+        // A file name can hold a line end or an escape, which the terminal
+        // would take as keys.
+        let before = dropped.len();
+        dropped.retain(|p| !p.chars().any(char::is_control));
+        if dropped.len() < before {
+            self.error =
+                Some("A dropped file has control characters in its name; rename it first".into());
         }
         if dropped.is_empty() {
             return;
         }
         if let Some(l) = self.selected.and_then(|s| self.live.get(&s)) {
-            l.input.raw(format!("{} ", dropped.join(" ")).as_bytes());
+            let quoted: Vec<String> = dropped.iter().map(|p| shell_quote(p)).collect();
+            l.input.raw(format!("{} ", quoted.join(" ")).as_bytes());
             self.focus_terminal = true;
         }
     }
@@ -1276,6 +1470,8 @@ impl App {
 const UNSENT_CHECK: std::time::Duration = std::time::Duration::from_secs(3);
 const UNSENT_RETRIES: u8 = 3;
 
+/// How often an open Relay looks whether the daily update check is due.
+const UPDATE_ASK: std::time::Duration = std::time::Duration::from_secs(3600);
 /// How often the ticker advances the queue when no frame does it.
 const TICK: std::time::Duration = std::time::Duration::from_millis(200);
 /// A window that drew nothing for this long is not being looked at.
@@ -1286,8 +1482,16 @@ impl App {
     /// another workspace gets no frames, and without this the queue, the
     /// notifications and `relay ctl` all stopped until someone looked.
     fn tick(&mut self) {
-        if self.last_frame.elapsed() > UNSEEN_AFTER {
+        let still = self.last_frame.elapsed();
+        if still > UNSEEN_AFTER {
             self.window_focused = false;
+        } else if still > UNSEEN_AFTER / 2
+            && self.window_focused
+            && let Some(ctx) = &self.egui_ctx
+        {
+            // Nothing to draw looks the same as hidden: ask for a frame, which
+            // only a window on screen gets.
+            ctx.request_repaint();
         }
         control::drain(self);
         self.drain_events();
@@ -1296,16 +1500,28 @@ impl App {
         }
         self.resend_stuck();
         self.release_held();
+        if self.update_asked.elapsed() > UPDATE_ASK
+            && let Some(ctx) = self.egui_ctx.clone()
+        {
+            self.update_asked = std::time::Instant::now();
+            update::check_daily(self, &ctx);
+        }
     }
 
     /// Sends held actions once their terminal shows Claude's input box again.
     fn release_held(&mut self) {
+        for sid in self.live_ids() {
+            self.collect_refused(sid);
+        }
         let ready: Vec<i64> = self
             .held
             .keys()
             .copied()
             .filter(|sid| match self.live.get(sid) {
-                Some(l) => session::input_box(&l.terminal.screen_text()).is_some(),
+                Some(l) => {
+                    session::input_box(&l.terminal.screen_text()).is_some()
+                        && !self.unsent_in_box(*sid)
+                }
                 None => true,
             })
             .collect();
@@ -1313,9 +1529,54 @@ impl App {
             if let Some(actions) = self.held.remove(&sid)
                 && self.live.contains_key(&sid)
             {
-                self.apply(sid, actions);
+                self.act(sid, actions, false);
             }
         }
+    }
+
+    /// Holds what a dialog kept from being typed, before anything held since.
+    fn collect_refused(&mut self, sid: i64) {
+        let refused = self
+            .live
+            .get(&sid)
+            .map(|l| l.input.take_refused())
+            .unwrap_or_default();
+        if refused.is_empty() {
+            return;
+        }
+        self.trace
+            .push(sid, format!("a dialog opened first; held {refused:?}"));
+        self.held.entry(sid).or_default().splice(0..0, refused);
+    }
+
+    /// Whether Relay's last prompt still sits in the input box, waiting for
+    /// its Enter. Typing something else would erase it.
+    fn unsent_in_box(&self, sid: i64) -> bool {
+        let (Some((text, _, _)), Some(l)) = (self.unsent.get(&sid), self.live.get(&sid)) else {
+            return false;
+        };
+        session::box_holds(&l.terminal.screen_text(), text)
+    }
+
+    /// Stops the running leg. Its prompt may not be typed yet, held by a
+    /// dialog or by the user's draft: then it must not be typed at all.
+    pub(crate) fn halt(&mut self, sid: i64) -> Vec<Action> {
+        let prompt = self.board(sid).doing_prompt();
+        let actions = self.board(sid).halt();
+        let Some(prompt) = prompt else { return actions };
+        self.collect_refused(sid);
+        if let Some(held) = self.held.get_mut(&sid) {
+            held.retain(|a| !matches!(a, Action::Send(t) if *t == prompt));
+            if held.is_empty() {
+                self.held.remove(&sid);
+            }
+        }
+        self.unsent
+            .retain(|id, (t, _, _)| *id != sid || *t != prompt);
+        if let Some(l) = self.live.get(&sid) {
+            l.input.cancel(&prompt);
+        }
+        actions
     }
 
     /// Presses Enter again on a prompt still sitting in Claude's input box.
@@ -1335,11 +1596,16 @@ impl App {
             let Some(l) = self.live.get(&sid) else {
                 continue;
             };
-            let boxed = session::input_box(&l.terminal.screen_text()).unwrap_or_default();
-            let head: String = text.chars().take(24).collect();
-            if boxed.is_empty() || !boxed.starts_with(head.trim()) {
+            let screen = l.terminal.screen_text();
+            if !session::box_holds(&screen, &text) {
+                // A dialog covers the box; the prompt may still be under it.
+                if session::input_box(&screen).is_none() {
+                    self.unsent
+                        .insert(sid, (text, std::time::Instant::now(), tries));
+                }
                 continue;
             }
+            let head: String = text.chars().take(24).collect();
             if tries >= UNSENT_RETRIES {
                 self.trace
                     .push(sid, format!("unsent after {tries} retries: {head}"));
@@ -1347,7 +1613,7 @@ impl App {
             }
             self.trace
                 .push(sid, format!("Enter again for unsent prompt: {head}"));
-            l.input.raw(b"\r");
+            l.input.enter(&text);
             self.unsent
                 .insert(sid, (text, std::time::Instant::now(), tries + 1));
         }
@@ -1375,6 +1641,20 @@ impl eframe::App for Shell {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         eframe::App::ui(&mut *app, ui, frame);
     }
+
+    /// winit closes the Wayland connection after this, while the drop
+    /// listener's thread still reads from it. Ending the process here, with
+    /// every terminal shut down, leaves no moment for that.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let mut app = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        app.live.clear();
+        if app.wl_dropped.is_some() {
+            std::process::exit(0);
+        }
+    }
 }
 
 /// macOS delivers drops through winit; there is no listener to start.
@@ -1391,7 +1671,8 @@ fn wayland_drop(cc: &eframe::CreationContext) -> Option<std::sync::mpsc::Receive
         return None;
     };
     let (tx, rx) = std::sync::mpsc::channel();
-    // SAFETY: winit's wl_display lives until the process exits.
+    // SAFETY: winit's wl_display lives until the event loop is dropped, and
+    // `Shell::on_exit` ends the process before that.
     unsafe { wl_drop::start(h.display.as_ptr(), tx, cc.egui_ctx.clone()) };
     Some(rx)
 }
@@ -1427,6 +1708,8 @@ impl eframe::App for App {
         self.shortcuts(ui);
         control::drain(self);
         self.drain_events();
+        sidebar::take_picked(self, ui.ctx());
+        resume::take_found(self, ui.ctx());
         self.timers(ui.ctx());
         self.drop_files(ui);
         let bar = egui::Frame::new()
@@ -1564,6 +1847,30 @@ fn login_path() {
 #[cfg(not(target_os = "macos"))]
 fn login_path() {}
 
+/// Takes the lock that keeps a second Relay off this data folder. A folder
+/// whose file system has no locks is used without one.
+fn lock_instance(dir: &std::path::Path) -> Result<Option<std::fs::File>, String> {
+    let path = dir.join("relay.lock");
+    let open = std::fs::create_dir_all(dir).and_then(|()| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+    });
+    let file = open.map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            Err("Relay is already running; use its window".into())
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            log::warn!("cannot lock {}: {e}", path.display());
+            Ok(None)
+        }
+    }
+}
+
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -1573,6 +1880,16 @@ fn main() -> eframe::Result {
     }
     env_logger::init();
     login_path();
+    // Two Relays on one database overwrite each other's boards and both read
+    // every inbox. Held until the process ends.
+    let _only_one = match lock_instance(&data_base()) {
+        Ok(lock) => lock,
+        Err(e) => {
+            log::error!("{e}");
+            notify::send("Relay did not start", &e);
+            std::process::exit(1);
+        }
+    };
     let store = match Store::open(&db_path()) {
         Ok(s) => s,
         Err(e) => {

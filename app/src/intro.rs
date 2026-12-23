@@ -115,7 +115,15 @@ pub fn installed_globally() -> bool {
 fn edit_settings(change: fn(&mut Value)) -> Result<(), String> {
     let path = settings_path().ok_or("no home folder")?;
     let mut s = read_settings()?;
+    if !s.is_object() {
+        return Err(format!(
+            "{} is not a JSON object; left untouched",
+            path.display()
+        ));
+    }
     change(&mut s);
+    // Dotfiles are often links: replace the file and not the link.
+    let path = path.canonicalize().unwrap_or(path);
     let backup = path.with_extension("json.relay-backup");
     if path.exists() && !backup.exists() {
         std::fs::copy(&path, &backup).map_err(|e| format!("backup failed: {e}"))?;
@@ -127,6 +135,10 @@ fn edit_settings(change: fn(&mut Value)) -> Result<(), String> {
     // Write beside it and rename, so Claude never reads a half-written file.
     let tmp = path.with_extension("json.relay-tmp");
     std::fs::write(&tmp, text + "\n").map_err(|e| e.to_string())?;
+    // The file can hold keys: keep it as private as it was.
+    if let Ok(m) = path.metadata() {
+        std::fs::set_permissions(&tmp, m.permissions()).map_err(|e| e.to_string())?;
+    }
     std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
 }
 

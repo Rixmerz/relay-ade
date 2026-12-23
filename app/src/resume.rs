@@ -81,21 +81,9 @@ impl Picker {
             prompts: 14,
         };
         let past = vec![
-            p(
-                "u1",
-                "Evaluación pendiente de María Eugenia",
-                "revisa mi correo",
-            ),
-            p(
-                "u2",
-                "Revsa IoT Gabriel Riquelme",
-                "revsa IoT gabriel riquelme",
-            ),
-            p(
-                "u3",
-                "Entregas de evaluaciones INACAP Ñuñoa",
-                "las entregas",
-            ),
+            p("u1", "Pending review of the login form", "revisa mi correo"),
+            p("u2", "Fix the sensor readings", "fix the sensor readings"),
+            p("u3", "Weekly deliveries", "las entregas"),
         ];
         Self {
             route,
@@ -106,26 +94,91 @@ impl Picker {
     }
 }
 
+/// What to do when a folder has no earlier conversations to offer.
+#[derive(Clone, Copy)]
+pub(crate) enum IfNone {
+    Nothing,
+    NewSession,
+    /// The user asked for them: say so.
+    Say,
+}
+
+/// A folder whose conversations a thread is reading.
+pub(crate) struct Looking {
+    route: i64,
+    dir: PathBuf,
+    if_none: IfNone,
+    found: std::sync::mpsc::Receiver<Vec<Past>>,
+}
+
+/// Offers the conversations found since the last frame.
+pub(crate) fn take_found(app: &mut App, ctx: &egui::Context) {
+    use std::sync::mpsc::TryRecvError;
+    for l in std::mem::take(&mut app.ui_state.looking) {
+        let past = match l.found.try_recv() {
+            Err(TryRecvError::Empty) => {
+                app.ui_state.looking.push(l);
+                continue;
+            }
+            Ok(past) => past,
+            Err(TryRecvError::Disconnected) => Vec::new(),
+        };
+        if app.offer(l.route, &l.dir, past) {
+            continue;
+        }
+        match l.if_none {
+            IfNone::Nothing => {}
+            IfNone::NewSession => app.new_claude_session(ctx, l.route),
+            IfNone::Say => {
+                app.error = Some("No other Claude conversations saved for this folder.".into());
+            }
+        }
+    }
+}
+
 impl App {
-    /// The folder's earlier conversations that no session of it holds yet.
-    fn unheld_past(&self, route_id: i64, dir: &Path) -> Vec<Past> {
-        let held: Vec<String> = self
-            .store
+    /// The conversations sessions of this folder already hold.
+    fn held_ids(&self, route_id: i64) -> Vec<String> {
+        self.store
             .sessions(route_id)
             .unwrap_or_default()
             .into_iter()
             .filter_map(|s| s.claude_id)
-            .collect();
-        past_sessions(dir)
-            .into_iter()
-            .filter(|p| !held.contains(&p.uuid))
             .collect()
+    }
+
+    /// Reads the folder's earlier conversations on a thread, since they can
+    /// be hundreds of megabytes, and offers them when done (`take_found`).
+    pub(crate) fn look_for_past(
+        &mut self,
+        ctx: &egui::Context,
+        route: i64,
+        dir: &Path,
+        if_none: IfNone,
+    ) {
+        let (tx, found) = std::sync::mpsc::channel();
+        let (held, ctx, folder) = (self.held_ids(route), ctx.clone(), dir.to_path_buf());
+        std::thread::spawn(move || {
+            if tx.send(past_sessions(&folder, &held)).is_ok() {
+                ctx.request_repaint();
+            }
+        });
+        self.ui_state.looking.push(Looking {
+            route,
+            dir: dir.to_path_buf(),
+            if_none,
+            found,
+        });
     }
 
     /// Opens the picker when the folder has earlier conversations not in
     /// Relay yet. Returns whether it opened.
     pub(crate) fn offer_past(&mut self, route_id: i64, dir: &Path) -> bool {
-        let past = self.unheld_past(route_id, dir);
+        let past = past_sessions(dir, &self.held_ids(route_id));
+        self.offer(route_id, dir, past)
+    }
+
+    fn offer(&mut self, route_id: i64, dir: &Path, past: Vec<Past>) -> bool {
         if past.is_empty() {
             return false;
         }
@@ -247,7 +300,8 @@ fn project_dir(dir: &Path) -> Option<PathBuf> {
     Some(dirs::home_dir()?.join(".claude/projects").join(slug))
 }
 
-pub fn past_sessions(dir: &Path) -> Vec<Past> {
+/// The newest conversations of `dir`, without the `held` ones.
+pub fn past_sessions(dir: &Path, held: &[String]) -> Vec<Past> {
     let Some(root) = project_dir(dir) else {
         return Vec::new();
     };
@@ -264,6 +318,9 @@ pub fn past_sessions(dir: &Path) -> Vec<Past> {
         .into_iter()
         .filter_map(|(modified, path)| {
             let uuid = path.file_stem()?.to_string_lossy().into_owned();
+            if held.contains(&uuid) {
+                return None;
+            }
             let (prompt, title) = first_prompt(&path)?;
             Some(Past {
                 uuid,

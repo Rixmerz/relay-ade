@@ -190,6 +190,10 @@ are in good-practices-rules.
   selection and copy, find in scrollback. Links and `file:line` paths
   underline under the pointer; a click offers "Open in browser" or "Open" /
   "Show in file manager" / "Copy", Ctrl+click opens at once.
+  Programs that read the mouse get clicks and drags; hold Shift to select
+  text there. A middle click pastes the selected text, programs can copy to
+  the clipboard (also over ssh) but never read it, and input methods compose
+  at the cursor.
 - **Desktop notifications** when a leg finishes while Relay is in the
   background, and once when Claude waits on you. "Notify only when Claude
   needs you" (Projects ⋯) silences finished legs.
@@ -207,7 +211,9 @@ are in good-practices-rules.
 - **Undo a leg**: when a leg starts in a git folder, Relay notes HEAD and a
   snapshot of uncommitted work. "Undo this leg" in a finished card's ⋯ menu
   resets the folder there and queues the leg again; what the folder held is
-  stashed first (`git stash list`).
+  stashed first (`git stash list`), and commits made since stay on a
+  `relay/undone-…` branch. It refuses, changing nothing, on another branch or
+  when it would overwrite a file git ignores.
 - **Hand off**: a finished card's ⋯ → "Hand off to" queues its outcome and
   changed files in another session as a prompt.
 - **Same-file warning**: the legs panel warns when another session in the

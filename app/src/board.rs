@@ -48,8 +48,89 @@ pub struct BoardState {
     /// A prompt the hook just moved to the queue: (session, leg, when).
     /// The toast offers to send it now instead.
     pub stacked: Option<(i64, i64, Instant)>,
+    /// The session the leg ids here belong to: each session counts its own,
+    /// so a draft for leg 3 must not show up on another session's leg 3.
+    session: Option<i64>,
     /// Long queued legs shown whole instead of cut short.
     pub expanded: std::collections::HashSet<i64>,
+    /// How each card was last laid out, to keep its room while off screen.
+    laid_out: std::collections::HashMap<i64, LaidOut>,
+}
+
+/// The room a card took, good while nothing it shows changed.
+#[derive(Clone, Copy)]
+struct LaidOut {
+    content: u64,
+    width: f32,
+    /// Down to where the next card starts.
+    height: f32,
+    /// The card itself, from the top left corner of its room.
+    card: egui::Rect,
+}
+
+/// Cards this far outside the visible part are laid out anyway, so scrolling
+/// and Tab find the next ones ready.
+const NEAR: f32 = 400.0;
+
+/// Lays a card out with `add`, which returns its rectangle, or only leaves its
+/// room when it is well off screen: with hundreds of legs, laying out cards
+/// nobody sees took most of the frame. `content` is a hash of what it shows.
+fn in_view(
+    ui: &mut egui::Ui,
+    st: &mut BoardState,
+    id: i64,
+    content: u64,
+    add: impl FnOnce(&mut egui::Ui, &mut BoardState) -> egui::Rect,
+) -> egui::Rect {
+    let top = ui.cursor().min;
+    let width = ui.available_width();
+    let busy = st.dragging == Some(id) || st.editing.as_ref().is_some_and(|(e, _)| *e == id);
+    let known = st
+        .laid_out
+        .get(&id)
+        .filter(|l| !busy && l.content == content && l.width == width)
+        .copied();
+    if let Some(l) = known {
+        let near = ui.clip_rect().expand(NEAR);
+        if top.y > near.bottom() || top.y + l.height < near.top() {
+            // One widget either way, or the ids of the cards below would
+            // change as this one scrolls out, and close their open menus.
+            ui.allocate_space(egui::vec2(width, l.height - ui.spacing().item_spacing.y));
+            return l.card.translate(top.to_vec2());
+        }
+    }
+    let card = add(ui, st);
+    let laid_out = LaidOut {
+        content,
+        width,
+        height: ui.cursor().top() - top.y,
+        card: card.translate(-top.to_vec2()),
+    };
+    st.laid_out.insert(id, laid_out);
+    card
+}
+
+fn hash_of(content: impl std::hash::Hash) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut h = DefaultHasher::new();
+    content.hash(&mut h);
+    h.finish()
+}
+
+fn done_in_view(
+    ui: &mut egui::Ui,
+    st: &mut BoardState,
+    g: &Goal,
+    others: &[(i64, String)],
+    action: &mut Option<CardAction>,
+) {
+    let times = (g.started_at, g.finished_at, g.tokens);
+    let content = hash_of((&g.text, &g.summary, &g.reason, &g.files, times));
+    in_view(ui, st, g.id, content, |ui, _| {
+        let top = ui.cursor().min;
+        done_card(ui, g, others, action);
+        egui::Rect::from_min_max(top, ui.cursor().min)
+    });
 }
 
 /// A queued leg longer than this shows its start and a "Show all" toggle, so
@@ -149,6 +230,11 @@ pub(crate) fn run_action(app: &mut App, sid: i64, a: CardAction) {
         hand_off(app, sid, id, to);
         return;
     }
+    if matches!(a, CardAction::Halt) {
+        let actions = app.halt(sid);
+        app.apply(sid, actions);
+        return;
+    }
     let b = app.board(sid);
     let actions = match a {
         CardAction::Move(id, to) => {
@@ -159,6 +245,10 @@ pub(crate) fn run_action(app: &mut App, sid: i64, a: CardAction) {
             let index = b.goals().iter().position(|g| g.id == id);
             let goal = index.map(|i| b.goals()[i].clone());
             b.delete(id);
+            // The running leg stays: there is nothing to undo.
+            if b.goals().iter().any(|g| g.id == id) {
+                return;
+            }
             let milestone = app.store.leg_milestone(sid, id).ok().flatten();
             let r = app.store.assign_leg(sid, id, None);
             app.report(r);
@@ -173,7 +263,6 @@ pub(crate) fn run_action(app: &mut App, sid: i64, a: CardAction) {
             }
             Vec::new()
         }
-        CardAction::Halt => b.halt(),
         CardAction::MoveTo(id, to) => {
             if let Some(goal) = b.take_goal(id) {
                 let ms = app.store.leg_milestone(sid, id).ok().flatten();
@@ -204,7 +293,7 @@ pub(crate) fn run_action(app: &mut App, sid: i64, a: CardAction) {
             b.set_as_prompt(id, plain);
             Vec::new()
         }
-        CardAction::Rewind(_) | CardAction::HandOff(..) => Vec::new(),
+        CardAction::Halt | CardAction::Rewind(_) | CardAction::HandOff(..) => Vec::new(),
     };
     app.apply(sid, actions);
 }
@@ -230,6 +319,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         theme::empty_state(ui, "Open a session to see its legs");
         return;
     };
+    if app.board_state.session != Some(sid) {
+        let st = &mut app.board_state;
+        st.session = Some(sid);
+        st.editing = None;
+        st.dragging = None;
+        st.expanded.clear();
+        st.laid_out.clear();
+    }
     let live = app.is_live(sid);
     let waiting = app.needs_you.contains_key(&sid);
     let passing: Vec<i64> = {
@@ -335,7 +432,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         .get(&g.id)
                         .and_then(|m| ms_list.iter().find(|(id, _)| id == m)),
                 };
-                rects.push(queued_card(ui, &mut app.board_state, g, ctx, &mut action));
+                let st = &mut app.board_state;
+                let content = hash_of((
+                    (&g.text, g.sends_as_prompt(), g.stacked, ctx.milestone),
+                    (i == 0, ctx.after_running, live, waiting, ctx.passing),
+                    st.expanded.contains(&g.id),
+                ));
+                rects.push(in_view(ui, st, g.id, content, |ui, st| {
+                    queued_card(ui, st, g, ctx, &mut action)
+                }));
             }
             drop_target(ui, &mut app.board_state, &queued, &rects, &mut action);
             if !done.is_empty() {
@@ -346,7 +451,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 // older ones fold under "N earlier".
                 let (recent, older) = done.split_at(done.len().min(DONE_SHOWN));
                 for g in recent {
-                    done_card(ui, g, &others, &mut action);
+                    done_in_view(ui, &mut app.board_state, g, &others, &mut action);
                 }
                 if !older.is_empty() {
                     egui::CollapsingHeader::new(
@@ -357,7 +462,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     .id_salt(("older-done", sid))
                     .show(ui, |ui| {
                         for g in older {
-                            done_card(ui, g, &others, &mut action);
+                            done_in_view(ui, &mut app.board_state, g, &others, &mut action);
                         }
                     });
                 }
@@ -755,7 +860,7 @@ fn running_card(ui: &mut egui::Ui, g: &Goal, info: &RunInfo, action: &mut Option
     card(ui, leg, egui::Sense::hover(), |ui| {
         ui.horizontal(|ui| {
             if info.busy {
-                ui.spinner();
+                theme::spinner(ui);
             }
             let since = g.started_at.map(|t| elapsed(now_secs() - t));
             let mut state = match (info.busy, since) {
@@ -1101,7 +1206,8 @@ fn edit_text(
     }
     let (enter, esc) = ui.input(|i| {
         (
-            i.key_pressed(egui::Key::Enter),
+            // Shift+Enter is a new line.
+            i.key_pressed(egui::Key::Enter) && !i.modifiers.shift,
             i.key_pressed(egui::Key::Escape),
         )
     });
@@ -1313,10 +1419,18 @@ fn hand_off(app: &mut App, from: i64, id: i64, to: i64) {
         " Take it into account in your next work; no reply needed beyond a short acknowledgment.",
     );
     let b = app.board(to);
-    let actions = b.add_goal(&text);
-    if let Some(new) = b.goals().last().map(|g| g.id) {
+    let before = b.goals().len();
+    // Added with auto-pass off, or it could start as a `/goal` right here.
+    let autorun = std::mem::replace(&mut b.autorun, false);
+    b.add_goal(&text);
+    // Nothing is added when the same text already waits; the last leg is
+    // then some other one.
+    if b.goals().len() > before
+        && let Some(new) = b.goals().last().map(|g| g.id)
+    {
         b.set_as_prompt(new, true);
     }
+    let actions = b.set_autorun(autorun);
     app.apply(to, actions);
 }
 

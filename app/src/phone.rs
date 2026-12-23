@@ -5,7 +5,7 @@
 //! an open port. It talks to Relay through `relay ctl`'s socket, the same
 //! path every other driver uses.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 
@@ -23,6 +23,9 @@ pub const ENABLED: &str = "phone_page";
 pub const TOKEN: &str = "phone_token";
 pub const PORT: u16 = 8765;
 const PORT_TRIES: u16 = 10;
+const CLIENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Bytes read of a request; only its first line matters.
+const REQUEST_MAX: u64 = 8 * 1024;
 
 /// Starts the page's listener thread. Returns the address, or why not.
 pub fn serve(token: String) -> Result<String, String> {
@@ -76,8 +79,11 @@ fn same(a: &str, b: &str) -> bool {
 
 fn answer(stream: TcpStream, token: &str) -> std::io::Result<()> {
     let mut out = stream.try_clone()?;
+    // A client that connects and says nothing, or never stops, ends here.
+    stream.set_read_timeout(Some(CLIENT_TIMEOUT))?;
+    stream.set_write_timeout(Some(CLIENT_TIMEOUT))?;
     let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line)?;
+    BufReader::new(stream.take(REQUEST_MAX)).read_line(&mut line)?;
     let mut parts = line.split_whitespace();
     let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or("/"));
     let (path, pairs) = parse_target(target);
@@ -90,7 +96,14 @@ fn answer(stream: TcpStream, token: &str) -> std::io::Result<()> {
             let sid = param(&pairs, "session").and_then(|s| s.parse::<i64>().ok());
             let id = param(&pairs, "id").and_then(|s| s.parse::<i64>().ok());
             if let (Some(sid), Some(id)) = (sid, id) {
-                ctl(&json!({"cmd": "card", "action": "pass", "session": sid, "id": id}));
+                let r = ctl(&json!({"cmd": "card", "action": "pass", "session": sid, "id": id}));
+                if let Some(e) = r["error"].as_str() {
+                    let body = format!(
+                        "<!DOCTYPE html><meta name=viewport content=\"width=device-width,initial-scale=1\"><p>Not sent: {}</p><p><a href=\"/?t={token}\">Back</a></p>",
+                        esc(e)
+                    );
+                    return respond(&mut out, "409 Conflict", "text/html; charset=utf-8", &body);
+                }
             }
             let loc = format!("/?t={token}");
             write!(
