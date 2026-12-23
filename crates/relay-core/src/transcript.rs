@@ -355,13 +355,16 @@ fn parse_user_string(s: &str, out: &mut Vec<TranscriptEvent>) {
 /// Text Claude Code or a plugin put in the conversation, inside a tag such as
 /// `<system-reminder>`. A prompt may well start with `<div>` or `<3`.
 fn is_harness_text(s: &str) -> bool {
+    if s.starts_with("[hk] ") {
+        return true;
+    }
     let Some(rest) = s.strip_prefix('<') else {
         return false;
     };
     let name = rest
         .find(|c: char| !(c.is_ascii_lowercase() || c == '-'))
         .map_or(rest, |end| &rest[..end]);
-    name.contains('-') && rest[name.len()..].starts_with(['>', ' '])
+    (name.contains('-') || name == "wake") && rest[name.len()..].starts_with(['>', ' '])
 }
 
 fn between<'a>(s: &'a str, a: &str, b: &str) -> Option<&'a str> {

@@ -297,7 +297,7 @@ fn project_dir(dir: &Path) -> Option<PathBuf> {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
-    Some(dirs::home_dir()?.join(".claude/projects").join(slug))
+    Some(crate::session::claude_dir()?.join("projects").join(slug))
 }
 
 /// The newest conversations of `dir`, without the `held` ones.

@@ -164,6 +164,7 @@ fn handle(app: &mut App, verb: &str, c: &Value) -> Answer {
         "add" => {
             let sid = session_arg(app, c)?;
             let text = str_arg(c, "text")?;
+            not_a_command(text)?;
             let before = app.board(sid).goals().len();
             let actions = app.board(sid).add_goal(text);
             app.apply(sid, actions);
@@ -176,6 +177,7 @@ fn handle(app: &mut App, verb: &str, c: &Value) -> Answer {
         "stack" => {
             // Exactly what the hook does: a line in the session's inbox.
             let sid = session_arg(app, c)?;
+            not_a_command(str_arg(c, "text")?)?;
             let line = format!("{}\n", str_arg(c, "text")?.replace('\n', " "));
             let mut f = std::fs::OpenOptions::new()
                 .create(true)
@@ -296,7 +298,11 @@ fn card(app: &mut App, c: &Value) -> Answer {
             let to = c["to"].as_u64().ok_or("missing \"to\"")? as usize;
             CardAction::Move(need()?, to)
         }
-        "edit" => CardAction::Edit(need()?, str_arg(c, "text")?.to_string()),
+        "edit" => {
+            let text = str_arg(c, "text")?;
+            not_a_command(text)?;
+            CardAction::Edit(need()?, text.to_string())
+        }
         "prompt" => CardAction::AsPrompt(need()?, true),
         "goal" => CardAction::AsPrompt(need()?, false),
         "rewind" => CardAction::Rewind(need()?),
@@ -320,6 +326,35 @@ fn card(app: &mut App, c: &Value) -> Answer {
     Ok(json!({"ok": true}))
 }
 
+/// In a real Relay, `type` and `key` reach a prompt and nothing else: control
+/// characters are keys (one of them changes the permission mode), a leading
+/// `!` runs a shell command without Claude's permission check, and arrows
+/// recall one from the history.
+fn only_text(verb: &str, c: &Value) -> Result<(), String> {
+    if verb == "key" {
+        return match str_arg(c, "key")? {
+            "up" | "down" => Err("arrows are the user's outside a test instance".into()),
+            _ => Ok(()),
+        };
+    }
+    let text = str_arg(c, "text")?;
+    if text.chars().any(|ch| ch.is_control() && ch != '\n') {
+        return Err("text only: control characters are the user's keys".into());
+    }
+    if c["enter"] == false && text.contains('\n') {
+        return Err("a line end would press Enter; leave out enter=false".into());
+    }
+    not_a_command(text)
+}
+
+/// Text that Claude Code would run in a shell instead of reading.
+fn not_a_command(text: &str) -> Result<(), String> {
+    if text.trim_start().starts_with('!') && !is_test_instance() {
+        return Err("text starting with `!` is a shell command, which only the user runs".into());
+    }
+    Ok(())
+}
+
 fn terminal_input(app: &mut App, verb: &str, c: &Value) -> Answer {
     let sid = session_arg(app, c)?;
     // An agent must not answer the permission prompts meant for the user.
@@ -327,6 +362,9 @@ fn terminal_input(app: &mut App, verb: &str, c: &Value) -> Answer {
     let turns_down = matches!(c["key"].as_str(), Some("esc" | "ctrl-c"));
     if !turns_down && !is_test_instance() && app.is_live(sid) && app.dialog_open(sid) {
         return Err("Claude waits for the user's answer in this session".into());
+    }
+    if !is_test_instance() {
+        only_text(verb, c)?;
     }
     let live = app.live.get(&sid).ok_or(NOT_OPEN)?;
     let actions = if verb == "type" {
@@ -450,7 +488,8 @@ Commands (session defaults to the selected one):
                                         only the user can unblock the running leg:
                                         set it aside now; holds_queue stops the legs after it
   type session=N text=T [enter=false]   typed into the terminal like a person
-  key session=N key=esc|enter|ctrl-c|ctrl-u|up|down
+                                       (text only: no control characters, no `!`)
+  key session=N key=esc|enter|ctrl-c|ctrl-u (up|down in a test instance)
   screen session=N                      the terminal's visible text
   --json '{"cmd":"plan","goal":G,"milestones":[{"name":N,"gate":CMD,"legs":[...]}]}'
                                         propose a plan; the user approves it
@@ -540,4 +579,30 @@ pub fn client(args: &[String]) -> i32 {
     let answer: Value = serde_json::from_str(&line).unwrap_or(json!({"raw": line}));
     println!("{}", serde_json::to_string_pretty(&answer).unwrap_or(line));
     i32::from(answer.get("error").is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_real_relay_types_prompts_and_nothing_else() {
+        let typed = |v: Value| only_text("type", &v);
+        assert!(typed(json!({"text": "fix the footer"})).is_ok());
+        assert!(typed(json!({"text": "two\nlines"})).is_ok());
+        assert!(typed(json!({"text": "wait!", "enter": false})).is_ok());
+        for v in [
+            json!({"text": "\u{1b}[Z"}),
+            json!({"text": "\u{9b}Z"}),
+            json!({"text": "a\rb"}),
+            json!({"text": "a\nb", "enter": false}),
+            json!({"text": "!ls"}),
+            json!({"text": " !", "enter": false}),
+        ] {
+            assert!(typed(v.clone()).is_err(), "{v}");
+        }
+        let key = |k: &str| only_text("key", &json!({"key": k}));
+        assert!(key("esc").is_ok() && key("enter").is_ok());
+        assert!(key("up").is_err() && key("down").is_err());
+    }
 }
