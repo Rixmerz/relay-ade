@@ -152,6 +152,11 @@ pub(crate) fn run_action(app: &mut App, sid: i64, a: CardAction) {
         hand_off(app, sid, id, to);
         return;
     }
+    if matches!(a, CardAction::Halt) {
+        let actions = app.halt(sid);
+        app.apply(sid, actions);
+        return;
+    }
     let b = app.board(sid);
     let actions = match a {
         CardAction::Move(id, to) => {
@@ -180,7 +185,6 @@ pub(crate) fn run_action(app: &mut App, sid: i64, a: CardAction) {
             }
             Vec::new()
         }
-        CardAction::Halt => b.halt(),
         CardAction::MoveTo(id, to) => {
             if let Some(goal) = b.take_goal(id) {
                 let ms = app.store.leg_milestone(sid, id).ok().flatten();
@@ -211,7 +215,7 @@ pub(crate) fn run_action(app: &mut App, sid: i64, a: CardAction) {
             b.set_as_prompt(id, plain);
             Vec::new()
         }
-        CardAction::Rewind(_) | CardAction::HandOff(..) => Vec::new(),
+        CardAction::Halt | CardAction::Rewind(_) | CardAction::HandOff(..) => Vec::new(),
     };
     app.apply(sid, actions);
 }

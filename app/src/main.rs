@@ -795,11 +795,15 @@ impl App {
             }
         }
         let typing = actions.iter().any(|a| matches!(a, Action::Send(_)));
+        // What a dialog refused goes before anything newer.
+        self.collect_refused(session_id);
         let no_box = self
             .live
             .get(&session_id)
             .is_some_and(|l| session::input_box(&l.terminal.screen_text()).is_none());
-        if typing && (no_box || self.held.contains_key(&session_id)) {
+        if typing
+            && (no_box || self.held.contains_key(&session_id) || self.unsent_in_box(session_id))
+        {
             self.trace.push(
                 session_id,
                 format!("held until the input box shows {actions:?}"),
@@ -1068,7 +1072,7 @@ impl App {
             };
             let ran = (relay_core::engine::now_secs() - started).max(0) as u64;
             if ran >= limit * 60 {
-                let actions = self.board(id).halt();
+                let actions = self.halt(id);
                 self.apply(id, actions);
                 notify::send(
                     "Relay: leg stopped",
@@ -1500,23 +1504,18 @@ impl App {
 
     /// Sends held actions once their terminal shows Claude's input box again.
     fn release_held(&mut self) {
-        for (sid, l) in &self.live {
-            let refused = l.input.take_refused();
-            if refused.is_empty() {
-                continue;
-            }
-            self.trace
-                .push(*sid, format!("a dialog opened first; held {refused:?}"));
-            // They were queued before whatever is held already.
-            let held = self.held.entry(*sid).or_default();
-            held.splice(0..0, refused);
+        for sid in self.live_ids() {
+            self.collect_refused(sid);
         }
         let ready: Vec<i64> = self
             .held
             .keys()
             .copied()
             .filter(|sid| match self.live.get(sid) {
-                Some(l) => session::input_box(&l.terminal.screen_text()).is_some(),
+                Some(l) => {
+                    session::input_box(&l.terminal.screen_text()).is_some()
+                        && !self.unsent_in_box(*sid)
+                }
                 None => true,
             })
             .collect();
@@ -1527,6 +1526,51 @@ impl App {
                 self.act(sid, actions, false);
             }
         }
+    }
+
+    /// Holds what a dialog kept from being typed, before anything held since.
+    fn collect_refused(&mut self, sid: i64) {
+        let refused = self
+            .live
+            .get(&sid)
+            .map(|l| l.input.take_refused())
+            .unwrap_or_default();
+        if refused.is_empty() {
+            return;
+        }
+        self.trace
+            .push(sid, format!("a dialog opened first; held {refused:?}"));
+        self.held.entry(sid).or_default().splice(0..0, refused);
+    }
+
+    /// Whether Relay's last prompt still sits in the input box, waiting for
+    /// its Enter. Typing something else would erase it.
+    fn unsent_in_box(&self, sid: i64) -> bool {
+        let (Some((text, _, _)), Some(l)) = (self.unsent.get(&sid), self.live.get(&sid)) else {
+            return false;
+        };
+        session::box_holds(&l.terminal.screen_text(), text)
+    }
+
+    /// Stops the running leg. Its prompt may not be typed yet, held by a
+    /// dialog or by the user's draft: then it must not be typed at all.
+    pub(crate) fn halt(&mut self, sid: i64) -> Vec<Action> {
+        let prompt = self.board(sid).doing_prompt();
+        let actions = self.board(sid).halt();
+        let Some(prompt) = prompt else { return actions };
+        self.collect_refused(sid);
+        if let Some(held) = self.held.get_mut(&sid) {
+            held.retain(|a| !matches!(a, Action::Send(t) if *t == prompt));
+            if held.is_empty() {
+                self.held.remove(&sid);
+            }
+        }
+        self.unsent
+            .retain(|id, (t, _, _)| *id != sid || *t != prompt);
+        if let Some(l) = self.live.get(&sid) {
+            l.input.cancel(&prompt);
+        }
+        actions
     }
 
     /// Presses Enter again on a prompt still sitting in Claude's input box.
@@ -1546,16 +1590,16 @@ impl App {
             let Some(l) = self.live.get(&sid) else {
                 continue;
             };
-            let Some(boxed) = session::input_box(&l.terminal.screen_text()) else {
+            let screen = l.terminal.screen_text();
+            if !session::box_holds(&screen, &text) {
                 // A dialog covers the box; the prompt may still be under it.
-                self.unsent
-                    .insert(sid, (text, std::time::Instant::now(), tries));
-                continue;
-            };
-            let head: String = text.chars().take(24).collect();
-            if boxed.is_empty() || !boxed.starts_with(head.trim()) {
+                if session::input_box(&screen).is_none() {
+                    self.unsent
+                        .insert(sid, (text, std::time::Instant::now(), tries));
+                }
                 continue;
             }
+            let head: String = text.chars().take(24).collect();
             if tries >= UNSENT_RETRIES {
                 self.trace
                     .push(sid, format!("unsent after {tries} retries: {head}"));
@@ -1563,7 +1607,7 @@ impl App {
             }
             self.trace
                 .push(sid, format!("Enter again for unsent prompt: {head}"));
-            l.input.enter();
+            l.input.enter(&text);
             self.unsent
                 .insert(sid, (text, std::time::Instant::now(), tries + 1));
         }
