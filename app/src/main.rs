@@ -666,6 +666,8 @@ impl App {
     pub(crate) fn open_session(&mut self, ctx: &egui::Context, session_id: i64) {
         self.selected = Some(session_id);
         self.focus_terminal = true;
+        // Picked while chatting: the session is what the user wants to see.
+        self.chat.open = false;
         let r = self
             .store
             .set_setting(LAST_SESSION, &session_id.to_string());

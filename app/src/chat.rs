@@ -517,15 +517,18 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn header(app: &mut App, ui: &mut egui::Ui) {
+    // The view buttons in the top bar lead back too, so this one gives way.
+    let wide = ui.available_width() > 460.0;
     ui.horizontal(|ui| {
         ui.label(RichText::new("Chat").font(theme::title(15.0)).color(TEXT()));
         picker(app, ui, MODEL, &MODELS, "Model");
         picker(app, ui, EFFORT, &EFFORTS, "Effort");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .button("Back to terminal")
-                .on_hover_text("Ctrl+Shift+J")
-                .clicked()
+            if wide
+                && ui
+                    .button("Back to terminal")
+                    .on_hover_text("Ctrl+Shift+J")
+                    .clicked()
             {
                 app.chat.open = false;
             }
@@ -622,6 +625,8 @@ fn input(app: &mut App, ui: &mut egui::Ui) -> Option<String> {
     let mut send = false;
     ui.horizontal(|ui| {
         let w = (ui.available_width() - BUTTON_W).clamp(120.0, TEXT_W);
+        // The field has the terminal's color here: only an edge shows it.
+        ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1.0, theme::LINE_FIELD());
         let field = ui.add(
             egui::TextEdit::multiline(&mut app.chat.draft)
                 .hint_text("Ask about your sessions · Enter sends, Shift+Enter adds a line")
