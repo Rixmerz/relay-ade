@@ -48,6 +48,9 @@ pub struct BoardState {
     /// A prompt the hook just moved to the queue: (session, leg, when).
     /// The toast offers to send it now instead.
     pub stacked: Option<(i64, i64, Instant)>,
+    /// The session the leg ids here belong to: each session counts its own,
+    /// so a draft for leg 3 must not show up on another session's leg 3.
+    session: Option<i64>,
     /// Long queued legs shown whole instead of cut short.
     pub expanded: std::collections::HashSet<i64>,
 }
@@ -234,6 +237,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         theme::empty_state(ui, "Open a session to see its legs");
         return;
     };
+    if app.board_state.session != Some(sid) {
+        let st = &mut app.board_state;
+        st.session = Some(sid);
+        st.editing = None;
+        st.dragging = None;
+        st.expanded.clear();
+    }
     let live = app.is_live(sid);
     let waiting = app.needs_you.contains_key(&sid);
     let passing: Vec<i64> = {
@@ -759,7 +769,7 @@ fn running_card(ui: &mut egui::Ui, g: &Goal, info: &RunInfo, action: &mut Option
     card(ui, leg, egui::Sense::hover(), |ui| {
         ui.horizontal(|ui| {
             if info.busy {
-                ui.spinner();
+                theme::spinner(ui);
             }
             let since = g.started_at.map(|t| elapsed(now_secs() - t));
             let mut state = match (info.busy, since) {
@@ -1105,7 +1115,8 @@ fn edit_text(
     }
     let (enter, esc) = ui.input(|i| {
         (
-            i.key_pressed(egui::Key::Enter),
+            // Shift+Enter is a new line.
+            i.key_pressed(egui::Key::Enter) && !i.modifiers.shift,
             i.key_pressed(egui::Key::Escape),
         )
     });
@@ -1317,10 +1328,18 @@ fn hand_off(app: &mut App, from: i64, id: i64, to: i64) {
         " Take it into account in your next work; no reply needed beyond a short acknowledgment.",
     );
     let b = app.board(to);
-    let actions = b.add_goal(&text);
-    if let Some(new) = b.goals().last().map(|g| g.id) {
+    let before = b.goals().len();
+    // Added with auto-pass off, or it could start as a `/goal` right here.
+    let autorun = std::mem::replace(&mut b.autorun, false);
+    b.add_goal(&text);
+    // Nothing is added when the same text already waits; the last leg is
+    // then some other one.
+    if b.goals().len() > before
+        && let Some(new) = b.goals().last().map(|g| g.id)
+    {
         b.set_as_prompt(new, true);
     }
+    let actions = b.set_autorun(autorun);
     app.apply(to, actions);
 }
 

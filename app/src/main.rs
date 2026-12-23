@@ -173,7 +173,8 @@ pub struct App {
     /// Sessions where Claude waits for the user, with what it asked.
     needs_you: HashMap<i64, String>,
     /// Sessions held by a usage limit, and when to pick the work up again.
-    limit_until: HashMap<i64, std::time::Instant>,
+    /// Wall clock, since `Instant` stands still while the machine sleeps.
+    limit_until: HashMap<i64, std::time::SystemTime>,
     pub(crate) palette: palette::PaletteState,
     /// The center shows every session at a glance instead of a terminal.
     pub(crate) overview: bool,
@@ -500,7 +501,9 @@ impl App {
     /// Local clock time a held session resumes at, as "15:05".
     pub(crate) fn resume_time(&self, session_id: i64) -> Option<String> {
         let at = self.limit_until.get(&session_id)?;
-        let left = at.saturating_duration_since(std::time::Instant::now());
+        let left = at
+            .duration_since(std::time::SystemTime::now())
+            .unwrap_or_default();
         let when = jiff::ZonedDateTime::now()
             .checked_add(jiff::SignedDuration::try_from(left).ok()?)
             .ok()?;
@@ -1018,7 +1021,7 @@ impl App {
                 .and_then(|r| minutes_to(r, now))
                 .unwrap_or(LIMIT_RETRY_MIN);
             let at =
-                std::time::Instant::now() + std::time::Duration::from_secs(u64::from(wait) * 60);
+                std::time::SystemTime::now() + std::time::Duration::from_secs(u64::from(wait) * 60);
             self.limit_until.insert(session_id, at);
             let when = self.resume_time(session_id).unwrap_or_default();
             notify::send(
@@ -1038,7 +1041,7 @@ impl App {
     /// Resumes sessions whose usage limit has reset, and stops legs that ran
     /// past their session's time limit.
     fn timers(&mut self, ctx: &egui::Context) {
-        let now = std::time::Instant::now();
+        let now = std::time::SystemTime::now();
         let due: Vec<i64> = self
             .limit_until
             .iter()
@@ -1079,7 +1082,7 @@ impl App {
         let limit_wait = self
             .limit_until
             .values()
-            .map(|at| at.saturating_duration_since(now).as_secs())
+            .map(|at| at.duration_since(now).unwrap_or_default().as_secs())
             .min();
         if let Some(secs) = next_check.into_iter().chain(limit_wait).min() {
             ctx.request_repaint_after(std::time::Duration::from_secs(secs.clamp(1, 60)));
@@ -1469,8 +1472,16 @@ impl App {
     /// another workspace gets no frames, and without this the queue, the
     /// notifications and `relay ctl` all stopped until someone looked.
     fn tick(&mut self) {
-        if self.last_frame.elapsed() > UNSEEN_AFTER {
+        let still = self.last_frame.elapsed();
+        if still > UNSEEN_AFTER {
             self.window_focused = false;
+        } else if still > UNSEEN_AFTER / 2
+            && self.window_focused
+            && let Some(ctx) = &self.egui_ctx
+        {
+            // Nothing to draw looks the same as hidden: ask for a frame, which
+            // only a window on screen gets.
+            ctx.request_repaint();
         }
         control::drain(self);
         self.drain_events();
@@ -1647,6 +1658,8 @@ impl eframe::App for App {
         self.shortcuts(ui);
         control::drain(self);
         self.drain_events();
+        sidebar::take_picked(self, ui.ctx());
+        resume::take_found(self, ui.ctx());
         self.timers(ui.ctx());
         self.drop_files(ui);
         let bar = egui::Frame::new()

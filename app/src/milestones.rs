@@ -810,18 +810,21 @@ fn gate_row(
 ) {
     ui.horizontal(|ui| {
         ui.label(RichText::new("Gate").small().color(TEXT_2()));
-        let draft = st
-            .gates
-            .entry(m.id)
-            .or_insert_with(|| m.gate.clone().unwrap_or_default());
+        let saved = m.gate.as_deref().unwrap_or("");
+        // The draft lives only while it is typed: kept longer, it would hide
+        // and then overwrite a gate set elsewhere.
+        let draft = st.gates.entry(m.id).or_insert_with(|| saved.to_string());
         let field = ui.add(
             egui::TextEdit::singleline(draft)
                 .hint_text(check)
                 .font(egui::TextStyle::Monospace)
                 .desired_width(260.0),
         );
-        if field.lost_focus() && draft.trim() != m.gate.as_deref().unwrap_or("").trim() {
+        if field.lost_focus() && draft.trim() != saved.trim() {
             *act = Some(Act::SetGate(m.id, draft.clone()));
+        }
+        if !field.has_focus() {
+            st.gates.remove(&m.id);
         }
     })
     .response
