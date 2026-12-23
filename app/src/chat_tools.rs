@@ -165,7 +165,7 @@ fn sessions(socket: &Path) -> Result<String, String> {
 
 /// "Wed 2026-01-07 15:04", in the user's time zone.
 fn local(t: jiff::Timestamp) -> String {
-    t.to_zoned(jiff::tz::TimeZone::system())
+    t.to_zoned_datetime(jiff::tz::TimeZone::system())
         .strftime("%a %Y-%m-%d %H:%M")
         .to_string()
 }
