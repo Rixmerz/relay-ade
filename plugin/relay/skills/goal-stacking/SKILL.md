@@ -86,7 +86,10 @@ shows them to the user as a draft; nothing queues until they approve.
   tests, a local deploy, as they apply to this project.
 - Each milestone has legs written as checkable outcomes and, when the
   project has one, the command that checks it (`cargo test`, `npm test`).
-  Leave `gate` out to use the project's usual check or `hk verify`.
+  When the project has a linter, put it in the gate too
+  (`cargo clippy --all-targets -- -D warnings && cargo test`): the usual check
+  runs tests only. Leave `gate` out to use it, or `hk verify`. A project
+  without tests cannot pass that check: give such a milestone its own gate.
 
 ```sh
 "$RELAY_BIN" ctl --json '{"cmd":"plan","goal":"Migrate the API to Axum","milestones":[
