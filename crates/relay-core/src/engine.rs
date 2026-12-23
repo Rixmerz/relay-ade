@@ -604,6 +604,15 @@ impl Engine {
         }
     }
 
+    /// What was typed for the running leg.
+    pub fn doing_prompt(&self) -> Option<String> {
+        let text = &self.doing()?.text;
+        Some(match self.plain {
+            Some(_) => text.clone(),
+            None => format!("/goal {text}{GOAL_PROOF}"),
+        })
+    }
+
     /// Stops the running leg: interrupts the turn, clears its `/goal`, puts it
     /// back at the head of the queue and turns auto-pass off.
     pub fn halt(&mut self) -> Vec<Action> {
@@ -781,6 +790,18 @@ impl Engine {
         use TranscriptEvent as E;
         match ev {
             E::UserPrompt(p) => self.on_prompt(&p),
+            E::PastedCommand(p) => {
+                self.busy = true;
+                // Claude works on the leg, but no evaluator will say it is
+                // met: it is done when this turn ends, like any prompt.
+                let goal = p.strip_prefix("/goal ").map(as_typed);
+                if let Some(text) = goal
+                    && self.doing().is_some_and(|g| words(&g.text) == text)
+                {
+                    self.plain = Some(PlainLeg { text, seen: true });
+                    self.unconfirmed = None;
+                }
+            }
             // In Claude's own queue the prompt is delivered: keeping the card
             // until Claude reads it made it look unsent for a whole long step.
             E::PromptQueued(p) => {
@@ -917,6 +938,11 @@ impl Engine {
         self.activity = None;
         self.turn_tools = 0;
         self.busy = false;
+        // A turn end inside a compaction is not its end; the command's
+        // output (or the user's Esc) is.
+        if !matches!(end, E::TurnEnd) {
+            self.compacting = false;
+        }
         if self.rate_limited.is_some() {
             return Vec::new();
         }
@@ -930,11 +956,6 @@ impl Engine {
                 g.finished_at = Some(now_secs());
             }
             return self.pump();
-        }
-        // A turn end inside a compaction is not its end; the command's
-        // output (or the user's Esc) is.
-        if !turn_end {
-            self.compacting = false;
         }
         // Claude Code submits a prompt queued at the end of a turn as
         // the next one, so a passed leg gets one more turn end to show
@@ -1182,6 +1203,11 @@ impl Engine {
     /// auto-pass goes on with the next leg instead of waiting for the user.
     fn goal_cleared(&mut self) {
         if std::mem::take(&mut self.clearing_own) {
+            // The goal of a leg just stopped can land after Relay decided to
+            // clear it. It is gone now, so its card must not stay running.
+            if self.plain.is_none() {
+                self.requeue_doing();
+            }
             return;
         }
         if self.doing_index().is_none() {
@@ -2001,7 +2027,7 @@ mod tests {
     fn a_goal_claude_refuses_is_set_aside_and_the_queue_goes_on() {
         let mut e = running(&["a", "b"]);
         e.on_event(E::UserPrompt(sent("a")));
-        // "Goal condition is limited to 4000 characters", with no goal set.
+        // The command ends and no goal was set.
         assert_eq!(e.on_event(E::CommandDone), vec![Action::Send(sent("b"))]);
         let a = e.goals().iter().find(|g| g.text == "a").unwrap();
         assert!(a.is_stalled() && a.reason.as_deref() == Some(REFUSED));
@@ -2104,5 +2130,42 @@ mod tests {
         });
         assert_eq!(e.goals()[0].files, [path]);
         assert!(e.activity().unwrap().1.unwrap().chars().count() <= ACTIVITY_MAX + 1);
+    }
+
+    #[test]
+    fn a_goal_that_lands_after_stop_does_not_stay_running() {
+        let mut e = running(&["a"]);
+        assert_eq!(e.halt().last(), Some(&Action::Send(GOAL_CLEAR.into())));
+        e.on_event(E::UserPrompt(sent("a")));
+        assert!(e.doing().is_some());
+        e.on_event(E::UserPrompt(GOAL_CLEAR.into()));
+        e.on_event(E::GoalCleared);
+        e.on_event(E::CommandDone);
+        assert!(e.doing().is_none());
+        assert_eq!(e.set_autorun(true), vec![Action::Send(sent("a"))]);
+    }
+
+    #[test]
+    fn a_goal_claude_read_as_a_paste_ends_with_its_turn() {
+        let mut e = running(&["a", "b"]);
+        assert_eq!(e.doing_prompt(), Some(sent("a")));
+        e.on_event(E::PastedCommand(sent("a")));
+        assert_eq!(e.on_event(E::TurnEnd), vec![Action::Send(sent("b"))]);
+        assert_eq!(e.goals()[0].status, GoalStatus::Done);
+    }
+
+    #[test]
+    fn a_usage_limit_during_a_compaction_does_not_hold_the_queue() {
+        let mut e = Engine {
+            compact_above: Some(1),
+            context_tokens: 2,
+            ..Engine::default()
+        };
+        e.add_goal("a");
+        e.set_autorun(true);
+        assert!(e.is_compacting());
+        e.on_event(E::RateLimited("hit your limit".into()));
+        e.on_event(E::CommandDone);
+        assert_eq!(e.resume_after_limit(), vec![Action::Send(sent("a"))]);
     }
 }

@@ -29,6 +29,8 @@ pub struct Start {
     stash: Option<String>,
     /// The branch checked out; `None` when detached, or not recorded.
     branch: Option<String>,
+    /// No branch was checked out.
+    detached: bool,
     /// Untracked files and folders (ending in `/`) that were already there.
     untracked: Vec<String>,
     /// When the leg started: a leg sent again gets a new starting point.
@@ -39,6 +41,7 @@ impl Start {
     pub fn to_text(&self) -> String {
         json!({
             "head": self.head, "stash": self.stash, "branch": self.branch,
+            "detached": self.detached,
             "untracked": self.untracked, "started_at": self.started_at,
         })
         .to_string()
@@ -59,6 +62,7 @@ impl Start {
             head: text("head")?,
             stash: text("stash"),
             branch: text("branch"),
+            detached: v["detached"].as_bool().unwrap_or(false),
             untracked: v["untracked"]
                 .as_array()?
                 .iter()
@@ -116,10 +120,12 @@ pub fn snapshot(dir: &Path) -> Option<Start> {
         ],
     )
     .ok()?;
+    let branch = git(dir, &["symbolic-ref", "--short", "-q", "HEAD"]).ok();
     Some(Start {
         head,
         stash,
-        branch: git(dir, &["symbolic-ref", "--short", "-q", "HEAD"]).ok(),
+        detached: branch.is_none(),
+        branch,
         untracked: paths(&untracked),
         started_at: None,
     })
@@ -173,6 +179,11 @@ fn check(dir: &Path, start: &Start) -> Result<(), String> {
             now.as_deref().unwrap_or("no branch")
         ));
     }
+    if let Some(now) = now.filter(|_| start.detached) {
+        return Err(format!(
+            "the leg started with no branch checked out and the folder is on {now} now; nothing was changed"
+        ));
+    }
     if git(dir, &["merge-base", "--is-ancestor", &start.head, "HEAD"]).is_err() {
         return Err(
             "the branch no longer contains the commit this leg started from (it was rebased or switched); nothing was changed".into(),
@@ -181,11 +192,62 @@ fn check(dir: &Path, start: &Start) -> Result<(), String> {
     Ok(())
 }
 
+/// Refuses an undo that would write over ignored files: neither `git status`
+/// nor the stash sees them, so their content would be gone. A leg that stops
+/// tracking a file (`.env`) and ignores it leaves one behind.
+fn check_ignored(dir: &Path, start: &Start) -> Result<(), String> {
+    let mut then = std::collections::HashSet::new();
+    let trees = std::iter::once(&start.head).chain(&start.stash);
+    for tree in trees.clone() {
+        let files = git(dir, &["ls-tree", "-r", "-z", "--name-only", tree])?;
+        then.extend(paths(&files));
+    }
+    let folders: std::collections::HashSet<&Path> = then
+        .iter()
+        .flat_map(|f| Path::new(f).ancestors().skip(1))
+        .collect();
+    let same = |f: &str| {
+        let now = git(dir, &["hash-object", "--", f]).ok();
+        now.is_some()
+            && trees.clone().all(|t| {
+                git(dir, &["rev-parse", "-q", "--verify", &format!("{t}:{f}")]).ok() == now
+            })
+    };
+    let ignored = git(
+        dir,
+        &[
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+        ],
+    )?;
+    let lost = paths(&ignored).into_iter().find(|f| {
+        if then.contains(f) {
+            return !same(f);
+        }
+        let path = Path::new(f);
+        folders.contains(path)
+            || path
+                .ancestors()
+                .skip(1)
+                .any(|a| a.to_str().is_some_and(|a| then.contains(a)))
+    });
+    match lost {
+        Some(f) => Err(format!(
+            "undoing would overwrite {f}, which git ignores now and would not keep; move it elsewhere first. Nothing was changed"
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Puts the folder back where the leg started. Returns what was done.
 pub fn rewind(dir: &Path, start: &Start, leg: &str) -> Result<String, String> {
     check(dir, start)?;
     let top = git(dir, &["rev-parse", "--show-toplevel"])?;
     let dir = Path::new(&top);
+    check_ignored(dir, start)?;
     let before = git(dir, &["rev-parse", "HEAD"])?;
     let mut kept = Vec::new();
     if before != start.head {
@@ -229,12 +291,10 @@ pub fn rewind(dir: &Path, start: &Start, leg: &str) -> Result<String, String> {
     })
 }
 
-/// Writes back the files of `source` that were already untracked when the leg
-/// started: they are the user's, not the leg's.
+/// Writes back the files of `source` that were already untracked or ignored
+/// when the leg started: they are the user's, not the leg's. Called with the
+/// folder's `.gitignore` files back as they were then.
 fn restore_untracked(dir: &Path, source: &str, untracked: &[String]) -> Result<(), String> {
-    if untracked.is_empty() {
-        return Ok(());
-    }
     // A stash without untracked files has no third parent.
     let Ok(files) = git(dir, &["ls-tree", "-r", "-z", "--name-only", source]) else {
         return Ok(());
@@ -244,33 +304,47 @@ fn restore_untracked(dir: &Path, source: &str, untracked: &[String]) -> Result<(
             .iter()
             .any(|u| f == u || (u.ends_with('/') && f.starts_with(u.as_str())))
     };
-    let mine: Vec<String> = paths(&files).into_iter().filter(was_there).collect();
+    // Fails when none is ignored.
+    let ignored = git_with(dir, &["check-ignore", "-z", "--stdin"], &files).unwrap_or_default();
+    let ignored: std::collections::HashSet<String> = paths(&ignored).into_iter().collect();
+    let mine: Vec<String> = paths(&files)
+        .into_iter()
+        .filter(|f| ignored.contains(f) || was_there(f))
+        .collect();
     if mine.is_empty() {
         return Ok(());
     }
     let from = format!("--source={source}");
-    let mut child = command(
-        dir,
-        &[
-            "--literal-pathspecs",
-            "restore",
-            &from,
-            "--worktree",
-            "--pathspec-from-file=-",
-            "--pathspec-file-nul",
-        ],
-    )
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .spawn()
-    .map_err(|e| format!("git: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(mine.join("\0").as_bytes())
-            .map_err(|e| format!("git restore: {e}"))?;
+    let args = [
+        "--literal-pathspecs",
+        "restore",
+        &from,
+        "--worktree",
+        "--pathspec-from-file=-",
+        "--pathspec-file-nul",
+    ];
+    git_with(dir, &args, &mine.join("\0")).map(drop)
+}
+
+/// Runs git with `input` on its standard input.
+fn git_with(dir: &Path, args: &[&str], input: &str) -> Result<String, String> {
+    let mut child = command(dir, args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("git: {e}"))?;
+    // On its own thread: git answers while it still reads.
+    let writer = child.stdin.take().map(|mut stdin| {
+        let input = input.to_string();
+        std::thread::spawn(move || stdin.write_all(input.as_bytes()))
+    });
+    let out = finish(child.wait_with_output())?;
+    match writer.map(std::thread::JoinHandle::join) {
+        Some(Ok(Err(e))) => Err(format!("git: {e}")),
+        Some(Err(_)) => Err("git: could not send it the file names".into()),
+        _ => Ok(out),
     }
-    finish(child.wait_with_output()).map(drop)
 }
 
 fn short(s: &str) -> String {
@@ -336,6 +410,59 @@ mod tests {
 
     fn read(dir: &Path, file: &str) -> Option<String> {
         std::fs::read_to_string(dir.join(file)).ok()
+    }
+
+    #[test]
+    fn an_edited_file_the_leg_made_ignored_is_not_overwritten() {
+        let tmp = repo("ignored");
+        std::fs::write(tmp.join(".env"), "old").unwrap();
+        run(&tmp, &["add", "."]);
+        run(&tmp, &["commit", "-qm", "env"]);
+        let start = snapshot(&tmp).unwrap();
+        run(&tmp, &["rm", "-q", "--cached", ".env"]);
+        std::fs::write(tmp.join(".gitignore"), ".env\n").unwrap();
+        run(&tmp, &["add", ".gitignore"]);
+        run(&tmp, &["commit", "-qm", "leg"]);
+        std::fs::write(tmp.join(".env"), "edited since").unwrap();
+        let e = rewind(&tmp, &start, "x").unwrap_err();
+        assert!(
+            e.contains(".env") && e.contains("Nothing was changed"),
+            "{e}"
+        );
+        assert_eq!(read(&tmp, ".env").as_deref(), Some("edited since"));
+        // Untouched since the start, there is nothing to lose.
+        std::fs::write(tmp.join(".env"), "old").unwrap();
+        rewind(&tmp, &start, "x").unwrap();
+        assert_eq!(read(&tmp, ".env").as_deref(), Some("old"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_file_ignored_before_the_leg_stays_when_the_leg_stops_ignoring_it() {
+        let tmp = repo("unignored");
+        std::fs::write(tmp.join(".gitignore"), ".env\n").unwrap();
+        run(&tmp, &["add", "."]);
+        run(&tmp, &["commit", "-qm", "ignore"]);
+        std::fs::write(tmp.join(".env"), "mine").unwrap();
+        let start = snapshot(&tmp).unwrap();
+        std::fs::write(tmp.join(".gitignore"), "").unwrap();
+        rewind(&tmp, &start, "x").unwrap();
+        assert_eq!(read(&tmp, ".env").as_deref(), Some("mine"));
+        assert_eq!(read(&tmp, ".gitignore").as_deref(), Some(".env\n"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_leg_started_without_a_branch_never_moves_one() {
+        let tmp = repo("detached");
+        run(&tmp, &["checkout", "-q", "--detach"]);
+        let start = Start::parse(&snapshot(&tmp).unwrap().to_text()).unwrap();
+        run(&tmp, &["checkout", "-q", "main"]);
+        std::fs::write(tmp.join("a.txt"), "two").unwrap();
+        run(&tmp, &["commit", "-qam", "two"]);
+        assert!(rewind(&tmp, &start, "x").unwrap_err().contains("main"));
+        assert_eq!(read(&tmp, "a.txt").as_deref(), Some("two"));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -434,6 +561,7 @@ mod tests {
         let start = Start {
             head: "abc".into(),
             stash: Some("def".into()),
+            detached: false,
             branch: Some("main".into()),
             untracked: vec!["a b.txt".into(), "d/".into()],
             started_at: Some(7),

@@ -7,7 +7,7 @@ use relay_core::transcript::{TranscriptEvent, parse_line};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -202,11 +202,12 @@ pub fn spawn_tailer(
 /// One input job for a terminal: engine actions (with their waits) or raw
 /// bytes such as Ctrl+U.
 enum Job {
-    Actions(Vec<Action>),
+    /// With its place in the order the jobs were queued.
+    Actions(u64, Vec<Action>),
     /// Empty Claude's input box.
     Clear,
-    /// Enter for a prompt left in the input box, if the box is still there.
-    Enter,
+    /// Enter for this prompt, left in the input box, if it is still there.
+    Enter(String),
     Raw(Vec<u8>),
 }
 
@@ -218,6 +219,9 @@ pub struct InputQueue {
     /// Actions not carried out because a dialog had taken the input box's
     /// place: whoever queued them must hold them until it is back.
     refused: Arc<Mutex<Vec<Action>>>,
+    queued: AtomicU64,
+    /// A prompt that must not be typed any more, in jobs up to this one.
+    cancelled: Arc<Mutex<Option<(u64, String)>>>,
 }
 
 impl InputQueue {
@@ -226,27 +230,53 @@ impl InputQueue {
         let (jobs, rx) = std::sync::mpsc::channel::<Job>();
         let refused = Arc::new(Mutex::new(Vec::new()));
         let give_back = refused.clone();
+        let cancelled = Arc::new(Mutex::new(None::<(u64, String)>));
+        let stopped = cancelled.clone();
         // Ends when the queue (its session) is dropped.
         thread::spawn(move || {
             for job in rx {
                 match job {
-                    Job::Actions(actions) => {
+                    Job::Actions(n, actions) => {
                         let write = |b: &[u8]| writer.write(b);
-                        let left = run_now(&write, &screen, actions);
+                        let dropped = |text: &str| {
+                            stopped
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .as_ref()
+                                .is_some_and(|(upto, t)| n <= *upto && t == text)
+                        };
+                        let left = run_now(&write, &screen, &dropped, actions);
                         give_back
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
                             .extend(left);
                     }
-                    Job::Enter if input_box(&screen()).is_none() => {}
-                    Job::Enter => writer.write(b"\r"),
+                    Job::Enter(text) => {
+                        if box_holds(&screen(), &text) {
+                            writer.write(b"\r");
+                        }
+                    }
                     // The text Claude put back is the prompt just queued: clear at once.
                     Job::Clear => clear_box(&|b: &[u8]| writer.write(b), &screen, false),
                     Job::Raw(bytes) => writer.write(&bytes),
                 }
             }
         });
-        Self { jobs, refused }
+        Self {
+            jobs,
+            refused,
+            queued: AtomicU64::new(0),
+            cancelled,
+        }
+    }
+
+    /// Keeps `prompt` from being typed if a job already queued still would.
+    pub fn cancel(&self, prompt: &str) {
+        let upto = self.queued.load(Ordering::Relaxed);
+        *self
+            .cancelled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((upto, prompt.to_string()));
     }
 
     /// Takes the actions a dialog kept from being typed.
@@ -254,13 +284,14 @@ impl InputQueue {
         std::mem::take(&mut *self.refused.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
-    pub fn enter(&self) {
-        let _ = self.jobs.send(Job::Enter);
+    pub fn enter(&self, text: &str) {
+        let _ = self.jobs.send(Job::Enter(text.to_string()));
     }
 
     pub fn actions(&self, actions: Vec<Action>) {
         if !actions.is_empty() {
-            let _ = self.jobs.send(Job::Actions(actions));
+            let n = self.queued.fetch_add(1, Ordering::Relaxed) + 1;
+            let _ = self.jobs.send(Job::Actions(n, actions));
         }
     }
 
@@ -306,23 +337,51 @@ fn clear_box(write: &impl Fn(&[u8]), screen: &impl Fn() -> String, draft_wait: b
     }
 }
 
+/// Longest piece typed at once. Claude Code takes more than about 800
+/// characters arriving together for a paste, and a `/goal` in a paste is not a
+/// command: it runs as a plain prompt that no evaluator checks.
+const PIECE: usize = 400;
+/// Between pieces, for Claude to read each on its own.
+const PIECE_GAP: Duration = Duration::from_millis(60);
+
+fn type_line(write: &impl Fn(&[u8]), line: &str) {
+    if !line.starts_with('/') {
+        return write(line.as_bytes());
+    }
+    let mut rest = line;
+    while let Some((at, _)) = rest.char_indices().nth(PIECE) {
+        let (piece, more) = rest.split_at(at);
+        write(piece.as_bytes());
+        thread::sleep(PIECE_GAP);
+        rest = more;
+    }
+    write(rest.as_bytes());
+}
+
 /// Carries the actions out in order. A dialog can open at any moment, while a
 /// draft is waited for or right after the text is typed, and Enter would then
 /// pick its default answer, such as allowing a command: nothing is typed
-/// without the input box on screen. Returns the actions left undone.
+/// without the input box on screen. A prompt `dropped` names is skipped.
+/// Returns the actions left undone.
 fn run_now(
     write: &impl Fn(&[u8]),
     screen: &impl Fn() -> String,
+    dropped: &impl Fn(&str) -> bool,
     actions: Vec<Action>,
 ) -> Vec<Action> {
     let mut actions = actions.into_iter();
     while let Some(a) = actions.next() {
         match a {
+            Action::Send(text) if dropped(&text) => {}
             Action::Send(text) => {
                 // Leftover text in the input box would be glued to the prompt:
                 // "y e/goal ..." no longer starts with `/`, so the hook stacks it and
                 // the leg never runs. Claude Code keeps cleared text for Ctrl+Y.
                 clear_box(write, screen, true);
+                // That can take a while, and the user may have pressed Stop.
+                if dropped(&text) {
+                    continue;
+                }
                 if input_box(&screen()).is_none() {
                     return std::iter::once(Action::Send(text)).chain(actions).collect();
                 }
@@ -330,12 +389,13 @@ fn run_now(
                     // Bracketed paste keeps newlines from submitting early.
                     write(&paste_bytes(&text, true));
                 } else {
-                    write(plain_text(&text).as_bytes());
+                    type_line(write, &plain_text(&text));
                 }
                 thread::sleep(ENTER_DELAY);
                 // The text waits in the box; Relay presses Enter for it once
                 // the dialog is gone (see `resend_stuck`).
-                if input_box(&screen()).is_none() {
+                let now = screen();
+                if input_box(&now).is_none() && !box_holds(&now, &text) {
                     return actions.collect();
                 }
                 write(b"\r");
@@ -369,9 +429,38 @@ pub fn input_box(screen: &str) -> Option<String> {
     Some(text.join(" ").trim().to_string())
 }
 
+/// Characters of a prompt's end that tell it is the one in the box.
+const TAIL: usize = 40;
+
+/// Whether the input box holds `text`. Its start is enough, since a long
+/// prompt wraps. One taller than the screen hides the top of its box, and
+/// `input_box` sees none: then the text's end must sit right on the rule that
+/// closes the box, which no dialog has there.
+pub fn box_holds(screen: &str, text: &str) -> bool {
+    if let Some(boxed) = input_box(screen) {
+        let head: String = text.chars().take(24).collect();
+        return !boxed.is_empty() && boxed.starts_with(head.trim());
+    }
+    let lines: Vec<&str> = screen.lines().collect();
+    let Some(rule) = lines
+        .iter()
+        .rposition(|l| l.starts_with("\u{2500}\u{2500}\u{2500}"))
+    else {
+        return false;
+    };
+    // Where a line wraps, its spaces are lost: compare without any.
+    let solid = |t: &str| {
+        t.chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<Vec<char>>()
+    };
+    let (shown, text) = (solid(&lines[..rule].concat()), solid(text));
+    text.len() > TAIL && shown.ends_with(&text[text.len() - TAIL..])
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{input_box, read_new_lines, run_now, runtime_dir};
+    use super::{box_holds, input_box, read_new_lines, run_now, runtime_dir};
     use relay_core::engine::{Action, Key};
     use std::cell::RefCell;
 
@@ -389,6 +478,7 @@ mod tests {
         let left = run_now(
             &|b: &[u8]| out.borrow_mut().extend_from_slice(b),
             &screen,
+            &|_| false,
             actions,
         );
         (String::from_utf8(out.into_inner()).unwrap(), left)
@@ -402,8 +492,10 @@ mod tests {
         assert_eq!(typed(send(), 0), (String::new(), send()));
         // Opened at every later moment: no Enter.
         for reads in 1..4 {
-            let (out, _) = typed(send(), reads);
+            let (out, left) = typed(send(), reads);
             assert!(!out.contains('\r'), "after {reads} reads: {out:?}");
+            // Either it is in the box, for `resend_stuck`, or it comes back.
+            assert_eq!(out.is_empty(), left == send(), "after {reads} reads");
         }
         // Stopping a leg still reaches the dialog.
         let halt = vec![Action::Key(Key::Esc), Action::Send("/goal clear".into())];
@@ -411,6 +503,65 @@ mod tests {
             typed(halt, 0),
             ("\u{1b}".into(), vec![Action::Send("/goal clear".into())])
         );
+    }
+
+    #[test]
+    fn a_stopped_prompt_is_not_typed_but_its_clear_is() {
+        let out = RefCell::new(Vec::new());
+        let write = |b: &[u8]| out.borrow_mut().extend_from_slice(b);
+        let actions = ["/goal x", "/goal clear"].map(|t| Action::Send(t.into()));
+        run_now(&write, &|| BOX.into(), &|t| t == "/goal x", actions.into());
+        assert_eq!(out.into_inner(), b"/goal clear\r");
+    }
+
+    #[test]
+    fn a_prompt_taller_than_the_screen_still_gets_its_enter() {
+        let text = format!(
+            "/goal {}and the very end of a long text (with proof.)",
+            "word ".repeat(300)
+        );
+        let rule = "\u{2500}".repeat(20);
+        let tall = format!(
+            "  word word word\n  word and the very end of\n  a long text (with\n  proof.)\n{rule}\n  manual mode on"
+        );
+        assert!(input_box(&tall).is_none() && box_holds(&tall, &text));
+        assert!(!box_holds(
+            &tall,
+            "/goal something else that is long enough to compare"
+        ));
+        // A dialog that quotes the prompt has its answers below it.
+        let dialog = tall.replace(&rule, &format!("  \u{276f} 1. Yes\n{rule}"));
+        assert!(!box_holds(&dialog, &text) && !box_holds(DIALOG, &text));
+        assert!(!box_holds(&tall, "proof.)"), "too short to be sure");
+        let out = RefCell::new(Vec::new());
+        let screen = || {
+            if out.borrow().is_empty() {
+                BOX.to_string()
+            } else {
+                tall.clone()
+            }
+        };
+        let write = |b: &[u8]| out.borrow_mut().extend_from_slice(b);
+        let left = run_now(&write, &screen, &|_| false, vec![Action::Send(text)]);
+        assert!(left.is_empty() && out.borrow().ends_with(b"proof.)\r"));
+    }
+
+    #[test]
+    fn a_long_goal_is_typed_in_pieces() {
+        let sizes = RefCell::new(Vec::new());
+        let text = format!("/goal {}", "ñ".repeat(1000));
+        let all = RefCell::new(Vec::new());
+        super::type_line(
+            &|b: &[u8]| {
+                sizes
+                    .borrow_mut()
+                    .push(String::from_utf8_lossy(b).chars().count());
+                all.borrow_mut().extend_from_slice(b);
+            },
+            &text,
+        );
+        assert_eq!(all.into_inner(), text.as_bytes());
+        assert_eq!(sizes.into_inner(), [400, 400, 206]);
     }
 
     #[test]
