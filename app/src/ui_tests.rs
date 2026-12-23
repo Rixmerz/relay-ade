@@ -116,9 +116,12 @@ fn a_line_written_by_the_hook_becomes_a_card() {
     let stop = Arc::new(AtomicBool::new(false));
     // Same reader relay starts per session; the uuid has no transcript.
     session::spawn_tailer(
-        sid,
-        "no-such-uuid".into(),
-        inbox.clone(),
+        session::Tail {
+            session_id: sid,
+            uuid: "no-such-uuid".into(),
+            inbox: inbox.clone(),
+            pid: 0,
+        },
         tx,
         h.ctx.clone(),
         stop.clone(),
@@ -1260,6 +1263,23 @@ fn finishing_a_milestone_runs_its_gate_without_holding_the_queue() {
     app.start_gate(m, sid);
     let ms = wait_gate(&mut app, m);
     assert_eq!((ms.state, ms.fixes), (MsState::Passed, 0));
+}
+
+#[test]
+fn a_leg_finished_during_a_check_gets_checked_too() {
+    use relay_store::MsState;
+    let (mut app, sid) = app_with_goals(&[]);
+    let m = app.store.add_milestone(1, "Core").unwrap();
+    let count = std::env::temp_dir().join(format!("relay-recheck-{}", std::process::id()));
+    let _ = std::fs::remove_file(&count);
+    let gate = format!("echo x >> {}", count.display());
+    app.store.set_milestone_gate(m, Some(&gate)).unwrap();
+    app.start_gate(m, sid);
+    app.start_gate(m, sid);
+    let ms = wait_gate(&mut app, m);
+    assert_eq!(ms.state, MsState::Passed);
+    assert_eq!(std::fs::read_to_string(&count).unwrap(), "x\nx\n");
+    let _ = std::fs::remove_file(&count);
 }
 
 #[test]
@@ -2489,4 +2509,15 @@ fn a_leg_restarted_later_is_undone_to_its_last_start() {
     // This leg started at another time: the record is not its own.
     app.rewind_leg(sid, id);
     assert!(app.error.unwrap().contains("No starting point"));
+}
+
+#[test]
+fn only_one_relay_uses_a_data_folder() {
+    let dir = std::env::temp_dir().join(format!("relay-lock-{}", std::process::id()));
+    let first = crate::lock_instance(&dir).unwrap();
+    assert!(first.is_some());
+    assert!(crate::lock_instance(&dir).unwrap_err().contains("already"));
+    drop(first);
+    assert!(crate::lock_instance(&dir).is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
 }

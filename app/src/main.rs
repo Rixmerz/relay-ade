@@ -196,6 +196,9 @@ pub struct App {
     unread: HashSet<i64>,
     /// Each board as last saved, so an unchanged one is not written again.
     saved: HashMap<i64, Vec<relay_core::engine::Goal>>,
+    update_asked: std::time::Instant,
+    /// Milestones with a leg that finished during their check.
+    pub(crate) recheck: HashSet<i64>,
 }
 
 /// Path of the running binary for the hook to call. After a rebuild while relay
@@ -203,11 +206,11 @@ pub struct App {
 /// at the plain path, which is the one that works.
 fn current_exe_path() -> Option<String> {
     let exe = std::env::current_exe().ok()?.to_string_lossy().into_owned();
-    Some(
-        exe.strip_suffix(" (deleted)")
-            .map(str::to_owned)
-            .unwrap_or(exe),
-    )
+    Some(installed_path(&exe).to_string())
+}
+
+fn installed_path(exe: &str) -> &str {
+    exe.strip_suffix(" (deleted)").unwrap_or(exe)
 }
 
 /// The desktop's "open with the default program" command.
@@ -330,6 +333,8 @@ impl App {
             noted: HashMap::new(),
             unread: HashSet::new(),
             saved: HashMap::new(),
+            update_asked: std::time::Instant::now(),
+            recheck: HashSet::new(),
         }
     }
 
@@ -663,6 +668,7 @@ impl App {
         let inbox = session::inbox_path(session_id);
         // Goals stacked before a restart were already read or are stale.
         let _ = std::fs::remove_file(&inbox);
+        let _ = std::fs::remove_dir_all(hook::sent_marks(&inbox));
         let _ = std::fs::remove_file(hook::busy_flag(&inbox));
         env.insert(hook::INBOX_ENV.into(), inbox.to_string_lossy().into_owned());
         // An inherited RELAY_BIN wins, so tests can point the hook at the real binary.
@@ -688,9 +694,12 @@ impl App {
         let stop = Arc::new(AtomicBool::new(false));
         if let Some(uuid) = &s.claude_id {
             session::spawn_tailer(
-                session_id,
-                uuid.clone(),
-                inbox,
+                session::Tail {
+                    session_id,
+                    uuid: uuid.clone(),
+                    inbox,
+                    pid: terminal.pid,
+                },
                 self.tx.clone(),
                 ctx.clone(),
                 stop.clone(),
@@ -750,17 +759,22 @@ impl App {
     /// a closed terminal are dropped: the engine only emits them while autorun
     /// is on, and autorun turns off when the terminal is gone.
     pub(crate) fn apply(&mut self, session_id: i64, actions: Vec<Action>) {
+        self.act(session_id, actions, true);
+    }
+
+    /// `mark` tells the hook that plain prompts among `actions` are Relay's
+    /// own; actions held earlier were marked already.
+    fn act(&mut self, session_id: i64, mut actions: Vec<Action>, mark: bool) {
         // A plain prompt (Pass now) would be stacked back by the hook while
         // Claude is busy; mark it as Relay's own first.
         for a in &actions {
             if let Action::Send(t) = a
+                && mark
                 && !t.starts_with('/')
                 && self.live.contains_key(&session_id)
+                && let Err(e) = hook::mark_sent(&session::inbox_path(session_id), t)
             {
-                let marker = hook::sent_marker(&session::inbox_path(session_id));
-                if let Err(e) = std::fs::write(&marker, t) {
-                    log::warn!("cannot mark the prompt as Relay's: {e}");
-                }
+                log::warn!("cannot mark the prompt as Relay's: {e}");
             }
         }
         let typing = actions.iter().any(|a| matches!(a, Action::Send(_)));
@@ -773,7 +787,17 @@ impl App {
                 session_id,
                 format!("held until the input box shows {actions:?}"),
             );
-            self.held.entry(session_id).or_default().extend(actions);
+            // Stopping a leg starts with Esc, which a dialog must get: it is
+            // what turns the dialog down. Only the typing waits.
+            let from = actions
+                .iter()
+                .position(|a| matches!(a, Action::Send(_)))
+                .unwrap_or(0);
+            let typing = actions.split_off(from);
+            if let Some(l) = self.live.get(&session_id) {
+                l.input.actions(actions);
+            }
+            self.held.entry(session_id).or_default().extend(typing);
             self.persist(session_id);
             return;
         }
@@ -827,6 +851,12 @@ impl App {
                         output,
                     };
                     self.on_gate(session_id, gate);
+                    continue;
+                }
+                Incoming::Conversation(uuid) => {
+                    // The next launch resumes what the terminal shows now.
+                    let r = self.store.set_claude_id(session_id, &uuid);
+                    self.report(r);
                     continue;
                 }
                 Incoming::NeedsYou(msg) => {
@@ -1045,17 +1075,26 @@ impl App {
                 .iter()
                 .map(|f| f.path())
                 .filter(|p| !p.as_os_str().is_empty())
-                .map(|p| shell_quote(&p.to_string_lossy()))
+                .map(|p| p.to_string_lossy().into_owned())
                 .collect()
         });
         if let Some(rx) = &self.wl_dropped {
-            dropped.extend(rx.try_iter().flatten().map(|p| shell_quote(&p)));
+            dropped.extend(rx.try_iter().flatten());
+        }
+        // A file name can hold a line end or an escape, which the terminal
+        // would take as keys.
+        let before = dropped.len();
+        dropped.retain(|p| !p.chars().any(char::is_control));
+        if dropped.len() < before {
+            self.error =
+                Some("A dropped file has control characters in its name; rename it first".into());
         }
         if dropped.is_empty() {
             return;
         }
         if let Some(l) = self.selected.and_then(|s| self.live.get(&s)) {
-            l.input.raw(format!("{} ", dropped.join(" ")).as_bytes());
+            let quoted: Vec<String> = dropped.iter().map(|p| shell_quote(p)).collect();
+            l.input.raw(format!("{} ", quoted.join(" ")).as_bytes());
             self.focus_terminal = true;
         }
     }
@@ -1398,6 +1437,8 @@ impl App {
 const UNSENT_CHECK: std::time::Duration = std::time::Duration::from_secs(3);
 const UNSENT_RETRIES: u8 = 3;
 
+/// How often an open Relay looks whether the daily update check is due.
+const UPDATE_ASK: std::time::Duration = std::time::Duration::from_secs(3600);
 /// How often the ticker advances the queue when no frame does it.
 const TICK: std::time::Duration = std::time::Duration::from_millis(200);
 /// A window that drew nothing for this long is not being looked at.
@@ -1418,10 +1459,27 @@ impl App {
         }
         self.resend_stuck();
         self.release_held();
+        if self.update_asked.elapsed() > UPDATE_ASK
+            && let Some(ctx) = self.egui_ctx.clone()
+        {
+            self.update_asked = std::time::Instant::now();
+            update::check_daily(self, &ctx);
+        }
     }
 
     /// Sends held actions once their terminal shows Claude's input box again.
     fn release_held(&mut self) {
+        for (sid, l) in &self.live {
+            let refused = l.input.take_refused();
+            if refused.is_empty() {
+                continue;
+            }
+            self.trace
+                .push(*sid, format!("a dialog opened first; held {refused:?}"));
+            // They were queued before whatever is held already.
+            let held = self.held.entry(*sid).or_default();
+            held.splice(0..0, refused);
+        }
         let ready: Vec<i64> = self
             .held
             .keys()
@@ -1435,7 +1493,7 @@ impl App {
             if let Some(actions) = self.held.remove(&sid)
                 && self.live.contains_key(&sid)
             {
-                self.apply(sid, actions);
+                self.act(sid, actions, false);
             }
         }
     }
@@ -1457,7 +1515,12 @@ impl App {
             let Some(l) = self.live.get(&sid) else {
                 continue;
             };
-            let boxed = session::input_box(&l.terminal.screen_text()).unwrap_or_default();
+            let Some(boxed) = session::input_box(&l.terminal.screen_text()) else {
+                // A dialog covers the box; the prompt may still be under it.
+                self.unsent
+                    .insert(sid, (text, std::time::Instant::now(), tries));
+                continue;
+            };
             let head: String = text.chars().take(24).collect();
             if boxed.is_empty() || !boxed.starts_with(head.trim()) {
                 continue;
@@ -1469,7 +1532,7 @@ impl App {
             }
             self.trace
                 .push(sid, format!("Enter again for unsent prompt: {head}"));
-            l.input.raw(b"\r");
+            l.input.enter();
             self.unsent
                 .insert(sid, (text, std::time::Instant::now(), tries + 1));
         }
@@ -1497,6 +1560,20 @@ impl eframe::App for Shell {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         eframe::App::ui(&mut *app, ui, frame);
     }
+
+    /// winit closes the Wayland connection after this, while the drop
+    /// listener's thread still reads from it. Ending the process here, with
+    /// every terminal shut down, leaves no moment for that.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let mut app = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        app.live.clear();
+        if app.wl_dropped.is_some() {
+            std::process::exit(0);
+        }
+    }
 }
 
 /// macOS delivers drops through winit; there is no listener to start.
@@ -1513,7 +1590,8 @@ fn wayland_drop(cc: &eframe::CreationContext) -> Option<std::sync::mpsc::Receive
         return None;
     };
     let (tx, rx) = std::sync::mpsc::channel();
-    // SAFETY: winit's wl_display lives until the process exits.
+    // SAFETY: winit's wl_display lives until the event loop is dropped, and
+    // `Shell::on_exit` ends the process before that.
     unsafe { wl_drop::start(h.display.as_ptr(), tx, cc.egui_ctx.clone()) };
     Some(rx)
 }
@@ -1686,6 +1764,30 @@ fn login_path() {
 #[cfg(not(target_os = "macos"))]
 fn login_path() {}
 
+/// Takes the lock that keeps a second Relay off this data folder. A folder
+/// whose file system has no locks is used without one.
+fn lock_instance(dir: &std::path::Path) -> Result<Option<std::fs::File>, String> {
+    let path = dir.join("relay.lock");
+    let open = std::fs::create_dir_all(dir).and_then(|()| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+    });
+    let file = open.map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            Err("Relay is already running; use its window".into())
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            log::warn!("cannot lock {}: {e}", path.display());
+            Ok(None)
+        }
+    }
+}
+
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -1695,6 +1797,16 @@ fn main() -> eframe::Result {
     }
     env_logger::init();
     login_path();
+    // Two Relays on one database overwrite each other's boards and both read
+    // every inbox. Held until the process ends.
+    let _only_one = match lock_instance(&data_base()) {
+        Ok(lock) => lock,
+        Err(e) => {
+            log::error!("{e}");
+            notify::send("Relay did not start", &e);
+            std::process::exit(1);
+        }
+    };
     let store = match Store::open(&db_path()) {
         Ok(s) => s,
         Err(e) => {
