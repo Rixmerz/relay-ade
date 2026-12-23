@@ -1736,8 +1736,7 @@ fn render_picker() {
     let route = app.store.session(sid).unwrap().unwrap().route_id;
     app.ui_state.past = Some(crate::resume::Picker::sample(route));
     let mut h = picker_window(app);
-    h.get_by_label("Weekly deliveries")
-        .click();
+    h.get_by_label("Weekly deliveries").click();
     h.run();
     h.render()
         .expect("render")
