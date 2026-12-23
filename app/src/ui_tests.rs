@@ -1658,6 +1658,109 @@ fn render_long_card() {
         .unwrap();
 }
 
+/// Three projects with one shell each, in the order zeta, beta, alpha.
+fn three_projects() -> (App, [i64; 3]) {
+    let store = Store::in_memory().unwrap();
+    let dir = std::env::temp_dir().to_string_lossy().into_owned();
+    let ids = ["zeta", "beta", "alpha"].map(|name| {
+        let p = store.add_project(name).unwrap();
+        let r = store.add_route(p, &dir).unwrap();
+        store.add_session(r, "shell", None).unwrap()
+    });
+    (App::new(store), ids)
+}
+
+/// The project names from top to bottom, as drawn.
+fn shown_projects(h: &Harness<'_, App>) -> Vec<&'static str> {
+    let mut rows = ["zeta", "beta", "alpha"].map(|n| (h.get_by_label(n).rect().top(), n));
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    rows.map(|(_, n)| n).to_vec()
+}
+
+#[test]
+fn projects_with_a_running_session_go_first_by_name() {
+    let (app, [zeta, beta, _]) = three_projects();
+    let mut h = picker_window(app);
+    assert_eq!(shown_projects(&h), ["zeta", "beta", "alpha"], "saved order");
+    let ctx = h.ctx.clone();
+    h.state_mut().open_session(&ctx, beta);
+    h.run();
+    assert_eq!(shown_projects(&h), ["beta", "zeta", "alpha"]);
+    h.state_mut().open_session(&ctx, zeta);
+    h.run();
+    assert_eq!(shown_projects(&h), ["beta", "zeta", "alpha"], "by name");
+    h.state_mut().close_session(beta);
+    h.run();
+    assert_eq!(shown_projects(&h), ["zeta", "beta", "alpha"]);
+    h.state_mut().close_session(zeta);
+    h.run();
+    assert_eq!(
+        shown_projects(&h),
+        ["zeta", "beta", "alpha"],
+        "back as saved"
+    );
+}
+
+#[test]
+fn moving_a_resting_project_leaves_the_active_ones_where_they_were_saved() {
+    let (app, [_, beta, _]) = three_projects();
+    let mut h = picker_window(app);
+    let ctx = h.ctx.clone();
+    h.state_mut().open_session(&ctx, beta);
+    h.run();
+    // Shown: beta (active), zeta, alpha. Move alpha above zeta.
+    let alpha = h.get_by_label("alpha").rect().center();
+    h.hover_at(alpha);
+    h.run();
+    let menu = h
+        .get_all_by_label("⋯")
+        .map(|n| n.rect().center())
+        .min_by(|a, b| (a.y - alpha.y).abs().total_cmp(&(b.y - alpha.y).abs()))
+        .unwrap();
+    click_plain(&mut h, menu);
+    h.get_by_label("Move up").click();
+    h.run();
+    assert_eq!(shown_projects(&h), ["beta", "alpha", "zeta"]);
+    h.state_mut().close_session(beta);
+    let saved = h.state().store.projects().unwrap();
+    let saved: Vec<_> = saved.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(saved, ["alpha", "beta", "zeta"]);
+}
+
+#[test]
+fn a_double_click_launches_only_the_session_under_it() {
+    let (app, [zeta, beta, alpha]) = three_projects();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(280.0, 520.0))
+        .with_step_dt(0.05)
+        .with_context_setup(crate::theme::install)
+        .build_ui_state(|ui, app: &mut App| crate::sidebar::show(app, ui), app);
+    h.run();
+    // The session row sits right under its project's name.
+    let row = h.get_by_label("beta").rect().center() + egui::vec2(20.0, 26.0);
+    h.hover_at(row);
+    h.run();
+    for _ in 0..2 {
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: row,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        h.step();
+    }
+    h.run();
+    assert!(h.state().is_live(beta), "the click launches it");
+    assert!(
+        !h.state().is_live(zeta),
+        "the row that took its place stays off"
+    );
+    assert!(!h.state().is_live(alpha));
+    h.state_mut().close_session(beta);
+}
+
 /// Renders the sidebar with a finished queue and one in progress to
 /// `target/sidebar-status.png`.
 #[test]

@@ -183,7 +183,8 @@ are in good-practices-rules.
   already waiting in the queue is not queued twice, and a long one shows its
   start with "Show all".
 - **The sidebar says what each session is doing**: "needs you",
-  "working 2/5", "done 5/5".
+  "working 2/5", "done 5/5". Projects and sessions with a running terminal
+  go to the top, by name; the rest stay below in your own order.
 - **A real terminal** (alacritty_terminal in egui): Nerd Font icons for prompt
   themes such as Oh My Posh, powerline separators drawn as exact shapes, bold,
   italic, underline and strikeout, a palette tuned to the theme, mouse
