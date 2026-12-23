@@ -81,21 +81,9 @@ impl Picker {
             prompts: 14,
         };
         let past = vec![
-            p(
-                "u1",
-                "Pending review of the login form",
-                "revisa mi correo",
-            ),
-            p(
-                "u2",
-                "Fix the sensor readings",
-                "fix the sensor readings",
-            ),
-            p(
-                "u3",
-                "Weekly deliveries",
-                "las entregas",
-            ),
+            p("u1", "Pending review of the login form", "revisa mi correo"),
+            p("u2", "Fix the sensor readings", "fix the sensor readings"),
+            p("u3", "Weekly deliveries", "las entregas"),
         ];
         Self {
             route,
