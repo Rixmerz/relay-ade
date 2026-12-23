@@ -1,0 +1,36 @@
+{"type": "attachment", "attachment": {"type": "goal_status", "met": false, "sentinel": true, "condition": "GOAL"}}
+{"type": "user", "message": {"content": "<command-name>/goal</command-name><command-args>GOAL</command-args>"}}
+{"type": "user", "message": {"content": "<local-command-stdout>Goal set: GOAL</local-command-stdout>"}}
+{"type": "user", "message": {"content": "A session-scoped Stop hook"}}
+{"type": "assistant", "message": {"content": [{"type": "text", "text": "some text"}]}}
+{"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "SJoZC7", "name": "Bash", "input": {}}]}}
+{"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "SJoZC7"}]}}
+{"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "NdPoLo", "name": "Bash", "input": {}}]}}
+{"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "NdPoLo"}]}}
+{"type": "assistant", "message": {"content": [{"type": "text", "text": "some text"}]}}
+{"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "EAJFyb", "name": "Bash", "input": {}}]}}
+{"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "EAJFyb"}]}}
+{"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "f1hyrV", "name": "Bash", "input": {}}]}}
+{"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "f1hyrV"}]}}
+{"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "KZzxHo", "name": "Bash", "input": {}}]}}
+{"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "KZzxHo"}]}}
+{"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "3krroN", "name": "Bash", "input": {}}]}}
+{"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "3krroN"}]}}
+{"type": "assistant", "message": {"content": [{"type": "text", "text": "some text"}]}}
+{"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "kiMXNp", "name": "Write", "input": {}}]}}
+{"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "kiMXNp"}]}}
+{"type": "assistant", "message": {"content": [{"type": "text", "text": "some text"}]}}
+{"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "8hENCF", "name": "Bash", "input": {}}]}}
+{"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "8hENCF"}]}}
+{"type": "assistant", "message": {"content": [{"type": "text", "text": "some text"}]}}
+{"type": "user", "message": {"content": "Stop hook feedback:"}}
+{"type": "attachment", "attachment": {"type": "goal_status", "met": false, "condition": "GOAL", "reason": "why"}}
+{"type": "system", "subtype": "stop_hook_summary"}
+{"type": "assistant", "message": {"content": [{"type": "text", "text": "some text"}]}}
+{"type": "user", "message": {"content": "Stop hook feedback:"}}
+{"type": "attachment", "attachment": {"type": "goal_status", "met": false, "condition": "GOAL", "reason": "why"}}
+{"type": "system", "subtype": "stop_hook_summary"}
+{"type": "assistant", "message": {"content": [{"type": "text", "text": "some text"}]}}
+{"type": "attachment", "attachment": {"type": "goal_status", "met": true, "condition": "GOAL", "reason": "why"}}
+{"type": "system", "subtype": "stop_hook_summary"}
+{"type": "system", "subtype": "turn_duration"}

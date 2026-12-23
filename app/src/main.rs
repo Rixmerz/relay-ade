@@ -101,10 +101,24 @@ impl SessionState {
 /// When a usage limit names no reset time, try again after this long.
 const LIMIT_RETRY_MIN: u32 = 30;
 
-/// Minute of the local day, for usage limit reset times.
-fn local_minute() -> u32 {
-    let now = jiff::ZonedDateTime::now();
-    now.hour() as u32 * 60 + now.minute() as u32
+/// Minutes from `now`, in local time, until a usage limit resets.
+fn minutes_to(reset: relay_core::transcript::Reset, now: jiff::civil::DateTime) -> Option<u32> {
+    let Some((month, day)) = reset.date else {
+        let minute = now.hour() as u32 * 60 + now.minute() as u32;
+        return Some(relay_core::transcript::minutes_until(reset.minute, minute));
+    };
+    let (month, day) = (i8::try_from(month).ok()?, i8::try_from(day).ok()?);
+    let (hour, minute) = (reset.minute / 60, reset.minute % 60);
+    let at = |year| {
+        let date = jiff::civil::Date::new(year, month, day).ok()?;
+        Some(date.at(i8::try_from(hour).ok()?, i8::try_from(minute).ok()?, 0, 0))
+    };
+    // A message late in December names a day of January.
+    let left = [now.year(), now.year() + 1].into_iter().find_map(|y| {
+        let secs = now.duration_until(at(y)?).as_secs();
+        (secs > -3600).then_some(secs.max(0))
+    })?;
+    u32::try_from(left / 60 + 1).ok()
 }
 
 /// Quotes a dropped path for the shell when it needs it.
@@ -990,12 +1004,18 @@ impl App {
             .iter()
             .any(|g| g.status == done && !before.iter().any(|b| b.id == g.id && b.status == done));
         let limited = board.rate_limited().map(str::to_string);
+        if limited.is_none() {
+            // The user went on by hand before the time was up.
+            self.limit_until.remove(&session_id);
+        }
         let quiet = self.notify_needs_only();
         if let Some((title, body)) = note.filter(|_| !self.window_focused && !quiet) {
             notify::send(&title, &body);
         }
         if let Some(msg) = limited.filter(|_| !self.limit_until.contains_key(&session_id)) {
-            let wait = relay_core::transcript::minutes_until_reset(&msg, local_minute())
+            let now = jiff::ZonedDateTime::now().datetime();
+            let wait = relay_core::transcript::parse_reset(&msg)
+                .and_then(|r| minutes_to(r, now))
                 .unwrap_or(LIMIT_RETRY_MIN);
             let at =
                 std::time::Instant::now() + std::time::Duration::from_secs(u64::from(wait) * 60);

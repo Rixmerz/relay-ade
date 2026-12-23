@@ -158,3 +158,84 @@ fn a_turn_end_during_the_compaction_types_nothing() {
     );
     assert!(!e.is_compacting());
 }
+
+/// Claude Code sessions recorded with their texts replaced: "GOAL" is the
+/// goal, "a prompt" is what the user typed.
+fn after_each_line(e: &mut Engine, fixture: &str) -> Vec<(String, Vec<Action>, bool)> {
+    let mut out = Vec::new();
+    for line in fixture.lines() {
+        let mut actions = Vec::new();
+        for ev in parse_line(line) {
+            actions.extend(e.on_event(ev));
+        }
+        out.push((line.to_string(), actions, e.is_busy()));
+    }
+    out
+}
+
+fn two_legs() -> Engine {
+    let mut e = Engine::default();
+    e.add_goal("GOAL");
+    e.add_goal("next");
+    assert_eq!(e.set_autorun(true).len(), 1);
+    e
+}
+
+fn next_leg() -> Vec<Action> {
+    vec![Action::Send(format!("/goal next{GOAL_PROOF}"))]
+}
+
+#[test]
+fn claude_stays_busy_while_a_stop_hook_sends_it_back_to_work() {
+    let mut e = two_legs();
+    let steps = after_each_line(&mut e, include_str!("fixtures/blocked_then_met.jsonl"));
+    let ends: Vec<_> = steps
+        .iter()
+        .filter(|(l, _, _)| l.contains("stop_hook_summary"))
+        .collect();
+    let (last, blocked) = ends.split_last().unwrap();
+    assert!(blocked.len() >= 2);
+    for (_, actions, busy) in blocked {
+        assert!(actions.is_empty() && *busy, "{actions:?}");
+    }
+    assert_eq!(last.1, next_leg());
+    // The closing line that follows belongs to the leg that ended.
+    let (line, actions, busy) = steps.last().unwrap();
+    assert!(line.contains("turn_duration") && actions.is_empty() && *busy);
+    assert_eq!(e.goals()[0].status, GoalStatus::Done);
+}
+
+#[test]
+fn a_goal_cleared_by_hand_is_set_aside_and_not_done() {
+    let mut e = two_legs();
+    let steps = after_each_line(&mut e, include_str!("fixtures/manual_clear.jsonl"));
+    assert_eq!(steps.last().unwrap().1, next_leg());
+    let leg = e.goals().iter().find(|g| g.text == "GOAL").unwrap();
+    assert!(leg.status == GoalStatus::Queued && leg.is_stalled());
+}
+
+#[test]
+fn a_goal_that_waits_on_background_work_is_not_typed_again() {
+    let mut e = two_legs();
+    let steps = after_each_line(&mut e, include_str!("fixtures/background_work.jsonl"));
+    let sent: Vec<_> = steps.into_iter().flat_map(|(_, a, _)| a).collect();
+    assert_eq!(sent, next_leg());
+}
+
+#[test]
+fn a_prompt_the_usage_limit_stopped_is_not_done() {
+    let mut e = Engine::default();
+    e.add_goal("a prompt");
+    e.set_as_prompt(e.goals()[0].id, true);
+    e.set_autorun(true);
+    let fixture = include_str!("fixtures/usage_limit.jsonl");
+    let at = fixture.find("turn_duration").unwrap();
+    let head = &fixture[..at + fixture[at..].find('\n').unwrap()];
+    after_each_line(&mut e, head);
+    assert_eq!(e.goals()[0].status, GoalStatus::Doing);
+    assert!(e.rate_limited().is_some() && !e.is_busy());
+    assert_eq!(
+        e.resume_after_limit(),
+        vec![Action::Send("continue".into())]
+    );
+}
