@@ -239,6 +239,13 @@ fn handle(app: &mut App, verb: &str, c: &Value) -> Answer {
             let live = app.live.get(&sid).ok_or(NOT_OPEN)?;
             Ok(json!({"text": live.terminal.screen_text()}))
         }
+        "chat_sessions" => Ok(crate::chat::sessions(app)),
+        "chat_ask" => {
+            // Named, never the one on screen: it types into that session.
+            let sid = c["session"].as_i64().ok_or("missing \"session\"")?;
+            crate::chat::ask(app, sid, str_arg(c, "text")?)
+        }
+        "chat_answer" => crate::chat::answer(app, c["ask"].as_u64().ok_or("missing \"ask\"")?),
         "" => Err("missing \"cmd\"".into()),
         other => Err(format!("unknown cmd {other:?}; see `relay ctl help`")),
     }
@@ -494,6 +501,8 @@ Commands (session defaults to the selected one):
   --json '{"cmd":"plan","goal":G,"milestones":[{"name":N,"gate":CMD,"legs":[...]}]}'
                                         propose a plan; the user approves it
   plan_approve                          approve the oldest waiting plan (test instances only)
+  chat_ask session=N text=Q             a question typed without queueing it; returns its number
+  chat_answer ask=N                     its answer: waiting, answered or failed
   shift do=start|end                    night shift; end shows its report
 
 Inside a Relay session, session defaults to that session.
@@ -510,6 +519,30 @@ fn with_own_session(mut request: Value) -> Value {
         map.entry("session").or_insert(json!(id));
     }
     request
+}
+
+/// Sends one request to the Relay at `socket` and returns its answer; an
+/// answer that says "error" is an `Err`.
+pub fn request(socket: &std::path::Path, request: &Value) -> Result<Value, String> {
+    let line = exchange(socket, request)?;
+    let answer: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+    match answer["error"].as_str() {
+        Some(e) => Err(e.to_string()),
+        None => Ok(answer),
+    }
+}
+
+/// One JSON line each way.
+fn exchange(socket: &std::path::Path, request: &Value) -> Result<String, String> {
+    let mut stream = UnixStream::connect(socket)
+        .map_err(|e| format!("no Relay at {}: {e}", socket.display()))?;
+    let _ = stream.set_read_timeout(Some(REPLY_TIMEOUT + Duration::from_secs(2)));
+    writeln!(stream, "{request}").map_err(|_| "cannot send the request")?;
+    let mut line = String::new();
+    match BufReader::new(stream).read_line(&mut line) {
+        Ok(n) if n > 0 => Ok(line),
+        _ => Err("no answer".into()),
+    }
 }
 
 /// The `relay ctl` client. Returns the process exit code.
@@ -559,23 +592,13 @@ pub fn client(args: &[String]) -> i32 {
         }
     };
     let request = with_own_session(request);
-    let mut stream = match UnixStream::connect(&socket) {
-        Ok(s) => s,
+    let line = match exchange(&socket, &request) {
+        Ok(line) => line,
         Err(e) => {
-            eprintln!("relay ctl: no Relay at {}: {e}", socket.display());
+            eprintln!("relay ctl: {e}");
             return 1;
         }
     };
-    let _ = stream.set_read_timeout(Some(REPLY_TIMEOUT + Duration::from_secs(2)));
-    if writeln!(stream, "{request}").is_err() {
-        eprintln!("relay ctl: cannot send the request");
-        return 1;
-    }
-    let mut line = String::new();
-    if BufReader::new(stream).read_line(&mut line).is_err() || line.is_empty() {
-        eprintln!("relay ctl: no answer");
-        return 1;
-    }
     let answer: Value = serde_json::from_str(&line).unwrap_or(json!({"raw": line}));
     println!("{}", serde_json::to_string_pretty(&answer).unwrap_or(line));
     i32::from(answer.get("error").is_some())
