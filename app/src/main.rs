@@ -1,6 +1,8 @@
 //! relay: an ADE for goal stacking with Claude Code.
 
 mod board;
+mod chat;
+mod chat_tools;
 mod control;
 mod fonts;
 mod hook;
@@ -179,6 +181,8 @@ pub struct App {
     pub(crate) palette: palette::PaletteState,
     /// The center shows every session at a glance instead of a terminal.
     pub(crate) overview: bool,
+    /// The chat about the sessions, shown in place of the terminal.
+    pub(crate) chat: chat::ChatState,
     /// A second terminal shown beside the selected one.
     pub(crate) split: Option<i64>,
     /// The milestones view replaces the terminal while open.
@@ -337,6 +341,7 @@ impl App {
             limit_until: HashMap::new(),
             palette: Default::default(),
             overview: false,
+            chat: Default::default(),
             split: None,
             milestones_view: Default::default(),
             plans: Default::default(),
@@ -661,6 +666,8 @@ impl App {
     pub(crate) fn open_session(&mut self, ctx: &egui::Context, session_id: i64) {
         self.selected = Some(session_id);
         self.focus_terminal = true;
+        // Picked while chatting: the session is what the user wants to see.
+        self.chat.open = false;
         let r = self
             .store
             .set_setting(LAST_SESSION, &session_id.to_string());
@@ -785,6 +792,7 @@ impl App {
     pub(crate) fn close_session(&mut self, session_id: i64) {
         let _ = std::fs::remove_file(hook::busy_flag(&session::inbox_path(session_id)));
         if self.live.remove(&session_id).is_some() {
+            self.chat.asks.closed(session_id);
             self.forget_run(session_id);
             self.board(session_id).detach();
             self.persist(session_id);
@@ -1006,10 +1014,16 @@ impl App {
         }
         // A met verdict on a leg Relay sent: its hk request, if any, is done.
         let met = matches!(ev, E::GoalStatus { met: true, .. });
+        let asked = self.chat.asks.is_waiting(session_id).then(|| ev.clone());
         let board = self.board(session_id);
         let before = board.goals().to_vec();
         let doing = board.doing().map(|g| g.id);
         let actions = board.on_event(ev);
+        if let Some(ev) = asked {
+            let idle = !board.is_busy();
+            self.chat.asks.on_event(session_id, &ev, idle);
+        }
+        let board = self.board(session_id);
         let met_leg = doing
             .filter(|_| met)
             .and_then(|id| board.goals().iter().find(|g| g.id == id))
@@ -1232,7 +1246,9 @@ impl App {
     /// Terminal, Milestones or All sessions: the views of the center, always
     /// in sight so none hides behind a shortcut. Laid out right to left.
     fn view_switch(&mut self, ui: &mut egui::Ui, compact: bool) {
-        let current = if self.milestones_view.open {
+        let current = if self.chat.open {
+            3
+        } else if self.milestones_view.open {
             1
         } else if self.overview {
             2
@@ -1240,6 +1256,7 @@ impl App {
             0
         };
         let views = [
+            (3, "Chat", "Ctrl+Shift+J"),
             (2, "All sessions", "Ctrl+Shift+O"),
             (1, "Milestones", "Ctrl+Shift+M"),
             (0, "Terminal", ""),
@@ -1260,6 +1277,9 @@ impl App {
                 r.on_hover_text(key)
             };
             if r.clicked() {
+                if (id == 3) != self.chat.open {
+                    chat::toggle(self);
+                }
                 self.milestones_view.open = id == 1;
                 self.overview = id == 2;
             }
@@ -1326,10 +1346,15 @@ impl App {
         if ui.input_mut(|i| i.consume_key(cmd_shift, egui::Key::O)) {
             self.overview = !self.overview;
             self.milestones_view.open = false;
+            self.chat.open = false;
         }
         if ui.input_mut(|i| i.consume_key(cmd_shift, egui::Key::M)) {
             self.milestones_view.open = !self.milestones_view.open;
             self.overview = false;
+            self.chat.open = false;
+        }
+        if ui.input_mut(|i| i.consume_key(cmd_shift, egui::Key::J)) {
+            chat::toggle(self);
         }
         let pass = ui.input_mut(|i| i.consume_key(cmd_shift, egui::Key::Enter));
         if let Some(sid) = self.selected.filter(|s| pass && self.is_live(*s)) {
@@ -1398,6 +1423,10 @@ impl App {
     }
 
     fn center(&mut self, ui: &mut egui::Ui) {
+        if self.chat.open {
+            chat::show(self, ui);
+            return;
+        }
         if self.milestones_view.open {
             milestones::show(self, ui);
             return;
@@ -1518,6 +1547,7 @@ impl App {
         }
         control::drain(self);
         self.drain_events();
+        chat::drain(self);
         if let Some(ctx) = self.egui_ctx.clone() {
             self.timers(&ctx);
         }
@@ -1674,6 +1704,7 @@ impl eframe::App for Shell {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         app.live.clear();
+        app.chat = chat::ChatState::default();
         if app.wl_dropped.is_some() {
             std::process::exit(0);
         }
@@ -1731,6 +1762,7 @@ impl eframe::App for App {
         self.shortcuts(ui);
         control::drain(self);
         self.drain_events();
+        chat::drain(self);
         sidebar::take_picked(self, ui.ctx());
         resume::take_found(self, ui.ctx());
         self.timers(ui.ctx());
@@ -1899,6 +1931,7 @@ fn main() -> eframe::Result {
     match args.first().map(String::as_str) {
         Some("hook") => std::process::exit(hook::run()),
         Some("ctl") => std::process::exit(control::client(&args[1..])),
+        Some("chat-tools") => std::process::exit(chat_tools::run(&args[1..])),
         _ => {}
     }
     env_logger::init();

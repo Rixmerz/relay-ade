@@ -1703,6 +1703,10 @@ fn render_long_card() {
         .unwrap();
 }
 
+/// Frames a window with starting shells may need to settle: each piece a shell
+/// prints asks for another one, whenever it comes.
+const SHELL_STEPS: u64 = 200;
+
 /// Three projects with one shell each, in the order zeta, beta, alpha.
 fn three_projects() -> (App, [i64; 3]) {
     let store = Store::in_memory().unwrap();
@@ -1776,6 +1780,7 @@ fn moving_a_resting_project_leaves_the_active_ones_where_they_were_saved() {
 fn a_double_click_launches_only_the_session_under_it() {
     let (app, [zeta, beta, alpha]) = three_projects();
     let mut h = Harness::builder()
+        .with_max_steps(SHELL_STEPS)
         .with_size(egui::vec2(280.0, 520.0))
         .with_step_dt(0.05)
         .with_context_setup(crate::theme::install)
@@ -1841,6 +1846,7 @@ fn render_sidebar_status() {
 
 fn picker_window(app: App) -> Harness<'static, App> {
     let mut h = Harness::builder()
+        .with_max_steps(SHELL_STEPS)
         .with_size(egui::vec2(700.0, 520.0))
         .with_context_setup(crate::theme::install)
         .build_ui_state(|ui, app: &mut App| crate::sidebar::show(app, ui), app);
@@ -2901,4 +2907,84 @@ fn measure_a_frame() {
             frames[100]
         );
     }
+}
+
+#[test]
+fn the_chat_opens_from_the_keyboard_and_keeps_its_conversation() {
+    let (store, a) = busy_day();
+    let log = r#"[{"who":"you","text":"what is left?"},{"who":"claude","text":"- **backend**: one leg"}]"#;
+    store.set_setting("chat_log", log).unwrap();
+    let mut app = App::new(store);
+    app.selected = Some(a);
+    app.overview = true;
+    let mut h = big_window(app);
+    let keys = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+    h.key_press_modifiers(keys, egui::Key::J);
+    h.run();
+    assert!(h.state().chat.open && !h.state().overview);
+    h.get_by_label("what is left?");
+    // Starting over forgets it, on screen and in the database.
+    h.get_by_label("New chat").click();
+    h.run();
+    assert!(h.query_by_label("what is left?").is_none());
+    h.get_by_label("Summarize today by project");
+    assert_eq!(h.state().store.setting("chat_log").unwrap(), None);
+    h.get_by_label("Milestones").click();
+    h.run();
+    assert!(!h.state().chat.open && h.state().milestones_view.open);
+}
+
+#[test]
+fn the_chat_sees_every_session_and_asks_only_open_ones() {
+    let (store, a) = busy_day();
+    let mut app = App::new(store);
+    app.selected = Some(a);
+    let v = crate::chat::sessions(&mut app);
+    let list = v["sessions"].as_array().unwrap();
+    assert_eq!(list.len(), 6);
+    let first = &list[0];
+    assert_eq!(first["session"], "relay / tmp / backend");
+    assert_eq!(
+        (&first["state"], &first["open"]),
+        (&"Stopped".into(), &false.into())
+    );
+    assert_eq!(first["on_screen"], true);
+    assert_eq!(first["queued_legs"][0], "add the login endpoint");
+    assert_eq!(first["done_last_24h"].as_array().unwrap().len(), 5);
+    let refused = crate::chat::ask(&mut app, a, "what is left?").unwrap_err();
+    assert!(refused.contains("closed"), "{refused}");
+    // Asking never leaves a leg behind.
+    assert_eq!(app.board(a).goals().len(), 6);
+}
+
+#[test]
+#[ignore = "renders with wgpu; run by hand"]
+fn render_chat() {
+    let (store, a) = busy_day();
+    let mut app = App::new(store);
+    app.selected = Some(a);
+    app.chat.open = true;
+    let mut h = big_window(app);
+    h.render()
+        .unwrap()
+        .save("../target/chat-empty.png")
+        .unwrap();
+    h.state_mut().chat = crate::chat::ChatState::sample();
+    h.run();
+    h.render().unwrap().save("../target/chat.png").unwrap();
+    h.set_size(egui::vec2(700.0, 480.0));
+    h.run();
+    h.render()
+        .unwrap()
+        .save("../target/chat-narrow.png")
+        .unwrap();
+    h.set_size(egui::vec2(1400.0, 800.0));
+    let ctx = h.ctx.clone();
+    crate::theme::set_light(&ctx, true);
+    h.run();
+    h.render()
+        .unwrap()
+        .save("../target/chat-light.png")
+        .unwrap();
+    crate::theme::set_light(&ctx, false);
 }

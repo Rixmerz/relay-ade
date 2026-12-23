@@ -153,6 +153,17 @@ are in good-practices-rules.
   search every leg ever run.
 - **All sessions** (Ctrl+Shift+O): one card per session, the ones that need
   you first.
+- **Chat** (Ctrl+Shift+J): ask a small Claude about your sessions: what each
+  is doing, a summary of the day, what is pending for production. It runs
+  only when you write to it. It sees every session's state, legs and recent
+  conversation (closed ones too), and can put a question to an open session
+  without queueing it; the answer comes back to the chat, which notes whom it
+  asked. It never asks a session that shows a dialog or where you are
+  writing. It has no other tool: it cannot run commands, edit files or queue
+  legs, and it loads none of your hooks, plugins or `CLAUDE.md`. Sonnet at low
+  effort by default; pick the model and effort at the top. A question costs
+  the asked session one turn over its whole context, so the chat reads first
+  and asks last.
 - **Milestones** (Ctrl+Shift+M): a project's legs grouped into steps on a
   track. Relay reads the folder (Cargo.toml, package.json, a Shopify theme,
   pyproject.toml, go.mod, deno.json, pom.xml or build.gradle, .sln or .csproj,
@@ -263,6 +274,7 @@ are in good-practices-rules.
 | Ctrl+Shift+K | Filter projects and sessions in the sidebar |
 | Ctrl+Shift+O | All sessions overview |
 | Ctrl+Shift+M | Milestones of the current project |
+| Ctrl+Shift+J | Chat about your sessions |
 | Ctrl+Shift+Enter | Pass the next leg now |
 | Ctrl+Shift+B / Ctrl+Shift+G | Fold the sidebar / the relay panel |
 | Ctrl+= / Ctrl+- / Ctrl+0 | Terminal zoom (remembered per session) |

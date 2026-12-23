@@ -31,6 +31,7 @@ enum Command {
     ToggleTheme,
     ToggleOverview,
     ToggleMilestones,
+    ToggleChat,
     Intro,
     SplitWith(i64),
     CloseSplit,
@@ -141,6 +142,11 @@ fn rows(app: &mut App) -> Vec<Row> {
         label: "Milestones".into(),
         hint: "Ctrl+Shift+M".into(),
         command: Command::ToggleMilestones,
+    });
+    out.push(Row {
+        label: "Chat about your sessions".into(),
+        hint: "Ctrl+Shift+J".into(),
+        command: Command::ToggleChat,
     });
     out.push(Row {
         label: "Introduction and hook setup".into(),
@@ -297,11 +303,14 @@ fn run(app: &mut App, ctx: &egui::Context, c: Command) {
         Command::ToggleOverview => {
             app.overview = !app.overview;
             app.milestones_view.open = false;
+            app.chat.open = false;
         }
+        Command::ToggleChat => crate::chat::toggle(app),
         Command::Intro => crate::intro::open(app),
         Command::ToggleMilestones => {
             app.milestones_view.open = !app.milestones_view.open;
             app.overview = false;
+            app.chat.open = false;
         }
         Command::SplitWith(id) => {
             if !app.is_live(id) {
