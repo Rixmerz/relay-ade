@@ -241,8 +241,8 @@ fn a_prompt_the_usage_limit_stopped_is_not_done() {
 }
 
 /// Relay reads a format Claude Code does not document. After a Claude Code
-/// update, run this on the transcript of a session that used a tool and
-/// ended a turn; what it names is what Relay no longer sees:
+/// update, run this on the transcript of an interactive session that used a
+/// tool and ended a turn (`claude -p` does not record the end); what it names is what Relay no longer sees:
 ///
 /// `RELAY_CANARY=~/.claude/projects/<p>/<id>.jsonl cargo test -p relay-core
 /// --test replay canary -- --ignored`

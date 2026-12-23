@@ -328,7 +328,17 @@ cargo test -- --ignored   # renders screenshots to target/, real-Claude tests
 
 After a Claude Code update, check that Relay still reads its transcripts:
 `RELAY_CANARY=<a new transcript.jsonl> cargo test -p relay-core --test replay
-canary -- --ignored`.
+canary -- --ignored`. Take the transcript of an interactive session: `claude -p`
+does not record the end of a turn.
+
+Then run the stacking tests against a real Claude, in a folder you already
+trust in Claude Code (they spend a few short turns):
+
+```sh
+cargo build -p relay
+RELAY_BIN="$PWD/target/debug/relay" RELAY_E2E_DIR=<a trusted folder> \
+  cargo test -p relay typing_ -- --ignored --test-threads=1
+```
 
 Linux (Wayland or X11) and macOS on Apple Silicon. `fc-match` finds symbol and
 Nerd Fonts on Linux; macOS uses its own symbol fonts.
