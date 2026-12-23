@@ -38,6 +38,10 @@ pub struct Start {
 }
 
 impl Start {
+    pub fn head(&self) -> &str {
+        &self.head
+    }
+
     pub fn to_text(&self) -> String {
         json!({
             "head": self.head, "stash": self.stash, "branch": self.branch,
@@ -93,6 +97,31 @@ fn finish(out: std::io::Result<std::process::Output>) -> Result<String, String> 
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     finish(command(dir, args).output())
+}
+
+/// The root of the repository `dir` is in.
+pub fn repo_root(dir: &Path) -> Option<std::path::PathBuf> {
+    git(dir, &["rev-parse", "--show-toplevel"])
+        .ok()
+        .map(Into::into)
+}
+
+/// A mark of the files' state, to tell whether they changed meanwhile:
+/// the commit, and every uncommitted file with its size and time.
+pub fn tree(dir: &Path) -> Option<String> {
+    let top = repo_root(dir)?;
+    let mut mark = git(&top, &["rev-parse", "HEAD"]).unwrap_or_default();
+    let names = git(
+        &top,
+        &["ls-files", "-z", "-m", "-d", "-o", "--exclude-standard"],
+    )
+    .ok()?;
+    for n in names.split('\0').filter(|n| !n.is_empty()) {
+        let meta = std::fs::metadata(top.join(n));
+        let state = meta.map(|m| (m.len(), m.modified().ok())).ok();
+        mark.push_str(&format!("\n{n} {state:?}"));
+    }
+    Some(mark)
 }
 
 /// The folder's state now, or `None` outside git and when git cannot record
@@ -462,6 +491,23 @@ mod tests {
         run(&tmp, &["commit", "-qam", "two"]);
         assert!(rewind(&tmp, &start, "x").unwrap_err().contains("main"));
         assert_eq!(read(&tmp, "a.txt").as_deref(), Some("two"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_tree_mark_changes_with_the_files() {
+        let tmp = repo("mark");
+        let first = tree(&tmp).unwrap();
+        assert_eq!(tree(&tmp).unwrap(), first);
+        std::fs::write(tmp.join("new.txt"), "1").unwrap();
+        let second = tree(&tmp).unwrap();
+        assert_ne!(first, second);
+        run(&tmp, &["add", "-A"]);
+        run(&tmp, &["commit", "-qm", "new"]);
+        assert_ne!(tree(&tmp).unwrap(), second);
+        let sub = tmp.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert_eq!(repo_root(&sub), repo_root(&tmp));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

@@ -35,7 +35,8 @@ babysitting it. It rests on six rules.
 4. **Gates check, they never block.** When a milestone's legs are all done,
    its check runs in the background while the queue keeps moving. A failure
    adds one fix leg at the end; after two it stops and asks you. A check that
-   cannot run is reported, not retried forever.
+   cannot run, or that tested nothing, is reported as "Not checked": it never
+   counts as passed.
 5. **"Done" is defined outside the agent.** The agent does not grade its own
    work: the project's tests and the rule files do.
 6. **The human decides at chosen points.** Review stops halt the queue where
@@ -154,17 +155,23 @@ are in good-practices-rules.
   you first.
 - **Milestones** (Ctrl+Shift+M): a project's legs grouped into steps on a
   track. Relay reads the folder (Cargo.toml, package.json, a Shopify theme,
-  pyproject.toml, go.mod, deno.json, .docx) and offers the usual path for that
+  pyproject.toml, go.mod, deno.json, pom.xml or build.gradle, .sln or .csproj,
+  composer.json, Gemfile, Package.swift, .docx) and offers the usual path for that
   kind of project, plus the good-practices rule files that apply. Put a leg in
   a milestone from its card menu, or type it under the milestone.
 - **Gates that never hold the queue**: once every leg of a milestone is done,
   Relay runs its check in the background through hook-n-hooks: `hk run` with
-  the project's usual command (`cargo test --workspace`, `npm test`,
-  `pytest -q`, `go test ./...`, `deno test -A`), or `hk verify` when there is
-  none; each milestone can name its own. The queue keeps going meanwhile. A
+  the project's usual tests, with its own package manager or runner
+  (`cargo test --workspace`, `pnpm run test`, `uv run pytest -q`,
+  `./gradlew test`), or `hk verify`, from the commit the milestone's first leg
+  started on, when there are none; each milestone can name its own. The queue
+  keeps going meanwhile; a check that fails while another leg changes files
+  runs again once the folder is quiet, before any fix is queued. A
   failure adds one fix leg at the end of the queue (the failing output stays
   on the milestone); after 2 fixes it stops adding them and marks the milestone "Needs you". A
-  check that cannot run (missing tool, 10 min timeout) marks it "Not checked".
+  check that cannot run (it does not start, 10 min timeout), or that tests
+  nothing (a build only, no tests, `hk verify` with nothing to check) marks it
+  "Not checked".
 - **Earlier conversations**: adding a folder Claude already worked in lists
   its conversations by Claude's title, with how long ago and how many
   prompts each had; the ones you tick become sessions,
@@ -263,7 +270,7 @@ are in good-practices-rules.
 ## How completion is detected
 
 No second agent is needed. Relay launches Claude with a known `--session-id`
-and tails its transcript (`~/.claude/projects/*/<id>.jsonl`):
+and tails its transcript (`~/.claude/projects/*/<id>.jsonl`, or under `CLAUDE_CONFIG_DIR`):
 
 - `goal_status` attachment with `met: true` and a matching condition: the leg is done.
 - `stop_hook_summary`: the turn ended, the next leg may be sent.
@@ -319,6 +326,10 @@ cargo test
 cargo test -- --ignored   # renders screenshots to target/, real-Claude tests
 ```
 
+After a Claude Code update, check that Relay still reads its transcripts:
+`RELAY_CANARY=<a new transcript.jsonl> cargo test -p relay-core --test replay
+canary -- --ignored`.
+
 Linux (Wayland or X11) and macOS on Apple Silicon. `fc-match` finds symbol and
 Nerd Fonts on Linux; macOS uses its own symbol fonts.
 
@@ -338,6 +349,11 @@ relay ctl card session=1 action=pass id=3
 relay ctl screen session=1
 relay ctl log after=0
 ```
+
+A Relay you work in accepts prompts from `ctl`, not keystrokes: control
+characters, arrows and text starting with `!` are refused, since they could
+change Claude's permission mode or run a shell command without its permission
+check. An instance with its own `RELAY_DATA_DIR` accepts them.
 
 Test against an instance of your own, never your real sessions:
 

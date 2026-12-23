@@ -1308,6 +1308,51 @@ fn a_leg_finished_during_a_check_gets_checked_too() {
 }
 
 #[test]
+fn a_build_does_not_pass_a_milestone_without_tests() {
+    use relay_store::MsState;
+    let dir = std::env::temp_dir().join(format!("relay-build-gate-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("package.json"), r#"{"scripts":{"build":"true"}}"#).unwrap();
+    let m = relay_store::Milestone {
+        id: 1,
+        project_id: 1,
+        name: "Core".into(),
+        gate: None,
+        state: MsState::Open,
+        fixes: 0,
+        note: None,
+    };
+    use relay_core::milestones::Gate;
+    assert_eq!(
+        crate::milestones::gate_command(&m, &dir),
+        ("npm run build".to_string(), Gate::Build)
+    );
+    // The same command, chosen by the user, is theirs to trust.
+    let m = relay_store::Milestone {
+        gate: Some("npm run build".into()),
+        ..m
+    };
+    assert_eq!(crate::milestones::gate_command(&m, &dir).1, Gate::Own);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (mut app, sid) = app_with_goals(&[]);
+    let id = app.store.add_milestone(1, "Core").unwrap();
+    app.on_gate(
+        sid,
+        crate::milestones::GateResult {
+            milestone: id,
+            code: Some(0),
+            gate: Gate::Build,
+            moved: false,
+            check: "npm run build".into(),
+            output: String::new(),
+        },
+    );
+    let ms = app.store.milestone(id).unwrap().unwrap();
+    assert_eq!(ms.state, MsState::Unverified);
+}
+
+#[test]
 fn a_gate_stops_adding_fixes_after_the_limit() {
     use relay_store::MsState;
     let (mut app, sid) = app_with_goals(&[]);
