@@ -159,6 +159,10 @@ pub(crate) fn run_action(app: &mut App, sid: i64, a: CardAction) {
             let index = b.goals().iter().position(|g| g.id == id);
             let goal = index.map(|i| b.goals()[i].clone());
             b.delete(id);
+            // The running leg stays: there is nothing to undo.
+            if b.goals().iter().any(|g| g.id == id) {
+                return;
+            }
             let milestone = app.store.leg_milestone(sid, id).ok().flatten();
             let r = app.store.assign_leg(sid, id, None);
             app.report(r);

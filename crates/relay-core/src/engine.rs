@@ -176,6 +176,9 @@ const SETTLE_LONG_MS: u64 = 1200;
 #[derive(Debug, Default)]
 pub struct Engine {
     goals: Vec<Goal>,
+    /// The highest id ever given to a leg here. A deleted leg's id is not
+    /// given again: its undo point and milestone would pass to the new leg.
+    last_id: i64,
     /// When false, goals are only queued; nothing is sent automatically.
     /// Starts false so a restart never resumes work without a click.
     pub autorun: bool,
@@ -273,10 +276,17 @@ impl Engine {
             g.status = GoalStatus::Queued;
             goals.insert(0, g);
         }
+        let last_id = goals.iter().map(|g| g.id).max().unwrap_or(0);
         Self {
             goals,
+            last_id,
             ..Self::default()
         }
+    }
+
+    /// New legs get ids above `last`, the highest one ever stored.
+    pub fn reserve_ids(&mut self, last: i64) {
+        self.last_id = self.last_id.max(last);
     }
 
     pub fn goals(&self) -> &[Goal] {
@@ -333,8 +343,9 @@ impl Engine {
         self.running_tools.values().any(|n| n == "Bash")
     }
 
-    fn next_id(&self) -> i64 {
-        self.goals.iter().map(|g| g.id).max().unwrap_or(0) + 1
+    fn next_id(&mut self) -> i64 {
+        self.last_id += 1;
+        self.last_id
     }
 
     fn doing_index(&self) -> Option<usize> {

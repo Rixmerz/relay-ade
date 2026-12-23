@@ -27,3 +27,4 @@ wayland-backend = { version = "0.3", features = ["client_system"] }
 
 [dev-dependencies]
 egui_kittest = { version = "0.38", features = ["wgpu", "snapshot", "eframe"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
