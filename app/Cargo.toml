@@ -22,6 +22,8 @@ raw-window-handle = "0.6"
 # wl_data_device (see wl_drop.rs); macOS needs none of it.
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.38", default-features = false, features = ["wayland", "x11"] }
+# Already built for eframe; here for the primary selection it leaves out.
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
 wayland-client = "0.31"
 wayland-backend = { version = "0.3", features = ["client_system"] }
 
