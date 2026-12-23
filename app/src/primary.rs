@@ -1,53 +1,75 @@
 //! The primary selection: what Linux terminals paste on a middle click, set
 //! by selecting text. It is apart from the clipboard Ctrl+C fills.
 //!
-//! Where the system has none (macOS), and in tests, which must not touch the
-//! desktop's, Relay's own last selection stands in.
+//! Where the system has none (macOS), Relay's own last selection stands in.
+//! Tests keep one per test: they must not touch the desktop's.
 
-use std::sync::{OnceLock, mpsc};
+#[cfg(not(test))]
+pub use worker::{read, set};
 
-enum Job {
-    Set(String),
-    Read(Box<dyn FnOnce(String) + Send>),
+#[cfg(test)]
+thread_local! {
+    static SELECTION: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
-/// Another program answers a read, whenever it likes: it happens on a thread
-/// of its own, never on the window's. The thread also keeps the selection
-/// alive for the programs that ask for it.
-fn worker() -> &'static mpsc::Sender<Job> {
-    static WORKER: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
-    WORKER.get_or_init(|| {
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut selection = backend::Selection::default();
-            for job in rx {
-                match job {
-                    Job::Set(text) => selection.set(text),
-                    Job::Read(then) => {
-                        if let Some(text) = selection.get().filter(|t| !t.is_empty()) {
-                            then(text);
+#[cfg(test)]
+pub fn set(text: String) {
+    SELECTION.set(text);
+}
+
+#[cfg(test)]
+pub fn read(then: impl FnOnce(String) + Send + 'static) {
+    then(SELECTION.with_borrow(Clone::clone));
+}
+
+#[cfg(not(test))]
+mod worker {
+    use super::backend;
+    use std::sync::{OnceLock, mpsc};
+
+    enum Job {
+        Set(String),
+        Read(Box<dyn FnOnce(String) + Send>),
+    }
+
+    /// Another program answers a read, whenever it likes: it happens on a thread
+    /// of its own, never on the window's. The thread also keeps the selection
+    /// alive for the programs that ask for it.
+    fn worker() -> &'static mpsc::Sender<Job> {
+        static WORKER: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
+        WORKER.get_or_init(|| {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let mut selection = backend::Selection::default();
+                for job in rx {
+                    match job {
+                        Job::Set(text) => selection.set(text),
+                        Job::Read(then) => {
+                            if let Some(text) = selection.get().filter(|t| !t.is_empty()) {
+                                then(text);
+                            }
                         }
                     }
                 }
-            }
-        });
-        tx
-    })
-}
-
-fn send(job: Job) {
-    if worker().send(job).is_err() {
-        log::warn!("the primary selection thread is gone");
+            });
+            tx
+        })
     }
-}
 
-pub fn set(text: String) {
-    send(Job::Set(text));
-}
+    fn send(job: Job) {
+        if worker().send(job).is_err() {
+            log::warn!("the primary selection thread is gone");
+        }
+    }
 
-/// Calls `then` with the selection, on another thread; never when it is empty.
-pub fn read(then: impl FnOnce(String) + Send + 'static) {
-    send(Job::Read(Box::new(then)));
+    pub fn set(text: String) {
+        send(Job::Set(text));
+    }
+
+    /// Calls `then` with the selection, on another thread; never when it is empty.
+    pub fn read(then: impl FnOnce(String) + Send + 'static) {
+        send(Job::Read(Box::new(then)));
+    }
 }
 
 #[cfg(all(target_os = "linux", not(test)))]
@@ -85,7 +107,7 @@ mod backend {
     }
 }
 
-#[cfg(any(test, not(target_os = "linux")))]
+#[cfg(all(not(target_os = "linux"), not(test)))]
 mod backend {
     #[derive(Default)]
     pub struct Selection(String);
