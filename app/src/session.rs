@@ -1,15 +1,15 @@
 //! Glue between a live terminal and the goal engine: a transcript tailer thread
 //! and an action runner that types into the PTY.
 
-use crate::term::PtyWriter;
+use crate::term::{PtyWriter, paste_bytes, plain_text};
 use relay_core::engine::{Action, Key};
 use relay_core::transcript::{TranscriptEvent, parse_line};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -24,6 +24,8 @@ pub enum Incoming {
     Stacked(String),
     /// Claude waits for the user: a permission prompt or a question.
     NeedsYou(String),
+    /// The terminal moved to another conversation (`/clear`, `/resume`).
+    Conversation(String),
     /// A milestone gate finished on its worker thread.
     Gate {
         milestone: i64,
@@ -86,23 +88,29 @@ fn default_runtime_dir() -> PathBuf {
 }
 
 /// Reads complete new lines of `path` past `offset`, keeping a partial line.
-fn read_new_lines(path: &PathBuf, offset: &mut u64, pending: &mut String) -> Vec<String> {
+/// Bytes and not text: a read can end inside a character.
+fn read_new_lines(path: &PathBuf, offset: &mut u64, pending: &mut Vec<u8>) -> Vec<String> {
     let Ok(mut f) = File::open(path) else {
         return Vec::new();
     };
+    // A file that shrank was written anew.
+    if f.metadata().is_ok_and(|m| m.len() < *offset) {
+        *offset = 0;
+        pending.clear();
+    }
     if f.seek(SeekFrom::Start(*offset)).is_err() {
         return Vec::new();
     }
-    let mut buf = String::new();
-    let Ok(n) = f.read_to_string(&mut buf) else {
+    let Ok(n) = f.read_to_end(pending) else {
         return Vec::new();
     };
     *offset += n as u64;
-    pending.push_str(&buf);
-    let complete = pending.rfind('\n').map(|i| i + 1).unwrap_or(0);
-    pending
-        .drain(..complete)
-        .collect::<String>()
+    let complete = pending
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .map_or(0, |i| i + 1);
+    let lines: Vec<u8> = pending.drain(..complete).collect();
+    String::from_utf8_lossy(&lines)
         .lines()
         .map(str::to_owned)
         .collect()
@@ -120,34 +128,58 @@ pub fn find_transcript(uuid: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// What a tailer follows: one session's transcript and inbox.
+pub struct Tail {
+    pub session_id: i64,
+    /// The Claude conversation, whose id names its transcript.
+    pub uuid: String,
+    pub inbox: PathBuf,
+    /// The terminal's process, to tell its hooks from a nested Claude's.
+    pub pid: u32,
+}
+
 /// Tails the session transcript from its current end (history is ignored, so a
 /// resumed session does not replay old goals) and forwards parsed events.
 pub fn spawn_tailer(
-    session_id: i64,
-    uuid: String,
-    inbox: PathBuf,
+    tail: Tail,
     tx: Sender<SessionEvent>,
     ctx: eframe::egui::Context,
     stop: Arc<AtomicBool>,
 ) {
     thread::spawn(move || {
+        let Tail {
+            session_id,
+            mut uuid,
+            inbox,
+            pid,
+        } = tail;
         let mut offset: u64 = find_transcript(&uuid)
             .and_then(|p| p.metadata().ok())
             .map(|m| m.len())
             .unwrap_or(0);
         let mut path: Option<PathBuf> = None;
-        let mut pending = String::new();
-        let (mut inbox_offset, mut inbox_pending) = (0u64, String::new());
+        let mut pending = Vec::new();
+        let (mut inbox_offset, mut inbox_pending) = (0u64, Vec::new());
         while !stop.load(Ordering::Relaxed) {
             thread::sleep(POLL);
-            let mut events: Vec<Incoming> =
-                read_new_lines(&inbox, &mut inbox_offset, &mut inbox_pending)
-                    .into_iter()
-                    .map(|l| match l.strip_prefix(crate::hook::NEEDS_MARK) {
-                        Some(msg) => Incoming::NeedsYou(msg.to_string()),
-                        None => Incoming::Stacked(l),
-                    })
-                    .collect();
+            let mut events = Vec::new();
+            for line in read_new_lines(&inbox, &mut inbox_offset, &mut inbox_pending) {
+                if let Some(msg) = line.strip_prefix(crate::hook::NEEDS_MARK) {
+                    events.push(Incoming::NeedsYou(msg.to_string()));
+                } else if let Some(at) = line.strip_prefix(crate::hook::CONVERSATION_MARK) {
+                    let moved = crate::hook::Conversation::parse(at)
+                        .filter(|c| c.id != uuid && c.is_from(pid));
+                    if let Some(c) = moved {
+                        uuid = c.id;
+                        path = Some(c.transcript);
+                        offset = c.length;
+                        pending.clear();
+                        events.push(Incoming::Conversation(uuid.clone()));
+                    }
+                } else {
+                    events.push(Incoming::Stacked(line));
+                }
+            }
             if path.is_none() {
                 path = find_transcript(&uuid);
             }
@@ -173,44 +205,71 @@ enum Job {
     Actions(Vec<Action>),
     /// Empty Claude's input box.
     Clear,
+    /// Enter for a prompt left in the input box, if the box is still there.
+    Enter,
     Raw(Vec<u8>),
 }
 
 /// Writes to one terminal strictly in order on its own thread. Separate
 /// threads per write let a Ctrl+U land inside a `/goal` being typed (between
 /// its text and its Enter), wiping it and leaving the leg running forever.
-pub struct InputQueue(std::sync::mpsc::Sender<Job>);
+pub struct InputQueue {
+    jobs: std::sync::mpsc::Sender<Job>,
+    /// Actions not carried out because a dialog had taken the input box's
+    /// place: whoever queued them must hold them until it is back.
+    refused: Arc<Mutex<Vec<Action>>>,
+}
 
 impl InputQueue {
     /// `screen` reads the terminal's visible text, to see Claude's input box.
     pub fn new(writer: PtyWriter, screen: impl Fn() -> String + Send + 'static) -> Self {
-        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        let (jobs, rx) = std::sync::mpsc::channel::<Job>();
+        let refused = Arc::new(Mutex::new(Vec::new()));
+        let give_back = refused.clone();
         // Ends when the queue (its session) is dropped.
         thread::spawn(move || {
             for job in rx {
                 match job {
-                    Job::Actions(actions) => run_now(&writer, &screen, actions),
+                    Job::Actions(actions) => {
+                        let write = |b: &[u8]| writer.write(b);
+                        let left = run_now(&write, &screen, actions);
+                        give_back
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .extend(left);
+                    }
+                    Job::Enter if input_box(&screen()).is_none() => {}
+                    Job::Enter => writer.write(b"\r"),
                     // The text Claude put back is the prompt just queued: clear at once.
-                    Job::Clear => clear_box(&writer, &screen, false),
+                    Job::Clear => clear_box(&|b: &[u8]| writer.write(b), &screen, false),
                     Job::Raw(bytes) => writer.write(&bytes),
                 }
             }
         });
-        Self(tx)
+        Self { jobs, refused }
+    }
+
+    /// Takes the actions a dialog kept from being typed.
+    pub fn take_refused(&self) -> Vec<Action> {
+        std::mem::take(&mut *self.refused.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    pub fn enter(&self) {
+        let _ = self.jobs.send(Job::Enter);
     }
 
     pub fn actions(&self, actions: Vec<Action>) {
         if !actions.is_empty() {
-            let _ = self.0.send(Job::Actions(actions));
+            let _ = self.jobs.send(Job::Actions(actions));
         }
     }
 
     pub fn clear(&self) {
-        let _ = self.0.send(Job::Clear);
+        let _ = self.jobs.send(Job::Clear);
     }
 
     pub fn raw(&self, bytes: &[u8]) {
-        let _ = self.0.send(Job::Raw(bytes.to_vec()));
+        let _ = self.jobs.send(Job::Raw(bytes.to_vec()));
     }
 }
 
@@ -232,7 +291,7 @@ const DRAFT_POLL: Duration = Duration::from_millis(250);
 /// one line of a wrapped prompt), stopping once the screen shows it empty.
 /// Text there may be the user's draft: it gets a moment to be sent first, and
 /// Claude Code keeps what is cleared for Ctrl+Y.
-fn clear_box(writer: &PtyWriter, screen: &impl Fn() -> String, draft_wait: bool) {
+fn clear_box(write: &impl Fn(&[u8]), screen: &impl Fn() -> String, draft_wait: bool) {
     let has_text = || input_box(&screen()).is_some_and(|t| !t.is_empty());
     let start = std::time::Instant::now();
     while draft_wait && has_text() && start.elapsed() < DRAFT_WAIT {
@@ -242,36 +301,51 @@ fn clear_box(writer: &PtyWriter, screen: &impl Fn() -> String, draft_wait: bool)
         if input_box(&screen()).is_none_or(|t| t.is_empty()) {
             return;
         }
-        writer.write(&[CLEAR_LINE]);
+        write(&[CLEAR_LINE]);
         thread::sleep(CLEAR_GAP);
     }
 }
 
-fn run_now(writer: &PtyWriter, screen: &impl Fn() -> String, actions: Vec<Action>) {
-    for a in actions {
-        // Leftover text in the input box would be glued to the prompt:
-        // "y e/goal ..." no longer starts with `/`, so the hook stacks it and
-        // the leg never runs. Claude Code keeps cleared text for Ctrl+Y.
-        if matches!(a, Action::Send(_)) {
-            clear_box(writer, screen, true);
-        }
+/// Carries the actions out in order. A dialog can open at any moment, while a
+/// draft is waited for or right after the text is typed, and Enter would then
+/// pick its default answer, such as allowing a command: nothing is typed
+/// without the input box on screen. Returns the actions left undone.
+fn run_now(
+    write: &impl Fn(&[u8]),
+    screen: &impl Fn() -> String,
+    actions: Vec<Action>,
+) -> Vec<Action> {
+    let mut actions = actions.into_iter();
+    while let Some(a) = actions.next() {
         match a {
-            Action::Send(text) if text.contains('\n') => {
-                // Bracketed paste keeps newlines from submitting early.
-                writer.write(format!("\x1b[200~{text}\x1b[201~").as_bytes());
-                thread::sleep(ENTER_DELAY);
-                writer.write(b"\r");
-            }
             Action::Send(text) => {
-                writer.write(text.as_bytes());
+                // Leftover text in the input box would be glued to the prompt:
+                // "y e/goal ..." no longer starts with `/`, so the hook stacks it and
+                // the leg never runs. Claude Code keeps cleared text for Ctrl+Y.
+                clear_box(write, screen, true);
+                if input_box(&screen()).is_none() {
+                    return std::iter::once(Action::Send(text)).chain(actions).collect();
+                }
+                if text.contains('\n') {
+                    // Bracketed paste keeps newlines from submitting early.
+                    write(&paste_bytes(&text, true));
+                } else {
+                    write(plain_text(&text).as_bytes());
+                }
                 thread::sleep(ENTER_DELAY);
-                writer.write(b"\r");
+                // The text waits in the box; Relay presses Enter for it once
+                // the dialog is gone (see `resend_stuck`).
+                if input_box(&screen()).is_none() {
+                    return actions.collect();
+                }
+                write(b"\r");
             }
-            Action::Key(Key::CtrlB) => writer.write(&[0x02]),
-            Action::Key(Key::Esc) => writer.write(&[0x1b]),
+            Action::Key(Key::CtrlB) => write(&[0x02]),
+            Action::Key(Key::Esc) => write(&[0x1b]),
             Action::WaitMs(ms) => thread::sleep(Duration::from_millis(ms)),
         }
     }
+    Vec::new()
 }
 
 /// The text in Claude's input box on a screen dump: the lines between the
@@ -297,7 +371,61 @@ pub fn input_box(screen: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{input_box, runtime_dir};
+    use super::{input_box, read_new_lines, run_now, runtime_dir};
+    use relay_core::engine::{Action, Key};
+    use std::cell::RefCell;
+
+    const BOX: &str = "\u{2500}\u{2500}\u{2500}\n\u{276f}\n\u{2500}\u{2500}\u{2500}\n";
+    const DIALOG: &str = " Do you want to proceed?\n \u{276f} 1. Yes";
+
+    /// Runs `actions` on a screen that turns into a dialog after `reads` looks.
+    fn typed(actions: Vec<Action>, reads: usize) -> (String, Vec<Action>) {
+        let out = RefCell::new(Vec::new());
+        let seen = RefCell::new(0);
+        let screen = || {
+            *seen.borrow_mut() += 1;
+            if *seen.borrow() > reads { DIALOG } else { BOX }.to_string()
+        };
+        let left = run_now(
+            &|b: &[u8]| out.borrow_mut().extend_from_slice(b),
+            &screen,
+            actions,
+        );
+        (String::from_utf8(out.into_inner()).unwrap(), left)
+    }
+
+    #[test]
+    fn a_dialog_never_gets_the_enter_of_a_prompt() {
+        let send = || vec![Action::Send("fix it".into())];
+        assert_eq!(typed(send(), usize::MAX), ("fix it\r".into(), vec![]));
+        // Open from the start: everything comes back.
+        assert_eq!(typed(send(), 0), (String::new(), send()));
+        // Opened at every later moment: no Enter.
+        for reads in 1..4 {
+            let (out, _) = typed(send(), reads);
+            assert!(!out.contains('\r'), "after {reads} reads: {out:?}");
+        }
+        // Stopping a leg still reaches the dialog.
+        let halt = vec![Action::Key(Key::Esc), Action::Send("/goal clear".into())];
+        assert_eq!(
+            typed(halt, 0),
+            ("\u{1b}".into(), vec![Action::Send("/goal clear".into())])
+        );
+    }
+
+    #[test]
+    fn a_line_cut_inside_a_character_is_read_whole_later() {
+        let file = std::env::temp_dir().join(format!("relay-cut-{}", std::process::id()));
+        let text = "uno\nmañana\n".as_bytes();
+        let cut = 7; // Inside the "ñ".
+        assert!(std::str::from_utf8(&text[..cut]).is_err());
+        let (mut offset, mut pending) = (0, Vec::new());
+        std::fs::write(&file, &text[..cut]).unwrap();
+        assert_eq!(read_new_lines(&file, &mut offset, &mut pending), ["uno"]);
+        std::fs::write(&file, text).unwrap();
+        assert_eq!(read_new_lines(&file, &mut offset, &mut pending), ["mañana"]);
+        let _ = std::fs::remove_file(&file);
+    }
 
     #[test]
     fn tests_never_use_the_folder_of_the_running_relay() {
@@ -318,5 +446,45 @@ mod tests {
         assert_eq!(input_box(empty).as_deref(), Some(""));
         let dialog = "\u{2500}\u{2500}\u{2500}\n Bash command\n Do you want to proceed?\n \u{276f} 1. Yes\n esc to cancel";
         assert_eq!(input_box(dialog), None);
+    }
+
+    #[test]
+    fn the_tailer_follows_the_terminal_to_a_new_conversation() {
+        use super::{Incoming, Tail, spawn_tailer};
+        use relay_core::transcript::TranscriptEvent;
+        let dir = runtime_dir();
+        let (inbox, transcript) = (dir.join("inbox-tail"), dir.join("new.jsonl"));
+        let prompt =
+            |t: &str| format!("{{\"type\":\"user\",\"message\":{{\"content\":\"{t}\"}}}}\n");
+        let old = prompt("before");
+        std::fs::write(&transcript, old.clone() + &prompt("after")).unwrap();
+        let moved = |parent: u32, id: &str| {
+            let v = serde_json::json!({
+                "id": id, "transcript": transcript, "length": old.len(), "parents": [parent],
+            });
+            format!("{}{v}\n", crate::hook::CONVERSATION_MARK)
+        };
+        // A nested Claude's hook comes first and must not be followed.
+        std::fs::write(&inbox, moved(8, "nested") + &moved(7, "new")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tail = Tail {
+            session_id: 1,
+            uuid: "no-such-uuid".into(),
+            inbox,
+            pid: 7,
+        };
+        spawn_tailer(tail, tx, Default::default(), stop.clone());
+        let next = || {
+            rx.recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap()
+                .event
+        };
+        assert!(matches!(next(), Incoming::Conversation(id) if id == "new"));
+        assert!(matches!(
+            next(),
+            Incoming::Transcript(TranscriptEvent::UserPrompt(p)) if p == "after"
+        ));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
