@@ -1703,6 +1703,10 @@ fn render_long_card() {
         .unwrap();
 }
 
+/// Frames a window with starting shells may need to settle: each piece a shell
+/// prints asks for another one, whenever it comes.
+const SHELL_STEPS: u64 = 200;
+
 /// Three projects with one shell each, in the order zeta, beta, alpha.
 fn three_projects() -> (App, [i64; 3]) {
     let store = Store::in_memory().unwrap();
@@ -1776,6 +1780,7 @@ fn moving_a_resting_project_leaves_the_active_ones_where_they_were_saved() {
 fn a_double_click_launches_only_the_session_under_it() {
     let (app, [zeta, beta, alpha]) = three_projects();
     let mut h = Harness::builder()
+        .with_max_steps(SHELL_STEPS)
         .with_size(egui::vec2(280.0, 520.0))
         .with_step_dt(0.05)
         .with_context_setup(crate::theme::install)
@@ -1841,6 +1846,7 @@ fn render_sidebar_status() {
 
 fn picker_window(app: App) -> Harness<'static, App> {
     let mut h = Harness::builder()
+        .with_max_steps(SHELL_STEPS)
         .with_size(egui::vec2(700.0, 520.0))
         .with_context_setup(crate::theme::install)
         .build_ui_state(|ui, app: &mut App| crate::sidebar::show(app, ui), app);
