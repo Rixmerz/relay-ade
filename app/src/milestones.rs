@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText};
@@ -163,6 +164,9 @@ impl App {
             return;
         };
         if m.state == State::Checking {
+            // A leg finished while the check runs, and that check may not
+            // have seen its work: check once more when it answers.
+            self.recheck.insert(milestone);
             return;
         }
         let Some((_, dir)) = self.store.session_place(session_id).ok().flatten() else {
@@ -199,6 +203,14 @@ impl App {
         let Ok(Some(m)) = self.store.milestone(gate.milestone) else {
             return;
         };
+        if self.recheck.remove(&m.id) {
+            let r = self
+                .store
+                .set_milestone_state(m.id, State::Open, m.fixes, None);
+            self.report(r);
+            self.start_gate(m.id, session_id);
+            return;
+        }
         let out = ms::outcome(gate.code, gate.via_hk_verify, &gate.output);
         let (state, fixes, leg) = ms::after_gate(m.fixes, &out, &m.name, &gate.check);
         let fixes = if state == State::Passed { 0 } else { fixes };
@@ -246,7 +258,7 @@ pub struct GateResult {
 /// `hk run` compacts the output and keeps the full log; without hk the
 /// command runs as is. `None` means it never started or timed out.
 fn run_gate(cmd: &str, via_hk_verify: bool, dir: &Path, limit: Duration) -> (Option<i32>, String) {
-    let mut c = if via_hk_verify {
+    let c = if via_hk_verify {
         let mut c = Command::new("hk");
         c.arg("verify").arg(dir);
         c
@@ -255,10 +267,18 @@ fn run_gate(cmd: &str, via_hk_verify: bool, dir: &Path, limit: Duration) -> (Opt
         c.args(["run", "--", "sh", "-c", cmd]);
         c
     } else {
-        let mut c = Command::new("sh");
-        c.args(["-c", cmd]);
-        c
+        shell(cmd)
     };
+    run_command(c, cmd, dir, limit)
+}
+
+fn shell(cmd: &str) -> Command {
+    let mut c = Command::new("sh");
+    c.args(["-c", cmd]);
+    c
+}
+
+fn run_command(mut c: Command, cmd: &str, dir: &Path, limit: Duration) -> (Option<i32>, String) {
     // Its own process group, so a timeout kills what hk started too.
     std::os::unix::process::CommandExt::process_group(&mut c, 0);
     c.current_dir(dir)
@@ -271,49 +291,67 @@ fn run_gate(cmd: &str, via_hk_verify: bool, dir: &Path, limit: Duration) -> (Opt
     };
     // Both pipes are read on their own threads so a chatty command cannot
     // fill one and stall.
-    let pipe = |r: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut s = String::new();
-            if let Some(mut r) = r {
-                let _ = r.read_to_string(&mut s);
-            }
-            s
-        })
-    };
-    let out = pipe(
-        child
-            .stdout
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-    );
-    let err = pipe(
-        child
-            .stderr
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-    );
+    let (out, out_done) = collect(child.stdout.take());
+    let (err, err_done) = collect(child.stderr.take());
     let start = Instant::now();
-    let code = loop {
+    let (code, timed_out) = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break status.code(),
-            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(300)),
-            _ => {
-                let _ = Command::new("kill")
-                    // `--` so the negative pid (the group) is not read as an option.
-                    .args(["-s", "KILL", "--", &format!("-{}", child.id())])
-                    .status();
+            Ok(Some(status)) => break (status.code(), false),
+            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(100)),
+            r => {
                 let _ = child.kill();
-                let _ = child.wait();
-                break None;
+                break (None, r.is_ok());
             }
         }
     };
-    let mut text = out.join().unwrap_or_default();
-    text.push_str(&err.join().unwrap_or_default());
-    if code.is_none() && start.elapsed() >= limit {
+    // What the command left behind (a server, a watcher) keeps the pipes
+    // open, and waiting for them to close could take for ever.
+    let _ = Command::new("kill")
+        // `--` so the negative pid (the group) is not read as an option.
+        .args(["-s", "KILL", "--", &format!("-{}", child.id())])
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.wait();
+    let last_words = Instant::now() + PIPE_GRACE;
+    for done in [out_done, err_done] {
+        let _ = done.recv_timeout(last_words.saturating_duration_since(Instant::now()));
+    }
+    let text = |b: &Mutex<Vec<u8>>| {
+        String::from_utf8_lossy(&b.lock().unwrap_or_else(PoisonError::into_inner)).into_owned()
+    };
+    let mut text = text(&out) + &text(&err);
+    if timed_out {
         text.push_str(&format!("\ntimed out after {} s", limit.as_secs()));
     }
     (code, text)
+}
+
+/// Time for a finished command's last output to arrive.
+const PIPE_GRACE: Duration = Duration::from_secs(2);
+/// Output kept per pipe; past it the oldest half goes, since errors come last.
+const OUTPUT_MAX: usize = 4 * 1024 * 1024;
+
+/// Reads a pipe on its own thread. The receiver hears once it closed.
+fn collect(
+    pipe: Option<impl Read + Send + 'static>,
+) -> (Arc<Mutex<Vec<u8>>>, std::sync::mpsc::Receiver<()>) {
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let (closed, done) = std::sync::mpsc::channel();
+    let into = kept.clone();
+    std::thread::spawn(move || {
+        let mut chunk = [0; 8192];
+        if let Some(mut pipe) = pipe {
+            while let Ok(n @ 1..) = pipe.read(&mut chunk) {
+                let mut all = into.lock().unwrap_or_else(PoisonError::into_inner);
+                all.extend_from_slice(&chunk[..n]);
+                if all.len() > OUTPUT_MAX {
+                    all.drain(..OUTPUT_MAX / 2);
+                }
+            }
+        }
+        let _ = closed.send(());
+    });
+    (kept, done)
 }
 
 impl App {
@@ -846,5 +884,42 @@ mod tests {
             "took {:?}",
             start.elapsed()
         );
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    fn gate(cmd: &str, limit: u64) -> (Option<i32>, String, Duration) {
+        let start = Instant::now();
+        let (code, out) = run_command(
+            shell(cmd),
+            cmd,
+            &std::env::temp_dir(),
+            Duration::from_secs(limit),
+        );
+        (code, out, start.elapsed())
+    }
+
+    #[test]
+    fn a_process_left_behind_does_not_hold_the_gate() {
+        let (code, out, took) = gate("echo ok; sleep 30 & true", 60);
+        assert_eq!((code, out.as_str()), (Some(0), "ok\n"));
+        assert!(took < Duration::from_secs(10), "took {took:?}");
+    }
+
+    #[test]
+    fn a_gate_past_its_limit_ends_and_says_so() {
+        let (code, out, took) = gate("echo start; sleep 30", 1);
+        assert_eq!(code, None);
+        assert!(out.contains("start") && out.contains("timed out"), "{out}");
+        assert!(took < Duration::from_secs(10), "took {took:?}");
+    }
+
+    #[test]
+    fn output_that_is_not_text_is_kept() {
+        let (code, out, _) = gate("printf 'a\\377b' >&2; exit 3", 10);
+        assert_eq!((code, out.as_str()), (Some(3), "a\u{fffd}b"));
     }
 }
