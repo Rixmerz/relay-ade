@@ -127,6 +127,14 @@ pub fn drain(app: &mut App) {
     app.control = Some(rx);
 }
 
+const NOT_OPEN: &str = "the session is not open";
+
+/// Whether this Relay runs on its own data folder, for tests: only there may
+/// a script do what is otherwise the user's to decide.
+fn is_test_instance() -> bool {
+    std::env::var_os(crate::DATA_DIR_ENV).is_some()
+}
+
 type Answer = Result<Value, String>;
 
 fn handle(app: &mut App, verb: &str, c: &Value) -> Answer {
@@ -170,6 +178,13 @@ fn handle(app: &mut App, verb: &str, c: &Value) -> Answer {
         "card" => card(app, c),
         "plan" => {
             let sid = session_arg(app, c)?;
+            // Swapping the draft under the user's pointer would get approved
+            // something they did not read.
+            if app.plan.is_some() {
+                return Err(
+                    "a plan already waits for the user; they approve or dismiss it first".into(),
+                );
+            }
             app.plan = Some(crate::plan::parse(sid, c)?);
             Ok(
                 json!({"ok": true, "note": "shown to the user as a draft; nothing is queued until they approve it"}),
@@ -184,6 +199,10 @@ fn handle(app: &mut App, verb: &str, c: &Value) -> Answer {
             other => Err(format!("unknown shift {other:?}; use do=start|end")),
         },
         "plan_approve" => {
+            // Its gates run as shell commands: approving is the user's click.
+            if !is_test_instance() {
+                return Err("only the user approves a plan, in Relay's window".into());
+            }
             let d = app.plan.take().ok_or("no plan is waiting")?;
             app.approve_plan(&d);
             Ok(json!({"ok": true}))
@@ -191,6 +210,9 @@ fn handle(app: &mut App, verb: &str, c: &Value) -> Answer {
         "autorun" => {
             let sid = session_arg(app, c)?;
             let on = c["on"].as_bool().ok_or("missing \"on\"")?;
+            if on && !app.is_live(sid) {
+                return Err(NOT_OPEN.into());
+            }
             let actions = app.board(sid).set_autorun(on);
             app.apply(sid, actions);
             Ok(json!({"autorun": on}))
@@ -209,7 +231,7 @@ fn handle(app: &mut App, verb: &str, c: &Value) -> Answer {
         "type" | "key" => terminal_input(app, verb, c),
         "screen" => {
             let sid = session_arg(app, c)?;
-            let live = app.live.get(&sid).ok_or("the session is not open")?;
+            let live = app.live.get(&sid).ok_or(NOT_OPEN)?;
             Ok(json!({"text": live.terminal.screen_text()}))
         }
         "" => Err("missing \"cmd\"".into()),
@@ -218,10 +240,15 @@ fn handle(app: &mut App, verb: &str, c: &Value) -> Answer {
 }
 
 fn session_arg(app: &App, c: &Value) -> Result<i64, String> {
-    c["session"]
+    let sid = c["session"]
         .as_i64()
         .or(app.selected)
-        .ok_or_else(|| "missing \"session\"".into())
+        .ok_or("missing \"session\"")?;
+    match app.store.session(sid) {
+        Ok(Some(_)) => Ok(sid),
+        Ok(None) => Err(format!("no session {sid}")),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 fn str_arg<'a>(c: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -276,7 +303,11 @@ fn card(app: &mut App, c: &Value) -> Answer {
         }
         other => return Err(format!("unknown card action {other:?}")),
     };
-    let refused = matches!(action, CardAction::SendNow(_)) && app.dialog_open(sid);
+    let passing = matches!(action, CardAction::SendNow(_));
+    if passing && !app.is_live(sid) {
+        return Err(NOT_OPEN.into());
+    }
+    let refused = passing && app.dialog_open(sid);
     board::run_action(app, sid, action);
     if refused {
         return Err(app.error.clone().unwrap_or_default());
@@ -286,7 +317,13 @@ fn card(app: &mut App, c: &Value) -> Answer {
 
 fn terminal_input(app: &mut App, verb: &str, c: &Value) -> Answer {
     let sid = session_arg(app, c)?;
-    let live = app.live.get(&sid).ok_or("the session is not open")?;
+    // An agent must not answer the permission prompts meant for the user.
+    // Esc and Ctrl+C only turn one down.
+    let turns_down = matches!(c["key"].as_str(), Some("esc" | "ctrl-c"));
+    if !turns_down && !is_test_instance() && app.is_live(sid) && app.dialog_open(sid) {
+        return Err("Claude waits for the user's answer in this session".into());
+    }
+    let live = app.live.get(&sid).ok_or(NOT_OPEN)?;
     let actions = if verb == "type" {
         let text = str_arg(c, "text")?;
         if c["enter"].as_bool().unwrap_or(true) {
@@ -352,7 +389,7 @@ fn session_state(app: &mut App, project: &str, path: &str, s: &relay_store::Sess
     let inbox = session::inbox_path(s.id);
     let flags = json!({
         "busy": hook::busy_flag(&inbox).exists(),
-        "sent_marker": std::fs::read_to_string(hook::sent_marker(&inbox)).ok(),
+        "sent_marks": std::fs::read_dir(hook::sent_marks(&inbox)).map_or(0, Iterator::count),
     });
     let b = app.board(s.id);
     let goals: Vec<Value> = b
@@ -382,6 +419,7 @@ pub fn describe(ev: &Incoming) -> String {
     match ev {
         Incoming::Transcript(t) => format!("event {t:?}"),
         Incoming::Stacked(t) => format!("stacked {t:?}"),
+        Incoming::Conversation(id) => format!("conversation is now {id}"),
         Incoming::NeedsYou(m) => format!("needs you {m:?}"),
         Incoming::Gate {
             milestone, code, ..
@@ -411,7 +449,7 @@ Commands (session defaults to the selected one):
   screen session=N                      the terminal's visible text
   --json '{"cmd":"plan","goal":G,"milestones":[{"name":N,"gate":CMD,"legs":[...]}]}'
                                         propose a plan; the user approves it
-  plan_approve                          approve the waiting plan (tests)
+  plan_approve                          approve the waiting plan (test instances only)
   shift do=start|end                    night shift; end shows its report
 
 Inside a Relay session, session defaults to that session.
