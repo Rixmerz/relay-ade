@@ -8,7 +8,7 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::search::{Match, RegexSearch};
-use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::term::{ClipboardType, Config, Term, TermMode};
 use alacritty_terminal::tty::{self, Options, Shell};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
 use eframe::egui::{self, Color32, FontId, Key, Modifiers, Pos2, Rect, Sense, Vec2};
@@ -16,7 +16,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 pub const FONT_SIZE: f32 = 14.0;
 const FONT_MIN: f32 = 9.0;
@@ -58,6 +58,7 @@ struct Listener {
     ctx: egui::Context,
     writer: Arc<OnceLock<EventLoopSender>>,
     exited: Arc<AtomicBool>,
+    copied: Arc<Mutex<Option<String>>>,
 }
 
 impl EventListener for Listener {
@@ -73,6 +74,22 @@ impl EventListener for Listener {
             TermEvent::Exit | TermEvent::ChildExit(_) => {
                 self.exited.store(true, Ordering::Relaxed);
                 self.ctx.request_repaint();
+            }
+            // A program copies (OSC 52). Reading the clipboard back stays off,
+            // or any output could take what the user copied elsewhere.
+            TermEvent::ClipboardStore(ClipboardType::Clipboard, text) => {
+                *self.copied.lock().unwrap_or_else(PoisonError::into_inner) = Some(text);
+                self.ctx.request_repaint();
+            }
+            TermEvent::ClipboardStore(ClipboardType::Selection, text) => {
+                crate::primary::set(text);
+            }
+            // Programs ask for the background to pick light or dark colors.
+            TermEvent::ColorRequest(index, reply) => {
+                if let Some(w) = self.writer.get() {
+                    let reply = reply(default_rgb(index));
+                    let _ = w.send(Msg::Input(Cow::Owned(reply.into_bytes())));
+                }
             }
             _ => {}
         }
@@ -104,6 +121,15 @@ pub struct Terminal {
     /// Wheel and trackpad movement not yet worth a whole line. A trackpad
     /// sends a fraction of a line per frame; rounding each one alone lost it.
     scroll_acc: f32,
+    /// What the program copied, until the window puts it on the clipboard.
+    copied: Arc<Mutex<Option<String>>>,
+    /// The button whose press the program was told about: it owns the pointer
+    /// until the release.
+    mouse_held: Option<u8>,
+    /// The last cell reported, so a move inside it says nothing.
+    mouse_cell: Option<Point>,
+    /// What an input method is composing, drawn at the cursor.
+    composing: String,
 }
 
 /// A URL or an existing path on screen, and the cells it covers.
@@ -138,10 +164,12 @@ impl Terminal {
         };
         let writer_slot = Arc::new(OnceLock::new());
         let exited = Arc::new(AtomicBool::new(false));
+        let copied = Arc::new(Mutex::new(None));
         let listener = Listener {
             ctx: ctx.clone(),
             writer: writer_slot.clone(),
             exited: exited.clone(),
+            copied: copied.clone(),
         };
         let config = Config {
             scrolling_history: 10_000,
@@ -176,7 +204,19 @@ impl Terminal {
             hover_link: None,
             link_menu: None,
             scroll_acc: 0.0,
+            copied,
+            mouse_held: None,
+            mouse_cell: None,
+            composing: String::new(),
         })
+    }
+
+    /// Text the program asked to put on the clipboard since the last call.
+    pub fn take_copied(&self) -> Option<String> {
+        self.copied
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 
     /// Scrolls the view back through history, as a user reading back does.
@@ -227,7 +267,8 @@ impl Terminal {
         if resp.clicked() || resp.drag_started() {
             resp.request_focus();
         }
-        let opened_menu = self.handle_link_click(ui, &resp, rect, cell);
+        let opened_menu = !self.report_mouse(ui, &resp, rect, cell)
+            && self.handle_link_click(ui, &resp, rect, cell);
         let size = Size {
             cols: (rect.width() / cell.x).floor().max(1.0) as usize,
             lines: (rect.height() / cell.y).floor().max(1.0) as usize,
@@ -259,6 +300,9 @@ impl Terminal {
             if !self.handle_shortcuts(ui) {
                 self.handle_input(ui);
             }
+            self.offer_ime(ui, rect, cell);
+        } else {
+            self.composing.clear();
         }
         self.hover_link = None;
         if resp.hovered() {
@@ -509,6 +553,10 @@ impl Terminal {
             return false;
         }
         self.handle_selection(resp, rect, cell);
+        if resp.middle_clicked() {
+            resp.request_focus();
+            self.paste_primary();
+        }
         match (pointer, link) {
             (Some(at), Some(link)) => {
                 self.link_menu = Some((at, link));
@@ -725,6 +773,12 @@ impl Terminal {
 
     /// Mouse drag selects text; a plain click clears the selection.
     fn handle_selection(&mut self, resp: &egui::Response, rect: Rect, cell: Vec2) {
+        if resp.drag_stopped() {
+            let text = self.term.lock().selection_to_string();
+            if let Some(text) = text.filter(|t| !t.is_empty()) {
+                crate::primary::set(text);
+            }
+        }
         let Some(pos) = resp.interact_pointer_pos() else {
             return;
         };
@@ -749,6 +803,108 @@ impl Terminal {
         }
     }
 
+    /// Tells a program that reads the mouse about presses, drags and
+    /// releases. Shift keeps the pointer for Relay, to select text as in any
+    /// terminal, and so does a link, for its menu. Returns whether the
+    /// program has the pointer.
+    fn report_mouse(
+        &mut self,
+        ui: &egui::Ui,
+        resp: &egui::Response,
+        rect: Rect,
+        cell: Vec2,
+    ) -> bool {
+        let (mode, scrolled) = {
+            let term = self.term.lock();
+            (*term.mode(), term.grid().display_offset() > 0)
+        };
+        if !mode.intersects(TermMode::MOUSE_MODE) {
+            self.mouse_held = None;
+            return false;
+        }
+        let mut owned = self.mouse_held.is_some();
+        for event in ui.input(|i| i.events.clone()) {
+            match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers,
+                } => {
+                    let Some(code) = button_code(button) else {
+                        continue;
+                    };
+                    let at = self.point_at(pos, rect, cell).0;
+                    if !pressed {
+                        if self.mouse_held == Some(code) {
+                            self.mouse_held = None;
+                            self.write(mouse_report(code, modifiers, at, mode, true));
+                        }
+                    } else if self.mouse_held.is_none()
+                        && resp.contains_pointer()
+                        && rect.contains(pos)
+                        && !modifiers.shift
+                        && !scrolled
+                        && self.link_menu.is_none()
+                        && self.link_at(pos, rect, cell).is_none()
+                    {
+                        owned = true;
+                        self.mouse_held = Some(code);
+                        self.mouse_cell = Some(at);
+                        self.write(mouse_report(code, modifiers, at, mode, false));
+                    }
+                }
+                egui::Event::PointerMoved(pos) => {
+                    let at = self.point_at(pos, rect, cell).0;
+                    let wanted = match self.mouse_held {
+                        Some(_) => mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION),
+                        None => {
+                            mode.contains(TermMode::MOUSE_MOTION) && resp.hovered() && !scrolled
+                        }
+                    };
+                    if wanted && self.mouse_cell != Some(at) {
+                        self.mouse_cell = Some(at);
+                        // 32 marks a move; 3 is "no button".
+                        let code = 32 + self.mouse_held.unwrap_or(3);
+                        let modifiers = ui.input(|i| i.modifiers);
+                        self.write(mouse_report(code, modifiers, at, mode, false));
+                    }
+                }
+                _ => {}
+            }
+        }
+        owned
+    }
+
+    /// Pastes the primary selection, as a middle click does in a terminal.
+    fn paste_primary(&self) {
+        let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+        let (term, writer) = (self.term.clone(), PtyWriter(self.writer.clone()));
+        crate::primary::read(move |text| {
+            term.lock().scroll_display(Scroll::Bottom);
+            writer.write(&paste_bytes(&text, bracketed));
+        });
+    }
+
+    /// Lets the input method (Japanese, Chinese, emoji pickers) compose here,
+    /// its window beside the cursor. Without this it stays off.
+    fn offer_ime(&self, ui: &egui::Ui, rect: Rect, cell: Vec2) {
+        let (at, offset) = {
+            let term = self.term.lock();
+            let grid = term.grid();
+            (grid.cursor.point, grid.display_offset() as i32)
+        };
+        let cursor_rect = cell_rect(at, offset, rect, cell);
+        ui.output_mut(|o| {
+            o.ime = Some(egui::output::IMEOutput {
+                purpose: egui::IMEPurpose::Terminal,
+                rect,
+                cursor_rect,
+                should_interrupt_composition: false,
+            });
+        });
+    }
+
     fn handle_input(&mut self, ui: &egui::Ui) {
         let mut events = ui.input(|i| i.events.clone());
         // Ctrl+C with text selected copies it; without a selection it stays SIGINT.
@@ -761,6 +917,14 @@ impl Terminal {
             ui.ctx().copy_text(text);
             self.term.lock().selection = None;
             events.retain(|e| !matches!(e, egui::Event::Copy));
+        }
+        for event in &events {
+            if let egui::Event::Ime(ime) = event {
+                self.composing = match ime {
+                    egui::ImeEvent::Preedit { text, .. } => text.clone(),
+                    _ => String::new(),
+                };
+            }
         }
         let mode = *self.term.lock().mode();
         let typed = input_bytes(&events, mode);
@@ -868,7 +1032,29 @@ impl Terminal {
             }
         }
         paint_cursor(&painter, &cursor, offset, rect, cell, focused);
+        if !self.composing.is_empty() {
+            let at = cell_rect(cursor.point, offset, rect, cell).min;
+            let font = term_font(self.font_size, Flags::empty());
+            let text = painter.layout_no_wrap(self.composing.clone(), font, FG());
+            // Kept inside the terminal when the cursor is near its right edge.
+            let x = at.x.min(rect.max.x - text.size().x).max(rect.min.x);
+            let area = Rect::from_min_size(Pos2::new(x, at.y), text.size());
+            painter.rect_filled(area, 0.0, crate::theme::RAISED());
+            let line = egui::Stroke::new(1.0, crate::theme::BATON());
+            painter.hline(area.x_range(), area.bottom() - 1.0, line);
+            painter.galley(area.min, text, FG());
+        }
     }
+}
+
+/// Where the cell `at` is drawn, with the view `offset` lines back.
+fn cell_rect(at: Point, offset: i32, rect: Rect, cell: Vec2) -> Rect {
+    let pos = rect.min
+        + Vec2::new(
+            at.column.0 as f32 * cell.x,
+            (at.line.0 + offset) as f32 * cell.y,
+        );
+    Rect::from_min_size(pos, cell)
 }
 
 fn paint_cursor(
@@ -882,12 +1068,7 @@ fn paint_cursor(
     if cursor.shape == CursorShape::Hidden {
         return;
     }
-    let Point {
-        line: Line(l),
-        column: Column(c),
-    } = cursor.point;
-    let pos = rect.min + Vec2::new(c as f32 * cell.x, (l + offset) as f32 * cell.y);
-    let r = Rect::from_min_size(pos, cell);
+    let r = cell_rect(cursor.point, offset, rect, cell);
     let color = crate::theme::BATON().gamma_multiply(0.7);
     if focused && cursor.shape == CursorShape::Block {
         painter.rect_filled(r, 0.0, color);
@@ -1168,14 +1349,38 @@ fn btw_panel_open(screen: &str) -> bool {
 /// it, the legacy byte form otherwise.
 fn wheel_report(lines: i32, at: Point, sgr: bool) -> Vec<u8> {
     let button = if lines > 0 { 64 } else { 65 };
+    cell_report(button, at, sgr, false)
+}
+
+/// The number a terminal gives each mouse button.
+fn button_code(button: egui::PointerButton) -> Option<u8> {
+    match button {
+        egui::PointerButton::Primary => Some(0),
+        egui::PointerButton::Middle => Some(1),
+        egui::PointerButton::Secondary => Some(2),
+        _ => None,
+    }
+}
+
+/// A press, move or release of the button `code`, as the program asked for it.
+fn mouse_report(code: u8, held: Modifiers, at: Point, mode: TermMode, release: bool) -> Vec<u8> {
+    let sgr = mode.contains(TermMode::SGR_MOUSE);
+    // The old form cannot say which button was released.
+    let code = if release && !sgr { 3 } else { code };
+    let keys = 4 * u8::from(held.shift) + 8 * u8::from(held.alt) + 16 * u8::from(held.ctrl);
+    cell_report(code + keys, at, sgr, release)
+}
+
+fn cell_report(button: u8, at: Point, sgr: bool, release: bool) -> Vec<u8> {
     let col = at.column.0 + 1;
     let row = (at.line.0.max(0) as usize) + 1;
     if sgr {
-        format!("\x1b[<{button};{col};{row}M").into_bytes()
+        let end = if release { 'm' } else { 'M' };
+        format!("\x1b[<{button};{col};{row}{end}").into_bytes()
     } else {
         // Raw bytes: past column 95 they are not UTF-8.
         let byte = |n: usize| u8::try_from(32 + n.min(223)).unwrap_or(255);
-        vec![0x1b, b'[', b'M', byte(button), byte(col), byte(row)]
+        vec![0x1b, b'[', b'M', 32 + button, byte(col), byte(row)]
     }
 }
 
@@ -1218,6 +1423,7 @@ fn input_bytes(events: &[egui::Event], mode: TermMode) -> Vec<Vec<u8>> {
             // Option composes characters instead.
             egui::Event::Text(t) if alt_key(events, i) => Some(format!("\x1b{t}").into_bytes()),
             egui::Event::Text(t) => Some(t.into_bytes()),
+            egui::Event::Ime(egui::ImeEvent::Commit(t)) => Some(plain_text(&t).into_bytes()),
             egui::Event::Paste(t) => {
                 Some(paste_bytes(&t, mode.contains(TermMode::BRACKETED_PASTE)))
             }
@@ -1378,6 +1584,19 @@ fn resolve(color: Color, colors: &alacritty_terminal::term::color::Colors, fg: b
     }
 }
 
+/// The theme's color `index`, for a program that asks. One the program set
+/// itself is not looked up: the question arrives with the terminal locked.
+fn default_rgb(index: usize) -> Rgb {
+    let none = alacritty_terminal::term::color::Colors::default();
+    let c = if index == NamedColor::Background as usize {
+        BG()
+    } else {
+        indexed(index, &none)
+    };
+    let [r, g, b, _] = c.to_array();
+    Rgb { r, g, b }
+}
+
 fn indexed(i: usize, colors: &alacritty_terminal::term::color::Colors) -> Color32 {
     if let Some(Rgb { r, g, b }) = colors[i] {
         return Color32::from_rgb(r, g, b);
@@ -1530,6 +1749,181 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         t
+    }
+
+    /// Whether the program's answer shows up before the deadline.
+    fn shows(t: &Terminal, text: &str) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if t.screen_text().contains(text) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[test]
+    fn mouse_reports_name_the_button_the_cell_and_the_keys() {
+        let at = Point::new(Line(2), Column(4));
+        let sgr = TermMode::SGR_MOUSE;
+        let report = |code, keys, mode, up| {
+            String::from_utf8(mouse_report(code, keys, at, mode, up)).unwrap()
+        };
+        assert_eq!(report(0, Modifiers::NONE, sgr, false), "\x1b[<0;5;3M");
+        assert_eq!(report(2, Modifiers::NONE, sgr, true), "\x1b[<2;5;3m");
+        assert_eq!(report(32, Modifiers::CTRL, sgr, false), "\x1b[<48;5;3M");
+        let old = TermMode::empty();
+        assert_eq!(report(0, Modifiers::NONE, old, false), "\x1b[M %#");
+        assert_eq!(report(0, Modifiers::NONE, old, true), "\x1b[M#%#");
+    }
+
+    fn on_screen(t: Terminal) -> egui_kittest::Harness<'static, Terminal> {
+        egui_kittest::Harness::builder()
+            .with_size(Vec2::new(700.0, 300.0))
+            .build_ui_state(
+                |ui, t: &mut Terminal| {
+                    crate::theme::install(ui.ctx());
+                    t.show(ui);
+                },
+                t,
+            )
+    }
+
+    fn press(
+        pos: Pos2,
+        button: egui::PointerButton,
+        pressed: bool,
+        held: Modifiers,
+    ) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: held,
+        }
+    }
+
+    /// Presses at the first point, moves to the second and releases there.
+    fn drag(
+        h: &mut egui_kittest::Harness<'static, Terminal>,
+        button: egui::PointerButton,
+        held: Modifiers,
+        x: [f32; 2],
+    ) {
+        let [from, to] = x.map(|x| Pos2::new(x, 30.0));
+        for e in [
+            egui::Event::PointerMoved(from),
+            press(from, button, true, held),
+            egui::Event::PointerMoved(to),
+            press(to, button, false, held),
+        ] {
+            h.event(e);
+            h.step();
+        }
+        h.step();
+    }
+
+    #[test]
+    fn a_program_that_reads_the_mouse_gets_the_drag_and_shift_selects() {
+        // What reaches the program is echoed on its screen.
+        let t = showing("\\033[?1002h\\033[?1006hhello world and more text", 80);
+        let mut h = on_screen(t);
+        h.step();
+        let left = egui::PointerButton::Primary;
+        drag(&mut h, left, Modifiers::NONE, [20.0, 120.0]);
+        assert!(shows(h.state(), "[<0;"), "{}", h.state().screen_text());
+        assert!(shows(h.state(), "[<32;"), "{}", h.state().screen_text());
+        assert!(shows(h.state(), "m"), "{}", h.state().screen_text());
+        assert!(h.state().term.lock().selection.is_none());
+        let before = h.state().screen_text();
+        drag(&mut h, left, Modifiers::SHIFT, [20.0, 120.0]);
+        let picked = h.state().term.lock().selection_to_string();
+        assert!(picked.is_some_and(|p| p.contains("lo wor")));
+        assert_eq!(h.state().screen_text(), before);
+    }
+
+    #[test]
+    fn a_middle_click_pastes_what_was_selected() {
+        let mut h = on_screen(showing("hello world and more text\\n", 80));
+        h.step();
+        drag(
+            &mut h,
+            egui::PointerButton::Primary,
+            Modifiers::NONE,
+            [20.0, 200.0],
+        );
+        let picked = h.state().term.lock().selection_to_string().unwrap();
+        assert!(picked.len() > 3, "{picked:?}");
+        drag(
+            &mut h,
+            egui::PointerButton::Middle,
+            Modifiers::NONE,
+            [20.0, 20.0],
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while h.state().screen_text().matches(picked.trim()).count() < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{}",
+                h.state().screen_text()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn an_input_method_composes_at_the_cursor() {
+        let mut h = on_screen(showing("ready", 80));
+        h.step();
+        drag(
+            &mut h,
+            egui::PointerButton::Primary,
+            Modifiers::NONE,
+            [20.0, 20.0],
+        );
+        let ime = h.output().platform_output.ime;
+        assert!(ime.is_some_and(|i| i.cursor_rect.min.x > 20.0));
+        h.event(egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: "nihon".into(),
+            active_range_chars: None,
+        }));
+        h.step();
+        assert_eq!(h.state().composing, "nihon");
+        h.event(egui::Event::Ime(egui::ImeEvent::Commit("done!".into())));
+        h.step();
+        assert_eq!(h.state().composing, "");
+        assert!(shows(h.state(), "readydone!"));
+    }
+
+    #[test]
+    fn a_program_can_copy_but_never_read_the_clipboard() {
+        let t = showing("\\033]52;c;aGVsbG8=\\007\\033]52;c;?\\007done", 80);
+        assert_eq!(t.take_copied().as_deref(), Some("hello"));
+        assert_eq!(t.take_copied(), None);
+        assert!(!t.screen_text().contains("52;"), "{}", t.screen_text());
+    }
+
+    #[test]
+    fn a_program_that_asks_gets_the_background_color() {
+        // The terminal echoes what a program does not read.
+        let t = showing("\\033]11;?\\007done", 80);
+        let Rgb { r, g, b } = default_rgb(NamedColor::Background as usize);
+        assert_eq!(Color32::from_rgb(r, g, b), BG());
+        let answer = format!("11;rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}");
+        assert!(shows(&t, &answer), "{}", t.screen_text());
+    }
+
+    #[test]
+    fn text_from_an_input_method_is_typed_once_composed() {
+        let ime = egui::Event::Ime;
+        let draft = egui::ImeEvent::Preedit {
+            text: "に".into(),
+            active_range_chars: None,
+        };
+        assert_eq!(sent(&[ime(draft)]), b"");
+        let done = egui::ImeEvent::Commit("日本".into());
+        assert_eq!(sent(&[ime(done)]), "日本".as_bytes());
     }
 
     fn found(t: &Terminal) -> Option<Match> {

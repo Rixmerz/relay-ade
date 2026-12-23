@@ -11,6 +11,7 @@ mod overview;
 mod palette;
 mod phone;
 mod plan;
+mod primary;
 mod resume;
 mod rewind;
 mod session;
@@ -1058,6 +1059,11 @@ impl App {
             self.apply(id, actions);
         }
         let mut next_check = None;
+        for l in self.live.values() {
+            if let Some(text) = l.terminal.take_copied() {
+                ctx.copy_text(text);
+            }
+        }
         for id in self.live_ids() {
             let limit: u64 = self
                 .store

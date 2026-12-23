@@ -190,6 +190,10 @@ are in good-practices-rules.
   selection and copy, find in scrollback. Links and `file:line` paths
   underline under the pointer; a click offers "Open in browser" or "Open" /
   "Show in file manager" / "Copy", Ctrl+click opens at once.
+  Programs that read the mouse get clicks and drags; hold Shift to select
+  text there. A middle click pastes the selected text, programs can copy to
+  the clipboard (also over ssh) but never read it, and input methods compose
+  at the cursor.
 - **Desktop notifications** when a leg finishes while Relay is in the
   background, and once when Claude waits on you. "Notify only when Claude
   needs you" (Projects ⋯) silences finished legs.
