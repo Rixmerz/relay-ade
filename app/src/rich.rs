@@ -7,6 +7,7 @@ use eframe::egui::{self, RichText};
 
 /// How long a copy button says it worked.
 const COPIED_SECS: f64 = 1.5;
+const BUTTON: egui::Vec2 = egui::vec2(48.0, 24.0);
 const FENCE: &str = "```";
 
 #[derive(Clone, PartialEq, Debug)]
@@ -34,6 +35,8 @@ enum Block<'a> {
 pub fn show(ui: &mut egui::Ui, text: &str) {
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
+        // Rows as tall as their text, or a list's mark sits above it.
+        ui.spacing_mut().interact_size.y = 0.0;
         for (i, block) in blocks(text).into_iter().enumerate() {
             draw(ui, i, block);
         }
@@ -49,7 +52,10 @@ pub fn copy_button(ui: &mut egui::Ui, salt: impl egui::AsIdSalt, text: &str) {
         .is_some_and(|at| now - at < COPIED_SECS);
     let label = if copied { "Copied" } else { "Copy" };
     let label = RichText::new(label).small().color(MUTED());
-    if ui.add(egui::Button::new(label).fill(SELECTED())).clicked() {
+    if ui
+        .add(egui::Button::new(label).fill(SELECTED()).min_size(BUTTON))
+        .clicked()
+    {
         ui.ctx().copy_text(text.to_string());
         ui.data_mut(|d| d.insert_temp(id, now));
         let again = std::time::Duration::from_secs_f64(COPIED_SECS);
@@ -93,8 +99,6 @@ fn draw(ui: &mut egui::Ui, i: usize, block: Block) {
 fn line(ui: &mut egui::Ui, text: &str, title: bool) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        // A row is as tall as its text, or a list's mark sits above it.
-        ui.spacing_mut().interact_size.y = 0.0;
         for (text, style) in spans(text) {
             let rich = RichText::new(&text).color(TEXT());
             match style {
@@ -129,8 +133,11 @@ fn link(ui: &mut egui::Ui, text: &str, url: &str) {
         crate::open_path(url);
         return;
     }
-    egui::Popup::menu(&resp).show(|ui| link_menu(ui, url));
-    resp.context_menu(|ui| link_menu(ui, url));
+    // One menu for both buttons: two on one widget close each other.
+    let asked = resp.clicked() || resp.secondary_clicked();
+    egui::Popup::menu(&resp)
+        .open_memory(asked.then_some(egui::SetOpenCommand::Toggle))
+        .show(|ui| link_menu(ui, url));
 }
 
 fn link_menu(ui: &mut egui::Ui, url: &str) {
