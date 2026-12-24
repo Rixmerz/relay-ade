@@ -239,6 +239,17 @@ fn handle(app: &mut App, verb: &str, c: &Value) -> Answer {
             let live = app.live.get(&sid).ok_or(NOT_OPEN)?;
             Ok(json!({"text": live.terminal.screen_text()}))
         }
+        "chat" => {
+            // It spends the user's Claude: only their own typing starts it.
+            if !is_test_instance() {
+                return Err("only the user writes in the chat, in Relay's window".into());
+            }
+            if let Some(text) = c["text"].as_str() {
+                let ctx = app.egui_ctx.clone().ok_or("the window has not drawn yet")?;
+                crate::chat::send(app, &ctx, text);
+            }
+            Ok(crate::chat::view(app))
+        }
         "chat_sessions" => Ok(crate::chat::sessions(app)),
         "chat_ask" => {
             // Named, never the one on screen: it types into that session.
@@ -501,6 +512,7 @@ Commands (session defaults to the selected one):
   --json '{"cmd":"plan","goal":G,"milestones":[{"name":N,"gate":CMD,"legs":[...]}]}'
                                         propose a plan; the user approves it
   plan_approve                          approve the oldest waiting plan (test instances only)
+  chat [text=T]                         write in the chat and read it (test instances only)
   chat_ask session=N text=Q             a question typed without queueing it; returns its number
   chat_answer ask=N                     its answer: waiting, answered or failed
   shift do=start|end                    night shift; end shows its report
