@@ -212,6 +212,11 @@ fn numbered(line: &str) -> Option<(&str, &str)> {
     digits.then_some((mark, item))
 }
 
+/// A line as it reads, without its marks and addresses.
+pub fn plain(line: &str) -> String {
+    spans(line).into_iter().map(|(text, _)| text).collect()
+}
+
 /// Splits a line at its links, `**` pairs and backtick pairs. A mark without
 /// its pair is text.
 fn spans(line: &str) -> Vec<Span> {
@@ -316,8 +321,14 @@ fn bare(text: &str) -> Option<Found> {
 mod tests {
     use super::*;
 
-    fn plain(t: &str) -> Span {
+    fn text(t: &str) -> Span {
         (t.into(), Style::Plain)
+    }
+
+    #[test]
+    fn a_plain_line_keeps_only_what_reads() {
+        let line = "Approve [pipeline #17](https://x.org/17) of **api**";
+        assert_eq!(plain(line), "Approve pipeline #17 of api");
     }
 
     fn to(t: &str, url: &str) -> Span {
@@ -329,14 +340,14 @@ mod tests {
         assert_eq!(
             spans("the **api** uses `cargo`, 2 ** 3"),
             [
-                plain("the "),
+                text("the "),
                 ("api".into(), Style::Bold),
-                plain(" uses "),
+                text(" uses "),
                 ("cargo".into(), Style::Code),
-                plain(", 2 ** 3")
+                text(", 2 ** 3")
             ]
         );
-        assert_eq!(spans("a ` b **"), [plain("a ` b **")]);
+        assert_eq!(spans("a ` b **"), [text("a ` b **")]);
     }
 
     #[test]
@@ -344,12 +355,9 @@ mod tests {
         let u = "https://x.org/results/17";
         assert_eq!(
             spans(&format!("see [pipeline #17]({u}), paused")),
-            [plain("see "), to("pipeline #17", u), plain(", paused")]
+            [text("see "), to("pipeline #17", u), text(", paused")]
         );
-        assert_eq!(
-            spans(&format!("({u}).")),
-            [plain("("), to(u, u), plain(").")]
-        );
+        assert_eq!(spans(&format!("({u}).")), [text("("), to(u, u), text(").")]);
         assert_eq!(
             spans(&format!("**[PR #9]({u}) ready**")),
             [to("PR #9", u), (" ready".into(), Style::Bold)]
@@ -365,7 +373,7 @@ mod tests {
             "x[0](y)",
             "https://",
         ] {
-            assert_eq!(spans(t), [plain(t)], "{t}");
+            assert_eq!(spans(t), [text(t)], "{t}");
         }
     }
 

@@ -116,7 +116,7 @@ fn tools() -> Value {
             "description": "Adds one item to the user's to-do list, shown beside the chat. Only when the user asks for it or agrees.",
             "inputSchema": {"type": "object", "required": ["text"], "properties": {
                 "text": {"type": "string", "description": "One short task in the user's language, with its link as [text](https://...) if it has one"},
-                "session": {"type": "integer", "description": "The session it is about"},
+                "session": {"type": "integer", "description": "The id of the session it is about; give it whenever there is one"},
                 "due": {"type": "string", "description": "A day as YYYY-MM-DD, only if the user gave one"},
             }},
         },

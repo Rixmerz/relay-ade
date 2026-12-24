@@ -434,11 +434,16 @@ fn tool_note(app: &App, name: &str, input: &Value) -> String {
     }
     if name.ends_with("add_todo") {
         let text = input["text"].as_str().unwrap_or_default();
-        return format!("Added to your to-do list: {}", clip(text, 200));
+        return format!(
+            "Added to your to-do list: {}",
+            clip(&rich::plain(text), 200)
+        );
     }
     if name.ends_with("update_todo") {
         let text = input["id"].as_i64().and_then(|id| app.store.todo(id).ok()?);
-        let text = text.map(|t| clip(&t.text, 200)).unwrap_or_default();
+        let text = text
+            .map(|t| clip(&rich::plain(&t.text), 200))
+            .unwrap_or_default();
         let what = if input["done"] == true {
             "Marked done"
         } else {
