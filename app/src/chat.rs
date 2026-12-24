@@ -44,9 +44,10 @@ const SYSTEM: &str = "You are the chat inside Relay, a desktop app where the use
 Answer in the language the user writes in. Be brief and concrete: short bullets grouped by project, naming the session. Use only bold, bullets, headings and inline code; never tables.
 
 How to find out:
-1. Call `sessions` first whenever the answer depends on what is happening now. Its state changes between messages, so do not reuse an old result.
-2. Read `session_history` for the sessions that matter.
-3. Use `ask_sessions` only when those two do not settle it, or when the user tells you to ask. A question interrupts a session and costs it a turn over its whole context: ask few sessions, one precise question each.
+1. Each message starts with a <relay-now> block that Relay writes: the time, and every session with its id and state at that moment. It is the truth about what is open or working now, and it replaces every earlier block and tool result. Do not mention the block.
+2. Call `sessions` for their legs: what runs, what is queued, what finished. Call it again in each message that needs it.
+3. Read `session_history` for the sessions that matter.
+4. Use `ask_sessions` only when those do not settle it, or when the user tells you to ask. A question interrupts a session and costs it a turn over its whole context: ask few sessions, one precise question each.
 
 Rules:
 - Say what you know from a session's own words and what you deduce. A session saying that something is deployed is its claim, not a check of yours.
@@ -154,6 +155,10 @@ fn load(app: &mut App) {
     app.chat.messages = Some(messages);
 }
 
+fn as_json(m: &Message) -> Value {
+    json!({"who": m.who.key(), "text": m.text})
+}
+
 fn push(app: &mut App, who: Who, text: &str) {
     load(app);
     let Some(list) = &mut app.chat.messages else {
@@ -165,10 +170,7 @@ fn push(app: &mut App, who: Who, text: &str) {
     });
     let extra = list.len().saturating_sub(KEPT);
     list.drain(..extra);
-    let saved: Vec<Value> = list
-        .iter()
-        .map(|m| json!({"who": m.who.key(), "text": m.text}))
-        .collect();
+    let saved: Vec<Value> = list.iter().map(as_json).collect();
     let r = app.store.set_setting(LOG, &Value::from(saved).to_string());
     app.report(r);
 }
@@ -222,16 +224,38 @@ fn args(conversation: &str, resume: bool, model: &str, effort: &str, relay: &str
     .to_vec()
 }
 
-fn send(app: &mut App, ctx: &egui::Context, text: &str) {
+pub fn send(app: &mut App, ctx: &egui::Context, text: &str) {
     let text = text.trim();
     if text.is_empty() || app.chat.run.is_some() {
         return;
     }
     push(app, Who::You, text);
-    match launch(app, ctx, text) {
+    let message = format!("{}\n\n{text}", now_block(app));
+    match launch(app, ctx, &message) {
         Ok(run) => app.chat.run = Some(run),
         Err(e) => push(app, Who::Note, &format!("Claude did not start: {e}")),
     }
+}
+
+/// What is open and working as the message leaves. Told and not left to a tool:
+/// Claude would answer from what it read earlier in the conversation.
+fn now_block(app: &mut App) -> String {
+    let now = jiff::ZonedDateTime::now().strftime("%a %Y-%m-%d %H:%M");
+    let mut lines = vec![format!("<relay-now>\n{now}")];
+    for (id, name) in app.all_sessions() {
+        let state = match app.state(id) {
+            SessionState::Stopped => "closed",
+            other => other.label(),
+        };
+        let seen = if app.selected == Some(id) {
+            ", on the user's screen"
+        } else {
+            ""
+        };
+        lines.push(format!("{id}: {name}: {state}{seen}"));
+    }
+    lines.push("</relay-now>".into());
+    lines.join("\n")
 }
 
 fn launch(app: &mut App, ctx: &egui::Context, text: &str) -> Result<Run, String> {
@@ -397,6 +421,14 @@ fn tool_note(app: &App, name: &str, input: &Value) -> String {
         return "Waiting for an answer".into();
     }
     "Looking at the sessions".into()
+}
+
+/// The conversation as it stands, for `relay ctl chat`.
+pub fn view(app: &mut App) -> Value {
+    load(app);
+    let messages = app.chat.messages.iter().flatten().map(as_json);
+    let doing = app.chat.run.as_ref().map(|r| r.doing.clone());
+    json!({"messages": messages.collect::<Vec<Value>>(), "doing": doing})
 }
 
 // ---- What the chat's tools ask of the running Relay (see `control`) ----
@@ -791,6 +823,20 @@ impl ChatState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_message_carries_the_state_of_every_session() {
+        let store = relay_store::Store::in_memory().unwrap();
+        let p = store.add_project("shop").unwrap();
+        let r = store.add_route(p, "/tmp").unwrap();
+        let sid = store.add_session(r, "api", None).unwrap();
+        let mut app = App::new(store);
+        app.selected = Some(sid);
+        let block = now_block(&mut app);
+        let line = format!("{sid}: shop / tmp / api: closed, on the user's screen");
+        assert!(block.lines().any(|l| l == line), "{block}");
+        assert!(block.starts_with("<relay-now>") && block.ends_with("</relay-now>"));
+    }
 
     #[test]
     fn marks_become_styles_and_unpaired_ones_stay() {
