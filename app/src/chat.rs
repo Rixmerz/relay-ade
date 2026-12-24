@@ -6,8 +6,8 @@
 //! gets no built-in tool, hook, plugin or `CLAUDE.md`: only the tools of
 //! [`crate::chat_tools`], which read the sessions and ask them questions.
 
-use crate::theme::{self, BATON_TEXT, MUTED, RAISED, SELECTED, TEXT, TEXT_2};
-use crate::{App, SessionState, session};
+use crate::theme::{self, MUTED, RAISED, TEXT, TEXT_2};
+use crate::{App, SessionState, rich, session};
 use eframe::egui::{self, RichText};
 use relay_core::ask::{Answer, Asks};
 use relay_core::engine::{Action, GoalStatus};
@@ -41,7 +41,7 @@ const STARTERS: [&str; 3] = [
 
 const SYSTEM: &str = "You are the chat inside Relay, a desktop app where the user runs several Claude Code sessions at once. You help the user organize the day: what each session is doing, what got done, what is pending, what waits on the user.
 
-Answer in the language the user writes in. Be brief and concrete: short bullets grouped by project, naming the session. Use only bold, bullets, headings and inline code; never tables.
+Answer in the language the user writes in. Be brief and concrete: short bullets grouped by project, naming the session. Use only bold, bullets, numbered lists, headings, inline code and links; never tables. Write every pull request, pipeline, ticket or page whose address you know as a link, [PR #9](https://...), and never invent an address. Put text the user would paste into a session or a message in a ``` block of its own: it gets a copy button.
 
 How to find out:
 1. Each message starts with a <relay-now> block that Relay writes: the time, and every session with its id and state at that moment. It is the truth about what is open or working now, and it replaces every earlier block and tool result. Do not mention the block.
@@ -603,7 +603,7 @@ fn conversation(app: &App, ui: &mut egui::Ui) -> Option<String> {
     }
     ui.set_max_width(TEXT_W.min(ui.available_width()));
     ui.spacing_mut().item_spacing.y = 10.0;
-    for m in messages {
+    for (i, m) in messages.iter().enumerate() {
         match m.who {
             Who::You => {
                 egui::Frame::new()
@@ -614,7 +614,12 @@ fn conversation(app: &App, ui: &mut egui::Ui) -> Option<String> {
                         ui.add(egui::Label::new(RichText::new(&m.text).color(TEXT())).wrap());
                     });
             }
-            Who::Claude => rich(ui, &m.text),
+            Who::Claude => {
+                ui.push_id(i, |ui| {
+                    rich::show(ui, &m.text);
+                    rich::copy_button(ui, "copy-answer", &m.text);
+                });
+            }
             Who::Note => {
                 let text = RichText::new(&m.text).small().color(MUTED());
                 ui.add(egui::Label::new(text).wrap());
@@ -623,7 +628,7 @@ fn conversation(app: &App, ui: &mut egui::Ui) -> Option<String> {
     }
     if let Some(run) = &app.chat.run {
         if !run.partial.trim().is_empty() {
-            rich(ui, &run.partial);
+            rich::show(ui, &run.partial);
         }
         ui.horizontal(|ui| {
             theme::spinner(ui);
@@ -694,106 +699,6 @@ fn input(app: &mut App, ui: &mut egui::Ui) -> Option<String> {
     send.then(|| std::mem::take(&mut app.chat.draft))
 }
 
-/// Claude's text with the little Markdown it is told to use: headings,
-/// bullets, bold and inline code. Anything else shows as written.
-fn rich(ui: &mut egui::Ui, text: &str) {
-    let resp = ui
-        .vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
-            for line in text.lines() {
-                rich_line(ui, line);
-            }
-        })
-        .response;
-    resp.interact(egui::Sense::click()).context_menu(|ui| {
-        if ui.button("Copy answer").clicked() {
-            ui.ctx().copy_text(text.to_string());
-            ui.close();
-        }
-    });
-}
-
-fn rich_line(ui: &mut egui::Ui, line: &str) {
-    let body = line.trim_start();
-    let indent = (line.len() - body.len()).min(8) as f32 * 6.0;
-    if body.is_empty() {
-        ui.add_space(4.0);
-    } else if let Some(title) = heading(body) {
-        ui.add_space(4.0);
-        ui.add(egui::Label::new(spans(title, true)).wrap());
-    } else if let Some(item) = body.strip_prefix("- ").or_else(|| body.strip_prefix("* ")) {
-        ui.horizontal_top(|ui| {
-            ui.add_space(indent);
-            ui.label(RichText::new("•").color(MUTED()));
-            ui.add(egui::Label::new(spans(item, false)).wrap());
-        });
-    } else {
-        ui.add(egui::Label::new(spans(body, false)).wrap());
-    }
-}
-
-fn heading(line: &str) -> Option<&str> {
-    let title = line.trim_start_matches('#');
-    let level = line.len() - title.len();
-    title.strip_prefix(' ').filter(|_| (1..=6).contains(&level))
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Style {
-    Plain,
-    Bold,
-    Code,
-}
-
-/// Splits a line at its `**` and backtick pairs; an unpaired mark is text.
-fn styled(line: &str) -> Vec<(&str, Style)> {
-    let mut out = Vec::new();
-    let mut rest = line;
-    while !rest.is_empty() {
-        let next = [("**", Style::Bold), ("`", Style::Code)]
-            .into_iter()
-            .filter_map(|(mark, style)| {
-                let start = rest.find(mark)?;
-                let inner = &rest[start + mark.len()..];
-                let len = inner.find(mark).filter(|n| *n > 0)?;
-                Some((start, mark.len(), len, style))
-            })
-            .min_by_key(|(start, ..)| *start);
-        let Some((start, mark, len, style)) = next else {
-            out.push((rest, Style::Plain));
-            break;
-        };
-        if start > 0 {
-            out.push((&rest[..start], Style::Plain));
-        }
-        let from = start + mark;
-        out.push((&rest[from..from + len], style));
-        rest = &rest[from + len + mark..];
-    }
-    out
-}
-
-fn spans(line: &str, title: bool) -> egui::text::LayoutJob {
-    let body = egui::FontId::proportional(14.0);
-    let mut job = egui::text::LayoutJob::default();
-    for (text, style) in styled(line) {
-        let (font_id, color, background) = match style {
-            Style::Code => (egui::FontId::monospace(13.0), BATON_TEXT(), SELECTED()),
-            Style::Bold => (theme::title(14.0), TEXT(), egui::Color32::TRANSPARENT),
-            Style::Plain if title => (theme::title(15.0), TEXT(), egui::Color32::TRANSPARENT),
-            Style::Plain => (body.clone(), TEXT(), egui::Color32::TRANSPARENT),
-        };
-        let format = egui::TextFormat {
-            font_id,
-            color,
-            background,
-            ..Default::default()
-        };
-        job.append(text, 0.0, format);
-    }
-    job
-}
-
 #[cfg(test)]
 impl ChatState {
     /// A conversation on screen, for tests that look at the view.
@@ -812,7 +717,7 @@ impl ChatState {
                 ),
                 m(
                     Who::Claude,
-                    "## relay\n- **backend**: the login endpoint is on `feat/login`, with its tests passing. It waits for your review.\n- **frontend**: nothing pending.\n\n## notes\n- **docs** is closed; its last work was on **Tuesday**.\n\nStart with the review: `frontend` depends on it.",
+                    "## relay\n- **backend**: the login endpoint is on `feat/login`, with its tests passing. It waits for your review.\n- **frontend**: nothing pending.\n\n## notes\n- **docs** is closed; its last work was on **Tuesday**.\n\n1. Approve [pipeline #17](https://example.com/pipelines/17).\n2. Review [PR #9](https://example.com/pull/9): `frontend` depends on it.\n\nYou can send this to **backend**:\n```\nMerge feat/login once pipeline #17 is green, and tell me when it is in production.\n```",
                 ),
             ]),
             ..Self::default()
@@ -836,24 +741,6 @@ mod tests {
         let line = format!("{sid}: shop / tmp / api: closed, on the user's screen");
         assert!(block.lines().any(|l| l == line), "{block}");
         assert!(block.starts_with("<relay-now>") && block.ends_with("</relay-now>"));
-    }
-
-    #[test]
-    fn marks_become_styles_and_unpaired_ones_stay() {
-        use Style::{Bold, Code, Plain};
-        assert_eq!(
-            styled("the **api** uses `cargo`, 2 ** 3"),
-            [
-                ("the ", Plain),
-                ("api", Bold),
-                (" uses ", Plain),
-                ("cargo", Code),
-                (", 2 ** 3", Plain)
-            ]
-        );
-        assert_eq!(styled("a ` b **"), [("a ` b **", Plain)]);
-        assert_eq!(heading("## Today"), Some("Today"));
-        assert_eq!(heading("#4 is merged"), None);
     }
 
     #[test]

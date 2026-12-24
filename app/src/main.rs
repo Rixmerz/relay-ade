@@ -16,6 +16,7 @@ mod plan;
 mod primary;
 mod resume;
 mod rewind;
+mod rich;
 mod session;
 mod shift;
 mod sidebar;
