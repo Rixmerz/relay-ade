@@ -2958,6 +2958,45 @@ fn the_chat_sees_every_session_and_asks_only_open_ones() {
 }
 
 #[test]
+fn an_answer_is_copied_whole_and_a_text_to_paste_on_its_own() {
+    let (store, a) = busy_day();
+    let mut app = App::new(store);
+    app.selected = Some(a);
+    app.chat = crate::chat::ChatState::sample();
+    let mut h = big_window(app);
+    // The link shows its text, not its address.
+    h.get_by_label("pipeline #17");
+    let copied = |h: &mut Harness<'static, App>, nth: usize| {
+        h.get_all_by_label("Copy").nth(nth).unwrap().click();
+        h.step();
+        let mut said = h.output().platform_output.commands.iter();
+        said.find_map(|c| match c {
+            egui::OutputCommand::CopyText(t) => Some(t.clone()),
+            _ => None,
+        })
+    };
+    // From top to bottom: the block inside the answer, then the answer.
+    let block = copied(&mut h, 0).unwrap();
+    assert!(block.starts_with("Merge feat/login"), "{block}");
+    // The button says so from the next frame on.
+    h.step();
+    h.get_by_label("Copied");
+    let whole = copied(&mut h, 0).unwrap();
+    assert!(
+        whole.contains("[PR #9](https://example.com/pull/9)"),
+        "{whole}"
+    );
+    // A click on a link offers to copy its address.
+    h.get_by_label("PR #9").click();
+    h.run_steps(3);
+    h.get_by_label("Copy link").click();
+    h.step();
+    let commands = &h.output().platform_output.commands;
+    let address = egui::OutputCommand::CopyText("https://example.com/pull/9".into());
+    assert!(commands.contains(&address), "{commands:?}");
+}
+
+#[test]
 #[ignore = "renders with wgpu; run by hand"]
 fn render_chat() {
     let (store, a) = busy_day();

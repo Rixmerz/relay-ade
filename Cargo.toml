@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/relay-core", "crates/relay-store", "app"]
 
 [workspace.package]
-version = "0.2.20"
+version = "0.2.21"
 edition = "2024"
 license = "MIT"
 
