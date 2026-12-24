@@ -161,10 +161,10 @@ are in good-practices-rules.
   asked. It never asks a session that shows a dialog or where you are
   writing. It has no other tool: it cannot run commands, edit files or queue
   legs, and it loads none of your hooks, plugins or `CLAUDE.md`. Sonnet at low
-  effort by default; pick the model and effort at the top. Links open in
-  the browser (right click copies them), and each answer, and each text meant
-  for a session, has a Copy button. A question costs
-  the asked session one turn over its whole context, so the chat reads first
+  effort by default; pick the model and effort at the top. Clicking a
+  link offers to copy or open it (Ctrl+click opens it), and each answer, and
+  each text meant for a session, has a Copy button. A question costs the
+  asked session one turn over its whole context, so the chat reads first
   and asks last.
 - **Milestones** (Ctrl+Shift+M): a project's legs grouped into steps on a
   track. Relay reads the folder (Cargo.toml, package.json, a Shopify theme,

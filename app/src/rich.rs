@@ -49,7 +49,7 @@ pub fn copy_button(ui: &mut egui::Ui, salt: impl egui::AsIdSalt, text: &str) {
         .is_some_and(|at| now - at < COPIED_SECS);
     let label = if copied { "Copied" } else { "Copy" };
     let label = RichText::new(label).small().color(MUTED());
-    if ui.add(egui::Button::new(label)).clicked() {
+    if ui.add(egui::Button::new(label).fill(SELECTED())).clicked() {
         ui.ctx().copy_text(text.to_string());
         ui.data_mut(|d| d.insert_temp(id, now));
         let again = std::time::Duration::from_secs_f64(COPIED_SECS);
@@ -93,6 +93,8 @@ fn draw(ui: &mut egui::Ui, i: usize, block: Block) {
 fn line(ui: &mut egui::Ui, text: &str, title: bool) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
+        // A row is as tall as its text, or a list's mark sits above it.
+        ui.spacing_mut().interact_size.y = 0.0;
         for (text, style) in spans(text) {
             let rich = RichText::new(&text).color(TEXT());
             match style {
@@ -122,19 +124,24 @@ fn link(ui: &mut egui::Ui, text: &str, url: &str) {
         .add(egui::Label::new(shown).sense(egui::Sense::click()))
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(url);
-    if resp.clicked() {
+    // As in the terminal: a click offers what to do, Ctrl+click opens at once.
+    if resp.clicked() && ui.input(|i| i.modifiers.command) {
         crate::open_path(url);
+        return;
     }
-    resp.context_menu(|ui| {
-        if ui.button("Open in browser").clicked() {
-            crate::open_path(url);
-            ui.close();
-        }
-        if ui.button("Copy link").clicked() {
-            ui.ctx().copy_text(url.to_string());
-            ui.close();
-        }
-    });
+    egui::Popup::menu(&resp).show(|ui| link_menu(ui, url));
+    resp.context_menu(|ui| link_menu(ui, url));
+}
+
+fn link_menu(ui: &mut egui::Ui, url: &str) {
+    if ui.button("Copy link").clicked() {
+        ui.ctx().copy_text(url.to_string());
+        ui.close();
+    }
+    if ui.button("Open in browser").clicked() {
+        crate::open_path(url);
+        ui.close();
+    }
 }
 
 fn blocks(text: &str) -> Vec<Block<'_>> {

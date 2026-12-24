@@ -2978,12 +2978,22 @@ fn an_answer_is_copied_whole_and_a_text_to_paste_on_its_own() {
     // From top to bottom: the block inside the answer, then the answer.
     let block = copied(&mut h, 0).unwrap();
     assert!(block.starts_with("Merge feat/login"), "{block}");
+    // The button says so from the next frame on.
+    h.step();
     h.get_by_label("Copied");
     let whole = copied(&mut h, 0).unwrap();
     assert!(
         whole.contains("[PR #9](https://example.com/pull/9)"),
         "{whole}"
     );
+    // A click on a link offers to copy its address.
+    h.get_by_label("PR #9").click();
+    h.run_steps(3);
+    h.get_by_label("Copy link").click();
+    h.step();
+    let commands = &h.output().platform_output.commands;
+    let address = egui::OutputCommand::CopyText("https://example.com/pull/9".into());
+    assert!(commands.contains(&address), "{commands:?}");
 }
 
 #[test]
