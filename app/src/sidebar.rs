@@ -4,6 +4,7 @@ use crate::App;
 use crate::theme::{self, BATON, BRICK, DONE, LINE_FIELD, MUTED, RAISED, TEXT, TEXT_2};
 use eframe::egui::{self, RichText, Sense, Stroke, vec2};
 use relay_core::engine::GoalStatus;
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 /// A delete stays armed this long, waiting for its confirming click.
@@ -37,6 +38,8 @@ pub struct SidebarState {
     pub(crate) focus_filter: bool,
     /// The filter stays shown while it has focus, at any sidebar size.
     filter_open: bool,
+    /// Dates read from the transcripts, for the sessions to fold.
+    pub(crate) dates: crate::quiet::Dates,
 }
 
 /// The filter field appears once the sidebar holds this many sessions.
@@ -279,6 +282,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     app.report(r);
                 }
                 ui.separator();
+                crate::quiet::menu(app, ui);
+                ui.separator();
                 crate::update::menu_row(app, ui);
             });
             if ui.add(plus).on_hover_text("New project").clicked() {
@@ -310,29 +315,61 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         theme::empty_state(ui, "No project or session matches.");
         return;
     }
+    // A search looks everywhere, folded or not.
+    let quiet = if q.is_empty() {
+        crate::quiet::sessions(app)
+    } else {
+        HashSet::new()
+    };
+    // A project folds whole once all its sessions do.
+    let (resting, projects): (Vec<_>, Vec<_>) = projects.into_iter().partition(|p| {
+        let ids = session_ids_of_project(app, p.id);
+        !ids.is_empty() && ids.iter().all(|id| quiet.contains(id))
+    });
     let (projects, active) =
         active_first(projects, |p| project_active(app, p.id), |p| p.name.clone());
     egui::ScrollArea::vertical()
         .auto_shrink(false)
         .show(ui, |ui| {
-            for i in 0..projects.len() {
-                // Projects part by a rule and space, not by boxes or color.
-                if i > 0 {
+            project_list(app, ui, &projects, active, &quiet);
+            if !resting.is_empty() {
+                if !projects.is_empty() {
                     ui.add_space(6.0);
                     ui.separator();
                 }
                 ui.add_space(6.0);
-                // Ids follow the project, not its place: an open menu stays on
-                // its own row when a session starts or ends and rows move.
-                ui.push_id(("project", projects[i].id), |ui| {
-                    project_row(app, ui, &projects, i, active);
-                    routes(app, ui, projects[i].id);
+                crate::quiet::group(ui, resting.len(), projects.is_empty(), |ui| {
+                    // Folded already: inside, nothing folds again.
+                    project_list(app, ui, &resting, 0, &HashSet::new());
                 });
             }
             // Room under the last session, so it does not sit on the
             // window's edge when scrolled to the end.
             ui.add_space(16.0);
         });
+}
+
+fn project_list(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    projects: &[relay_store::Project],
+    active: usize,
+    quiet: &HashSet<i64>,
+) {
+    for (i, p) in projects.iter().enumerate() {
+        // Projects part by a rule and space, not by boxes or color.
+        if i > 0 {
+            ui.add_space(6.0);
+            ui.separator();
+        }
+        ui.add_space(6.0);
+        // Ids follow the project, not its place: an open menu stays on its
+        // own row when a session starts or ends and rows move.
+        ui.push_id(("project", p.id), |ui| {
+            project_row(app, ui, projects, i, active);
+            routes(app, ui, p.id, quiet);
+        });
+    }
 }
 
 pub(crate) fn open_new_project(app: &mut App) {
@@ -791,7 +828,7 @@ fn session_ids_of_project(app: &App, project_id: i64) -> Vec<i64> {
         .collect()
 }
 
-fn routes(app: &mut App, ui: &mut egui::Ui, project_id: i64) {
+fn routes(app: &mut App, ui: &mut egui::Ui, project_id: i64, quiet: &HashSet<i64>) {
     let routes = app.store.routes(project_id).unwrap_or_default();
     if routes.is_empty() {
         ui.label(
@@ -815,10 +852,20 @@ fn routes(app: &mut App, ui: &mut egui::Ui, project_id: i64) {
         let whole = q.is_empty() || crate::palette::matches(&project_name(app, project_id), &q);
         let sessions = app.store.sessions(r.id).unwrap_or_default();
         let (sessions, _) = active_first(sessions, |s| app.is_live(s.id), |s| s.name.clone());
-        for s in sessions {
-            if whole || crate::palette::matches(&s.name, &q) {
-                ui.push_id(("session", s.id), |ui| session_row(app, ui, &s));
+        let shown = sessions
+            .into_iter()
+            .filter(|s| whole || crate::palette::matches(&s.name, &q));
+        let (resting, used): (Vec<_>, Vec<_>) = shown.partition(|s| quiet.contains(&s.id));
+        let rows = |app: &mut App, ui: &mut egui::Ui, list: &[relay_store::Session]| {
+            for s in list {
+                ui.push_id(("session", s.id), |ui| session_row(app, ui, s));
             }
+        };
+        rows(app, ui, &used);
+        if !resting.is_empty() {
+            ui.push_id(("resting", r.id), |ui| {
+                crate::quiet::group(ui, resting.len(), false, |ui| rows(app, ui, &resting));
+            });
         }
     }
 }

@@ -105,6 +105,31 @@ fn tools() -> Value {
             }},
             "annotations": {"readOnlyHint": true},
         },
+        {
+            "name": "todos",
+            "description": "The user's to-do list: what is open, and what was done lately with its date.",
+            "inputSchema": {"type": "object", "properties": {}},
+            "annotations": {"readOnlyHint": true},
+        },
+        {
+            "name": "add_todo",
+            "description": "Adds one item to the user's to-do list, shown beside the chat. Only when the user asks for it or agrees.",
+            "inputSchema": {"type": "object", "required": ["text"], "properties": {
+                "text": {"type": "string", "description": "One short task in the user's language, with its link as [text](https://...) if it has one"},
+                "session": {"type": "integer", "description": "The id of the session it is about; give it whenever there is one"},
+                "due": {"type": "string", "description": "A day as YYYY-MM-DD, only if the user gave one"},
+            }},
+        },
+        {
+            "name": "update_todo",
+            "description": "Changes an item of the user's to-do list, or marks it done or open again.",
+            "inputSchema": {"type": "object", "required": ["id"], "properties": {
+                "id": {"type": "integer"},
+                "done": {"type": "boolean"},
+                "text": {"type": "string"},
+                "due": {"type": "string", "description": "A day as YYYY-MM-DD; empty for no date"},
+            }},
+        },
     ]})
 }
 
@@ -133,8 +158,21 @@ fn call(socket: &Path, name: &str, args: &Value) -> Result<String, String> {
             let id = args["ask"].as_u64().ok_or("missing \"ask\"")?;
             Ok(wait(socket, id, Instant::now() + ASK_WAIT))
         }
+        "todos" => relay(socket, "todos", &json!({})),
+        "add_todo" => relay(socket, "todo_add", args),
+        "update_todo" => relay(socket, "todo_set", args),
         other => Err(format!("unknown tool {other}")),
     }
+}
+
+/// A control command with the tool's own arguments.
+fn relay(socket: &Path, cmd: &str, args: &Value) -> Result<String, String> {
+    let mut request = args.clone();
+    match request.as_object_mut() {
+        Some(map) => map.insert("cmd".into(), json!(cmd)),
+        None => return Err("the arguments must be an object".into()),
+    };
+    control::request(socket, &request).map(|v| v.to_string())
 }
 
 fn list(socket: &Path) -> Result<Vec<Value>, String> {
@@ -278,7 +316,15 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["sessions", "session_history", "ask_sessions", "get_answer"]
+            [
+                "sessions",
+                "session_history",
+                "ask_sessions",
+                "get_answer",
+                "todos",
+                "add_todo",
+                "update_todo"
+            ]
         );
         let unknown = reply(json!({"id": 2, "method": "resources/list"})).unwrap();
         assert_eq!(unknown["error"]["code"], -32601);

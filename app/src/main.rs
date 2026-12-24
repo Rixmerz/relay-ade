@@ -14,6 +14,7 @@ mod palette;
 mod phone;
 mod plan;
 mod primary;
+mod quiet;
 mod resume;
 mod rewind;
 mod rich;
@@ -22,6 +23,7 @@ mod shift;
 mod sidebar;
 mod term;
 mod theme;
+mod todos;
 #[cfg(test)]
 mod ui_tests;
 mod update;
@@ -184,6 +186,7 @@ pub struct App {
     pub(crate) overview: bool,
     /// The chat about the sessions, shown in place of the terminal.
     pub(crate) chat: chat::ChatState,
+    pub(crate) todos: todos::TodoState,
     /// A second terminal shown beside the selected one.
     pub(crate) split: Option<i64>,
     /// The milestones view replaces the terminal while open.
@@ -343,6 +346,7 @@ impl App {
             palette: Default::default(),
             overview: false,
             chat: Default::default(),
+            todos: Default::default(),
             split: None,
             milestones_view: Default::default(),
             plans: Default::default(),
@@ -794,6 +798,7 @@ impl App {
         let _ = std::fs::remove_file(hook::busy_flag(&session::inbox_path(session_id)));
         if self.live.remove(&session_id).is_some() {
             self.chat.asks.closed(session_id);
+            quiet::touch(self, session_id);
             self.forget_run(session_id);
             self.board(session_id).detach();
             self.persist(session_id);
@@ -1810,7 +1815,14 @@ impl eframe::App for App {
                 .resizable(true)
                 .size_range(200.0_f32.min(board_max)..=board_max)
                 .default_size(320.0_f32.min(board_max))
-                .show(ui, |ui| board::show(self, ui));
+                .show(ui, |ui| {
+                    // The chat is about every session: one's legs say little there.
+                    if self.chat.open {
+                        todos::show(self, ui);
+                    } else {
+                        board::show(self, ui);
+                    }
+                });
         }
         egui::CentralPanel::no_frame()
             .frame(egui::Frame::new().fill(theme::CANVAS()))

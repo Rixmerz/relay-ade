@@ -208,7 +208,10 @@ impl App {
     pub(crate) fn add_picked(&mut self, route_id: i64, picked: &[&Past]) {
         for p in picked {
             let r = self.store.add_session(route_id, &p.name(), Some(&p.uuid));
-            self.report(r);
+            // An old conversation, but just asked for: it must not fold.
+            if let Some(sid) = self.report(r) {
+                crate::quiet::touch(self, sid);
+            }
         }
     }
 

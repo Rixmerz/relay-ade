@@ -1750,6 +1750,106 @@ fn projects_with_a_running_session_go_first_by_name() {
     );
 }
 
+/// Gives a session one leg finished `days` ago.
+fn used(app: &mut App, sid: i64, days: i64) {
+    use relay_core::engine::{Goal, GoalStatus, now_secs};
+    let leg = Goal {
+        id: 1,
+        text: "old leg".into(),
+        status: GoalStatus::Done,
+        finished_at: Some(now_secs() - days * 24 * 3600),
+        ..Goal::default()
+    };
+    app.store.save_goals(sid, &[leg]).unwrap();
+}
+
+#[test]
+fn projects_nobody_used_for_days_fold_until_asked_for() {
+    let (mut app, [zeta, beta, _]) = three_projects();
+    used(&mut app, zeta, 10);
+    used(&mut app, beta, 10);
+    let mut h = picker_window(app);
+    assert!(h.query_by_label("zeta").is_none() && h.query_by_label("beta").is_none());
+    h.get_by_label("alpha");
+    h.get_by_label("Inactive · 2").click();
+    h.run();
+    assert_eq!(shown_projects(&h), ["alpha", "zeta", "beta"]);
+    h.get_by_label("Inactive · 2").click();
+    h.run();
+    assert!(h.query_by_label("zeta").is_none());
+    // A search finds a folded one.
+    h.state_mut().ui_state.filter = "zet".into();
+    h.run();
+    h.get_by_label("zeta");
+    h.state_mut().ui_state.filter.clear();
+    // Turned off, everything is where it was.
+    h.state_mut()
+        .store
+        .set_setting("quiet_after_days", "0")
+        .unwrap();
+    h.run();
+    assert_eq!(shown_projects(&h), ["zeta", "beta", "alpha"]);
+}
+
+#[test]
+fn a_session_in_use_or_with_work_left_never_folds() {
+    let (mut app, [zeta, beta, alpha]) = three_projects();
+    used(&mut app, zeta, 10);
+    used(&mut app, beta, 2);
+    let folded = |app: &mut App| {
+        let mut ids: Vec<i64> = crate::quiet::sessions(app).into_iter().collect();
+        ids.sort_unstable();
+        ids
+    };
+    // Two days is recent, and a session never used is new.
+    assert_eq!(folded(&mut app), [zeta]);
+    app.selected = Some(zeta);
+    assert!(folded(&mut app).is_empty(), "on screen");
+    app.selected = None;
+    let _ = app.board(zeta).add_goal("still to do");
+    assert!(folded(&mut app).is_empty(), "with a queued leg");
+    let id = app.board(zeta).goals().last().unwrap().id;
+    app.board(zeta).delete(id);
+    assert_eq!(folded(&mut app), [zeta]);
+    crate::quiet::touch(&mut app, zeta);
+    assert!(folded(&mut app).is_empty(), "just used");
+    used(&mut app, alpha, 30);
+    app.boards.clear();
+    assert_eq!(folded(&mut app), [alpha]);
+}
+
+#[test]
+#[ignore = "renders with wgpu; run by hand"]
+fn render_chat_quiet() {
+    let (mut store, a) = busy_day();
+    for (name, legs) in [("mcp-migration", 4), ("innovation", 9), ("improves", 2)] {
+        let p = store.add_project(name).unwrap();
+        let r = store.add_route(p, "/tmp").unwrap();
+        let sid = store.add_session(r, "claude 1", Some(name)).unwrap();
+        let old = relay_core::engine::now_secs() - legs * 24 * 3600;
+        let leg = relay_core::engine::Goal {
+            id: 1,
+            status: relay_core::engine::GoalStatus::Done,
+            finished_at: Some(old),
+            ..Default::default()
+        };
+        store.save_goals(sid, &[leg]).unwrap();
+    }
+    let mut app = App::new(store);
+    app.selected = Some(a);
+    let mut h = big_window(app);
+    h.render()
+        .unwrap()
+        .save("../target/chat-q-folded.png")
+        .unwrap();
+    h.get_by_label("Inactive · 2").click();
+    h.run();
+    h.render()
+        .unwrap()
+        .save("../target/chat-q-open.png")
+        .unwrap();
+}
+
 #[test]
 fn moving_a_resting_project_leaves_the_active_ones_where_they_were_saved() {
     let (app, [_, beta, _]) = three_projects();
@@ -2994,6 +3094,79 @@ fn an_answer_is_copied_whole_and_a_text_to_paste_on_its_own() {
     let commands = &h.output().platform_output.commands;
     let address = egui::OutputCommand::CopyText("https://example.com/pull/9".into());
     assert!(commands.contains(&address), "{commands:?}");
+}
+
+#[test]
+fn the_to_do_list_sits_beside_the_chat_and_keeps_what_was_done() {
+    let (store, a) = busy_day();
+    let mut app = App::new(store);
+    app.selected = Some(a);
+    let mut h = big_window(app);
+    assert!(h.query_by_label("To do").is_none(), "only beside the chat");
+    h.state_mut().chat = crate::chat::ChatState::sample();
+    h.run();
+    h.get_by_label("To do");
+    let item = serde_json::json!({"text": "approve the pipeline", "session": a});
+    crate::todos::add(h.state(), &item).unwrap();
+    h.run();
+    h.get_by_label("To do · 1");
+    h.get_by_label("approve the pipeline");
+    h.get_by_role(egui::accesskit::Role::CheckBox).click();
+    h.run();
+    assert!(h.query_by_label("approve the pipeline").is_none());
+    h.get_by_label("History").click();
+    h.run();
+    h.get_by_label("Today");
+    h.get_by_label("approve the pipeline");
+    // Its session opens from there, and the legs panel comes back with it.
+    h.get_by_label("relay / backend");
+    h.get_by_label("Back to the list").click();
+    h.run();
+    h.get_by_label("To do");
+}
+
+#[test]
+#[ignore = "renders with wgpu; run by hand"]
+fn render_chat_todos() {
+    let (store, a) = busy_day();
+    let mut app = App::new(store);
+    app.selected = Some(a);
+    app.chat = crate::chat::ChatState::sample();
+    let day = |n: i64| {
+        let d = jiff::ZonedDateTime::now().date();
+        d.checked_add(jiff::Span::new().days(n))
+            .unwrap()
+            .to_string()
+    };
+    for item in [
+        serde_json::json!({"text": "Approve [pipeline #17](https://example.com/17) inside the deploy window", "session": a, "due": day(-1)}),
+        serde_json::json!({"text": "Validate the production secret of returns-api", "due": day(0)}),
+        serde_json::json!({"text": "Ask Marta for the payments go-ahead", "session": a, "due": day(5)}),
+        serde_json::json!({"text": "Clean the old disk images"}),
+        serde_json::json!({"text": "Release 1.12 of the web app"}),
+    ] {
+        crate::todos::add(&app, &item).unwrap();
+    }
+    crate::todos::set(&app, &serde_json::json!({"id": 5, "done": true})).unwrap();
+    let mut h = big_window(app);
+    h.render()
+        .unwrap()
+        .save("../target/chat-todos.png")
+        .unwrap();
+    h.set_size(egui::vec2(760.0, 520.0));
+    h.run();
+    h.render()
+        .unwrap()
+        .save("../target/chat-todos-narrow.png")
+        .unwrap();
+    h.set_size(egui::vec2(1400.0, 800.0));
+    h.run();
+    h.get_by_label("History").click();
+    h.run();
+    h.render()
+        .unwrap()
+        .save("../target/chat-todos-done.png")
+        .unwrap();
 }
 
 #[test]
