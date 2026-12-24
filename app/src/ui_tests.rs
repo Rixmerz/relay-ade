@@ -3125,6 +3125,66 @@ fn the_to_do_list_sits_beside_the_chat_and_keeps_what_was_done() {
     h.get_by_label("To do");
 }
 
+/// The chat beside a list with one misspelled item.
+fn one_todo() -> Harness<'static, App> {
+    let (store, a) = busy_day();
+    let mut app = App::new(store);
+    app.selected = Some(a);
+    app.chat = crate::chat::ChatState::sample();
+    crate::todos::add(&app, &serde_json::json!({"text": "aprove it"})).unwrap();
+    big_window(app)
+}
+
+fn todo_texts(h: &Harness<'_, App>) -> Vec<String> {
+    let open = h.state().store.open_todos().unwrap();
+    open.into_iter().map(|t| t.text).collect()
+}
+
+#[test]
+fn a_click_on_a_to_do_edits_or_deletes_it() {
+    let mut h = one_todo();
+    let typed = |h: &mut Harness<'static, App>, add: &str| {
+        let at = h.get_by_label_contains("prove it").rect().center();
+        click_plain(h, at);
+        h.event(egui::Event::Text(add.into()));
+        h.run();
+    };
+    // The cursor starts at the end of the text.
+    typed(&mut h, " today");
+    h.get_by_label("Save").click();
+    h.run();
+    assert_eq!(todo_texts(&h), ["aprove it today"]);
+    typed(&mut h, "!");
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert_eq!(todo_texts(&h), ["aprove it today"], "Esc keeps it");
+    typed(&mut h, "!");
+    h.key_press(egui::Key::Enter);
+    h.run();
+    let text = todo_texts(&h).remove(0);
+    assert!(text.contains('!') && !text.contains('\n'), "{text:?}");
+    typed(&mut h, "");
+    h.get_by_label("Delete").click();
+    h.run();
+    assert!(todo_texts(&h).is_empty());
+}
+
+#[test]
+fn a_to_do_is_deleted_from_its_menu() {
+    let mut h = one_todo();
+    let row = h.get_by_label("aprove it").rect().center();
+    let menu = h
+        .get_all_by_label("⋯")
+        .map(|n| n.rect().center())
+        .filter(|c| c.x > row.x)
+        .min_by(|a, b| (a.y - row.y).abs().total_cmp(&(b.y - row.y).abs()))
+        .unwrap();
+    click_plain(&mut h, menu);
+    h.get_by_label("Delete").click();
+    h.run();
+    assert!(todo_texts(&h).is_empty());
+}
+
 #[test]
 #[ignore = "renders with wgpu; run by hand"]
 fn render_chat_todos() {
@@ -3153,6 +3213,8 @@ fn render_chat_todos() {
         .unwrap()
         .save("../target/chat-todos.png")
         .unwrap();
+    h.get_by_label("Clean the old disk images").click();
+    h.run();
     h.set_size(egui::vec2(760.0, 520.0));
     h.run();
     h.render()
