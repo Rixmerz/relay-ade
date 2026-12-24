@@ -205,6 +205,11 @@ are in good-practices-rules.
 - **The sidebar says what each session is doing**: "needs you",
   "working 2/5", "done 5/5". Projects and sessions with a running terminal
   go to the top, by name; the rest stay below in your own order.
+- **Unused sessions fold away.** A closed session nobody used for 3 days
+  moves under "Inactive" at the end of the sidebar, a whole project once all
+  its sessions did. Opening one brings it back. A session with legs still to
+  run never folds, and the filter finds folded ones too. Change the time, or
+  turn it off, in the ⋯ menu beside Projects.
 - **A real terminal** (alacritty_terminal in egui): Nerd Font icons for prompt
   themes such as Oh My Posh, powerline separators drawn as exact shapes, bold,
   italic, underline and strikeout, a palette tuned to the theme, mouse

@@ -14,6 +14,7 @@ mod palette;
 mod phone;
 mod plan;
 mod primary;
+mod quiet;
 mod resume;
 mod rewind;
 mod rich;
@@ -794,6 +795,7 @@ impl App {
         let _ = std::fs::remove_file(hook::busy_flag(&session::inbox_path(session_id)));
         if self.live.remove(&session_id).is_some() {
             self.chat.asks.closed(session_id);
+            quiet::touch(self, session_id);
             self.forget_run(session_id);
             self.board(session_id).detach();
             self.persist(session_id);
