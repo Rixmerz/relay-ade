@@ -21,7 +21,24 @@ pub struct TodoState {
     adding: String,
     /// The finished ones are shown instead of the list.
     history: bool,
-    editing: Option<(i64, String)>,
+    editing: Option<Edit>,
+}
+
+struct Edit {
+    id: i64,
+    text: String,
+    /// Take the keyboard on the next frame.
+    focus: bool,
+}
+
+impl TodoState {
+    fn edit(&mut self, t: &Todo) {
+        self.editing = Some(Edit {
+            id: t.id,
+            text: t.text.clone(),
+            focus: true,
+        });
+    }
 }
 
 /// One line without control characters, or why it is not an item.
@@ -267,11 +284,13 @@ fn item(app: &mut App, ui: &mut egui::Ui, t: &Todo, act: &mut Option<Act>) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
             crate::sidebar::more_button(ui, |ui| menu(app, ui, t, act));
             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                ui.spacing_mut().interact_size.y = 0.0;
-                if !edit_field(app, ui, t, act) {
-                    rich::line(ui, &t.text, false);
+                if app.todos.editing.as_ref().is_some_and(|e| e.id == t.id) {
+                    edit_field(ui, &mut app.todos, t, act);
+                } else {
+                    ui.spacing_mut().interact_size.y = 0.0;
+                    text(app, ui, t);
+                    about(app, ui, t, act);
                 }
-                about(app, ui, t, act);
             });
         });
     });
@@ -312,30 +331,69 @@ fn about(app: &App, ui: &mut egui::Ui, t: &Todo, act: &mut Option<Act>) {
     });
 }
 
-/// The text being changed: Enter or leaving saves it, Esc keeps the old one.
-fn edit_field(app: &mut App, ui: &mut egui::Ui, t: &Todo, act: &mut Option<Act>) -> bool {
-    let Some((_, draft)) = app.todos.editing.as_mut().filter(|(id, _)| *id == t.id) else {
-        return false;
-    };
-    let field = ui.add(egui::TextEdit::singleline(draft).desired_width(f32::INFINITY));
-    if !field.lost_focus() {
+/// The text; a click on it, but not on its links, starts changing it.
+fn text(app: &mut App, ui: &mut egui::Ui, t: &Todo) {
+    let builder = egui::UiBuilder::new().sense(egui::Sense::click());
+    let resp = ui
+        .scope_builder(builder, |ui| {
+            // Selecting would take the click.
+            ui.style_mut().interaction.selectable_labels = false;
+            ui.set_min_width(ui.available_width());
+            rich::line(ui, &t.text, false);
+        })
+        .response
+        .on_hover_cursor(egui::CursorIcon::Text)
+        .on_hover_text("Click to edit or delete");
+    if resp.clicked() {
+        app.todos.edit(t);
+    }
+}
+
+/// The text being changed. Enter or Save keeps it, Esc leaves it as it was.
+fn edit_field(ui: &mut egui::Ui, st: &mut TodoState, t: &Todo, act: &mut Option<Act>) {
+    let Some(edit) = &mut st.editing else { return };
+    let hint = RichText::new("Editing · Enter saves, Esc cancels");
+    let hint = ui.label(hint.small().color(MUTED()));
+    let field = ui.add(
+        egui::TextEdit::multiline(&mut edit.text)
+            .desired_rows(1)
+            .desired_width(f32::INFINITY)
+            .return_key(None),
+    );
+    let field = field.labelled_by(hint.id);
+    if std::mem::take(&mut edit.focus) {
         field.request_focus();
-        return true;
     }
-    let kept = ui.input(|i| i.key_pressed(egui::Key::Escape));
-    if let Ok(text) = clean(draft)
-        && !kept
-    {
-        *act = Some(Act::Save(Todo { text, ..t.clone() }));
+    let key = |k| ui.input(|i| i.key_pressed(k));
+    let enter = field.has_focus() && key(egui::Key::Enter);
+    let mut close = key(egui::Key::Escape);
+    let new = clean(&edit.text);
+    ui.horizontal(|ui| {
+        let save = ui.add_enabled(new.is_ok(), theme::primary_button("Save"));
+        if let Ok(text) = new
+            && (save.clicked() || enter)
+        {
+            *act = Some(Act::Save(Todo { text, ..t.clone() }));
+            close = true;
+        }
+        if ui.button("Cancel").clicked() {
+            close = true;
+        }
+        let delete = RichText::new("Delete").color(theme::BRICK());
+        if ui.button(delete).clicked() {
+            *act = Some(Act::Delete(t.id));
+            close = true;
+        }
+    });
+    if close {
+        st.editing = None;
     }
-    app.todos.editing = None;
-    true
 }
 
 fn menu(app: &mut App, ui: &mut egui::Ui, t: &Todo, act: &mut Option<Act>) {
     if t.done_at.is_none() {
         if ui.button("Edit").clicked() {
-            app.todos.editing = Some((t.id, t.text.clone()));
+            app.todos.edit(t);
         }
         ui.separator();
         let today = today();

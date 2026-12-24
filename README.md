@@ -169,7 +169,8 @@ are in good-practices-rules.
 - **To do**: while the chat is open, the panel on the right is your own list
   of things to remember, across sessions. Write in it, or tell the chat to
   ("remind me to approve the pipeline tomorrow"): an item can have a day and a
-  session, which opens with a click. *History* lists what you finished, by
+  session, which opens with a click. Click its text to change or delete it.
+  *History* lists what you finished, by
   day; unticking one puts it back. It sends no notifications and queues
   nothing.
 - **Milestones** (Ctrl+Shift+M): a project's legs grouped into steps on a
