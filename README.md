@@ -159,13 +159,19 @@ are in good-practices-rules.
   conversation (closed ones too), and can put a question to an open session
   without queueing it; the answer comes back to the chat, which notes whom it
   asked. It never asks a session that shows a dialog or where you are
-  writing. It has no other tool: it cannot run commands, edit files or queue
+  writing. Besides your to-do list, it has no other tool: it cannot run commands, edit files or queue
   legs, and it loads none of your hooks, plugins or `CLAUDE.md`. Sonnet at low
   effort by default; pick the model and effort at the top. Clicking a
   link offers to copy or open it (Ctrl+click opens it), and each answer, and
   each text meant for a session, has a Copy button. A question costs the
   asked session one turn over its whole context, so the chat reads first
   and asks last.
+- **To do**: while the chat is open, the panel on the right is your own list
+  of things to remember, across sessions. Write in it, or tell the chat to
+  ("remind me to approve the pipeline tomorrow"): an item can have a day and a
+  session, which opens with a click. *History* lists what you finished, by
+  day; unticking one puts it back. It sends no notifications and queues
+  nothing.
 - **Milestones** (Ctrl+Shift+M): a project's legs grouped into steps on a
   track. Relay reads the folder (Cargo.toml, package.json, a Shopify theme,
   pyproject.toml, go.mod, deno.json, pom.xml or build.gradle, .sln or .csproj,

@@ -96,7 +96,7 @@ fn draw(ui: &mut egui::Ui, i: usize, block: Block) {
 }
 
 /// One line of text, wrapped, with each link as a widget of its own.
-fn line(ui: &mut egui::Ui, text: &str, title: bool) {
+pub fn line(ui: &mut egui::Ui, text: &str, title: bool) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         for (text, style) in spans(text) {

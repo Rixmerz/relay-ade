@@ -3097,6 +3097,79 @@ fn an_answer_is_copied_whole_and_a_text_to_paste_on_its_own() {
 }
 
 #[test]
+fn the_to_do_list_sits_beside_the_chat_and_keeps_what_was_done() {
+    let (store, a) = busy_day();
+    let mut app = App::new(store);
+    app.selected = Some(a);
+    let mut h = big_window(app);
+    assert!(h.query_by_label("To do").is_none(), "only beside the chat");
+    h.state_mut().chat = crate::chat::ChatState::sample();
+    h.run();
+    h.get_by_label("To do");
+    let item = serde_json::json!({"text": "approve the pipeline", "session": a});
+    crate::todos::add(h.state(), &item).unwrap();
+    h.run();
+    h.get_by_label("To do · 1");
+    h.get_by_label("approve the pipeline");
+    h.get_by_role(egui::accesskit::Role::CheckBox).click();
+    h.run();
+    assert!(h.query_by_label("approve the pipeline").is_none());
+    h.get_by_label("History").click();
+    h.run();
+    h.get_by_label("Today");
+    h.get_by_label("approve the pipeline");
+    // Its session opens from there, and the legs panel comes back with it.
+    h.get_by_label("relay / backend");
+    h.get_by_label("Back to the list").click();
+    h.run();
+    h.get_by_label("To do");
+}
+
+#[test]
+#[ignore = "renders with wgpu; run by hand"]
+fn render_chat_todos() {
+    let (store, a) = busy_day();
+    let mut app = App::new(store);
+    app.selected = Some(a);
+    app.chat = crate::chat::ChatState::sample();
+    let day = |n: i64| {
+        let d = jiff::ZonedDateTime::now().date();
+        d.checked_add(jiff::Span::new().days(n))
+            .unwrap()
+            .to_string()
+    };
+    for item in [
+        serde_json::json!({"text": "Approve [pipeline #17](https://example.com/17) inside the deploy window", "session": a, "due": day(-1)}),
+        serde_json::json!({"text": "Validate the production secret of returns-api", "due": day(0)}),
+        serde_json::json!({"text": "Ask Marta for the payments go-ahead", "session": a, "due": day(5)}),
+        serde_json::json!({"text": "Clean the old disk images"}),
+        serde_json::json!({"text": "Release 1.12 of the web app"}),
+    ] {
+        crate::todos::add(&app, &item).unwrap();
+    }
+    crate::todos::set(&app, &serde_json::json!({"id": 5, "done": true})).unwrap();
+    let mut h = big_window(app);
+    h.render()
+        .unwrap()
+        .save("../target/chat-todos.png")
+        .unwrap();
+    h.set_size(egui::vec2(760.0, 520.0));
+    h.run();
+    h.render()
+        .unwrap()
+        .save("../target/chat-todos-narrow.png")
+        .unwrap();
+    h.set_size(egui::vec2(1400.0, 800.0));
+    h.run();
+    h.get_by_label("History").click();
+    h.run();
+    h.render()
+        .unwrap()
+        .save("../target/chat-todos-done.png")
+        .unwrap();
+}
+
+#[test]
 #[ignore = "renders with wgpu; run by hand"]
 fn render_chat() {
     let (store, a) = busy_day();

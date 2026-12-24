@@ -25,6 +25,32 @@ pub struct Route {
     pub path: String,
 }
 
+/// Something the user wants to remember to do, apart from any queue.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Todo {
+    pub id: i64,
+    pub text: String,
+    /// The session it is about, while that session exists.
+    pub session_id: Option<i64>,
+    /// A day, as `2026-01-31`.
+    pub due: Option<String>,
+    pub created_at: i64,
+    pub done_at: Option<i64>,
+}
+
+const TODO_COLS: &str = "id, text, session_id, due, created_at, done_at";
+
+fn todo_from_row(r: &rusqlite::Row) -> Result<Todo> {
+    Ok(Todo {
+        id: r.get(0)?,
+        text: r.get(1)?,
+        session_id: r.get(2)?,
+        due: r.get(3)?,
+        created_at: r.get(4)?,
+        done_at: r.get(5)?,
+    })
+}
+
 /// A leg found by [`Store::search_goals`], with where it lives.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Found {
@@ -115,6 +141,10 @@ CREATE TABLE IF NOT EXISTS goals (
   tokens INTEGER, files TEXT, checkpoint INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (session_id, id));
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS todos (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL,
+  session_id INTEGER REFERENCES sessions(id) ON DELETE SET NULL,
+  due TEXT, created_at INTEGER NOT NULL, done_at INTEGER);
 CREATE TABLE IF NOT EXISTS milestones (
   id INTEGER PRIMARY KEY,
   project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -496,6 +526,52 @@ impl Store {
             .map(drop)
     }
 
+    /// The list to do: dated ones first, by day, then in the order added.
+    pub fn open_todos(&self) -> Result<Vec<Todo>> {
+        self.todos("WHERE done_at IS NULL ORDER BY due IS NULL, due, id", 500)
+    }
+
+    /// What was done, the latest first.
+    pub fn done_todos(&self, limit: i64) -> Result<Vec<Todo>> {
+        let done = "WHERE done_at IS NOT NULL ORDER BY done_at DESC, id DESC";
+        self.todos(done, limit)
+    }
+
+    fn todos(&self, which: &str, limit: i64) -> Result<Vec<Todo>> {
+        let sql = format!("SELECT {TODO_COLS} FROM todos {which} LIMIT ?1");
+        let mut q = self.conn.prepare_cached(&sql)?;
+        q.query_map([limit], todo_from_row)?.collect()
+    }
+
+    pub fn todo(&self, id: i64) -> Result<Option<Todo>> {
+        let sql = format!("SELECT {TODO_COLS} FROM todos WHERE id=?1");
+        self.conn.query_row(&sql, [id], todo_from_row).optional()
+    }
+
+    /// Adds an item as given, but for its id, and returns the id.
+    pub fn add_todo(&self, t: &Todo) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO todos(text, session_id, due, created_at, done_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![t.text, t.session_id, t.due, t.created_at, t.done_at],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn save_todo(&self, t: &Todo) -> Result<()> {
+        self.conn
+            .execute(
+                "UPDATE todos SET text=?2, session_id=?3, due=?4, done_at=?5 WHERE id=?1",
+                params![t.id, t.text, t.session_id, t.due, t.done_at],
+            )
+            .map(drop)
+    }
+
+    pub fn delete_todo(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM todos WHERE id=?1", [id])
+            .map(drop)
+    }
+
     pub fn add_milestone(&self, project_id: i64, name: &str) -> Result<i64> {
         let pos = self.next_pos("milestones", Some(("project_id", project_id)))?;
         self.conn.execute(
@@ -758,6 +834,39 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn todos_go_by_day_and_outlive_their_session() -> Result<()> {
+        let mut s = Store::in_memory()?;
+        let p = s.add_project("p")?;
+        let r = s.add_route(p, "/x")?;
+        let sid = s.add_session(r, "s", None)?;
+        let item = |text: &str, due: Option<&str>| Todo {
+            id: 0,
+            text: text.into(),
+            session_id: Some(sid),
+            due: due.map(str::to_string),
+            created_at: 1,
+            done_at: None,
+        };
+        let some_day = s.add_todo(&item("some day", None))?;
+        s.add_todo(&item("later", Some("2026-02-01")))?;
+        let soon = s.add_todo(&item("soon", Some("2026-01-31")))?;
+        let texts = |l: Vec<Todo>| l.into_iter().map(|t| t.text).collect::<Vec<_>>();
+        assert_eq!(texts(s.open_todos()?), ["soon", "later", "some day"]);
+        for (id, at) in [(soon, 10), (some_day, 20)] {
+            let mut t = s.todo(id)?.unwrap();
+            t.done_at = Some(at);
+            s.save_todo(&t)?;
+        }
+        assert_eq!(texts(s.open_todos()?), ["later"]);
+        assert_eq!(texts(s.done_todos(9)?), ["some day", "soon"]);
+        s.delete_session(sid)?;
+        assert_eq!(s.todo(soon)?.unwrap().session_id, None);
+        s.delete_todo(soon)?;
+        assert_eq!(texts(s.done_todos(9)?), ["some day"]);
+        Ok(())
+    }
 
     #[test]
     fn milestone_legs_survive_board_saves_and_drop_deleted_legs() -> Result<()> {

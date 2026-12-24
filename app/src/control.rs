@@ -143,7 +143,7 @@ fn is_test_instance() -> bool {
 }
 
 /// Arguments that are always text.
-const TEXT_ARGS: [&str; 5] = ["text", "name", "dir", "reason", "key"];
+const TEXT_ARGS: [&str; 6] = ["text", "name", "dir", "reason", "key", "due"];
 
 type Answer = Result<Value, String>;
 
@@ -250,6 +250,9 @@ fn handle(app: &mut App, verb: &str, c: &Value) -> Answer {
             }
             Ok(crate::chat::view(app))
         }
+        "todos" => crate::todos::list(app),
+        "todo_add" => crate::todos::add(app, c),
+        "todo_set" => crate::todos::set(app, c),
         "chat_sessions" => Ok(crate::chat::sessions(app)),
         "chat_ask" => {
             // Named, never the one on screen: it types into that session.
@@ -515,6 +518,8 @@ Commands (session defaults to the selected one):
   chat [text=T]                         write in the chat and read it (test instances only)
   chat_ask session=N text=Q             a question typed without queueing it; returns its number
   chat_answer ask=N                     its answer: waiting, answered or failed
+  todos | todo_add text=T [session=N] [due=2026-01-31] | todo_set id=N [done=true] [text=T] [due=D]
+                                        the user's to-do list, shown beside the chat
   shift do=start|end                    night shift; end shows its report
 
 Inside a Relay session, session defaults to that session.
