@@ -195,7 +195,14 @@ fn curl(args: &[&str]) -> Result<Vec<u8>, String> {
 
 /// The latest release's asset for this platform.
 fn latest() -> Result<Asset, String> {
-    let body = curl(&[LATEST])?;
+    // CI computers share one address, and GitHub's quota for anonymous calls
+    // with it: there the test signs in with the token the workflow has.
+    let token = std::env::var("GH_TOKEN").ok().filter(|_| cfg!(test));
+    let auth = token.map(|t| format!("Authorization: Bearer {t}"));
+    let body = match &auth {
+        Some(auth) => curl(&["-H", auth, LATEST])?,
+        None => curl(&[LATEST])?,
+    };
     let v: serde_json::Value =
         serde_json::from_slice(&body).map_err(|e| format!("unexpected reply from GitHub: {e}"))?;
     pick(&v)
