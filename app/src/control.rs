@@ -485,9 +485,7 @@ pub fn describe(ev: &Incoming) -> String {
         Incoming::Stacked(t) => format!("stacked {t:?}"),
         Incoming::Conversation(id) => format!("conversation is now {id}"),
         Incoming::NeedsYou(m) => format!("needs you {m:?}"),
-        Incoming::Gate {
-            milestone, code, ..
-        } => format!("gate milestone={milestone} code={code:?}"),
+        Incoming::Gate(g) => format!("gate milestone={} {:?}", g.milestone, g.out),
     }
 }
 

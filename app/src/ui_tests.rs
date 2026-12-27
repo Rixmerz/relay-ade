@@ -1341,11 +1341,9 @@ fn a_build_does_not_pass_a_milestone_without_tests() {
         sid,
         crate::milestones::GateResult {
             milestone: id,
-            code: Some(0),
-            gate: Gate::Build,
             moved: false,
             check: "npm run build".into(),
-            output: String::new(),
+            out: relay_core::milestones::outcome(Some(0), Gate::Build, ""),
         },
     );
     let ms = app.store.milestone(id).unwrap().unwrap();

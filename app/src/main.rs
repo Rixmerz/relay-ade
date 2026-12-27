@@ -891,22 +891,7 @@ impl App {
             self.trace.push(session_id, control::describe(&event));
             let actions = match event {
                 Incoming::Transcript(ev) => self.on_transcript(session_id, ev),
-                Incoming::Gate {
-                    milestone,
-                    code,
-                    gate,
-                    moved,
-                    check,
-                    output,
-                } => {
-                    let gate = milestones::GateResult {
-                        milestone,
-                        code,
-                        gate,
-                        moved,
-                        check,
-                        output,
-                    };
+                Incoming::Gate(gate) => {
                     self.on_gate(session_id, gate);
                     continue;
                 }

@@ -1,8 +1,8 @@
 //! Milestones (Ctrl+Shift+M): a project's legs grouped into steps, each closed
-//! by a gate. Relay organises, hook-n-hooks runs the check (`hk run`, or
-//! `hk verify` when the project has no usual command), and the good-practices
-//! rules say what "done well" means. A gate never holds the queue: it runs in
-//! the background, and a failure only adds a fix leg at the end.
+//! by a gate. Relay organises, hook-n-hooks runs the check and says whether it
+//! tested anything (`hk verify`), and the good-practices rules say what "done
+//! well" means. A gate never holds the queue: it runs in the background, and a
+//! failure only adds a fix leg at the end.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -24,7 +24,11 @@ use crate::{App, notify, rewind, session};
 const GATE_TIMEOUT: Duration = Duration::from_secs(600);
 /// How often a check that waits for a quiet folder looks again.
 const SETTLE_EVERY: Duration = Duration::from_secs(2);
+/// Added to the limit hk gets, so that its own "still running" arrives.
+const HK_LAST_WORDS: Duration = Duration::from_secs(15);
 const HK_VERIFY: &str = "hk verify";
+/// Said where the user sees it: a gate without hk trusts exit codes alone.
+const NO_HK: &str = "hook-n-hooks (hk) is not installed: gates trust exit codes, and nobody notices a run without tests.";
 
 #[derive(Default)]
 pub struct ViewState {
@@ -41,6 +45,21 @@ pub struct ViewState {
     /// The org standards found above a project folder, and when: the view
     /// repaints often, and the walk reads files up to the home folder.
     org: Option<(PathBuf, Instant, Option<ms::OrgStandards>)>,
+    /// Whether hk is there, and when Relay looked.
+    hk: Option<(Instant, bool)>,
+}
+
+impl ViewState {
+    fn has_hk(&mut self) -> bool {
+        match self.hk {
+            Some((at, there)) if at.elapsed() < ORG_FRESH => there,
+            _ => {
+                let there = find_hk().is_some();
+                self.hk = Some((Instant::now(), there));
+                there
+            }
+        }
+    }
 }
 
 /// How long a found (or missing) org standards block is trusted.
@@ -194,18 +213,22 @@ impl App {
         let ctx = self.egui_ctx.clone();
         std::thread::spawn(move || {
             let before = rewind::tree(&dir);
-            let (code, output) = run_gate(&cmd, gate, base.as_deref(), &dir, GATE_TIMEOUT);
+            let hk = find_hk();
+            let run = Run {
+                cmd: &cmd,
+                gate,
+                base: base.as_deref(),
+            };
+            let out = run_gate(hk.as_deref(), run, &dir, GATE_TIMEOUT);
             let moved = before.is_some() && before != rewind::tree(&dir);
             let _ = tx.send(SessionEvent {
                 session_id,
-                event: Incoming::Gate {
+                event: Incoming::Gate(GateResult {
                     milestone,
-                    code,
-                    gate,
                     moved,
                     check: cmd,
-                    output,
-                },
+                    out,
+                }),
             });
             if let Some(ctx) = ctx {
                 ctx.request_repaint();
@@ -255,7 +278,7 @@ impl App {
             self.start_gate(m.id, session_id);
             return;
         }
-        let out = ms::outcome(gate.code, gate.gate, &gate.output);
+        let out = gate.out;
         // The queue went on during the check: what failed may be the next
         // leg's half-written code, and a fix leg would chase it.
         if gate.moved && matches!(out, Outcome::Failed(_)) {
@@ -273,7 +296,7 @@ impl App {
         let (state, fixes, leg) = ms::after_gate(m.fixes, &out, &m.name, &gate.check);
         let fixes = if state == State::Passed { 0 } else { fixes };
         let note = match &out {
-            Outcome::Passed => format!("{} passed", gate.check),
+            Outcome::Passed(how) => format!("{} passed{how}", gate.check),
             Outcome::Failed(log) | Outcome::Unverified(log) => log.clone(),
         };
         let r = self
@@ -284,10 +307,7 @@ impl App {
             self.add_milestone_leg(session_id, m.id, &text);
         }
         let (title, body) = match state {
-            State::Passed => (
-                "Relay: milestone passed",
-                format!("{} · {}", m.name, gate.check),
-            ),
+            State::Passed => ("Relay: milestone passed", format!("{} · {note}", m.name)),
             State::Fixing => (
                 "Relay: milestone check failed",
                 format!("{}: a fix leg is queued.", m.name),
@@ -307,39 +327,71 @@ impl App {
 
 pub struct GateResult {
     pub milestone: i64,
-    pub code: Option<i32>,
-    pub gate: Gate,
     /// The files changed while the check ran.
     pub moved: bool,
     pub check: String,
-    pub output: String,
+    pub out: Outcome,
 }
 
-/// `hk run` compacts the output and keeps the full log; without hk the
-/// command runs as is. `None` means it never started or timed out.
-fn run_gate(
-    cmd: &str,
+/// What a gate runs.
+#[derive(Clone, Copy)]
+struct Run<'a> {
+    cmd: &'a str,
     gate: Gate,
-    base: Option<&str>,
-    dir: &Path,
-    limit: Duration,
-) -> (Option<i32>, String) {
-    let c = if gate == Gate::HkVerify {
-        let mut c = Command::new("hk");
-        // The folder first: an older hk ignores the rest.
-        c.arg("verify").arg(dir);
-        if let Some(base) = base {
-            c.args(["--base", base]);
+    /// The commit `hk verify` compares with.
+    base: Option<&'a str>,
+}
+
+/// Runs a milestone's check. hk runs it when there is one, and also says
+/// whether anything was tested; without it the command runs as is, and its
+/// exit code is all there is.
+fn run_gate(hk: Option<&Path>, run: Run, dir: &Path, limit: Duration) -> Outcome {
+    let Run { cmd, gate, base } = run;
+    let Some(hk) = hk else {
+        if gate == Gate::HkVerify {
+            return Outcome::Unverified(format!("{NO_HK} This project has no other check."));
         }
-        c
-    } else if which("hk") {
-        let mut c = Command::new("hk");
-        c.args(["run", "--", "sh", "-c", cmd]);
-        c
-    } else {
-        shell(cmd)
+        let (code, printed) = run_command(shell(cmd), cmd, dir, limit);
+        return ms::outcome(code, gate, &printed);
     };
-    run_command(c, cmd, dir, limit)
+    let mut c = Command::new(hk);
+    c.arg("verdict").arg(dir);
+    if gate != Gate::HkVerify {
+        c.args(["--run", cmd]);
+    } else if let Some(base) = base {
+        c.args(["--base", base]);
+    }
+    let secs = limit.as_secs().to_string();
+    c.args(["--timeout", secs.as_str()]);
+    let (_, printed) = run_command(c, cmd, dir, limit + HK_LAST_WORDS);
+    ms::hk_outcome(gate, &printed).unwrap_or_else(|| {
+        let said = printed.lines().next().unwrap_or("it said nothing");
+        let hk = hk.display();
+        Outcome::Unverified(format!("Not checked: update hook-n-hooks ({hk}: {said})"))
+    })
+}
+
+/// The hk to ask: `HK_BIN`, else the one whose hooks run in the sessions
+/// (it leaves its path at the start of each), else the one on `PATH`. The
+/// plugin keeps its own copy, which is on no `PATH` but Claude's.
+pub(crate) fn find_hk() -> Option<PathBuf> {
+    let named = std::env::var_os("HK_BIN").map(PathBuf::from);
+    // A test must not depend on what the machine it runs on has installed.
+    if cfg!(test) {
+        return named;
+    }
+    let data = std::env::var_os("HK_DATA_DIR")
+        .map(PathBuf::from)
+        .or_else(|| Some(dirs::data_dir()?.join("hk")));
+    let noted = data
+        .and_then(|d| std::fs::read_to_string(d.join("bin-path")).ok())
+        .map(|t| PathBuf::from(t.trim()));
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    [named, noted]
+        .into_iter()
+        .flatten()
+        .chain(std::env::split_paths(&path).map(|d| d.join("hk")))
+        .find(|p| p.is_file())
 }
 
 fn shell(cmd: &str) -> Command {
@@ -429,9 +481,9 @@ impl App {
     /// worker thread. Best effort: without `hk`, or on any failure, the queue
     /// goes on and the reason is only logged.
     pub(crate) fn close_hk_requests(&mut self, session_id: i64, met: &str) {
-        if !which("hk") {
+        let Some(hk) = find_hk() else {
             return;
-        }
+        };
         let Ok(Some(s)) = self.store.session(session_id) else {
             return;
         };
@@ -448,13 +500,13 @@ impl App {
             .map(|g| (g.text.clone(), g.finished_at.unwrap_or(0)))
             .collect();
         let met = met.to_string();
-        std::thread::spawn(move || close_requests(Path::new(&dir), &claude, &met, &done));
+        std::thread::spawn(move || close_requests(&hk, Path::new(&dir), &claude, &met, &done));
     }
 }
 
-fn close_requests(dir: &Path, session: &str, met: &str, done: &[(String, i64)]) {
+fn close_requests(hk: &Path, dir: &Path, session: &str, met: &str, done: &[(String, i64)]) {
     let hk = |args: &[&str]| {
-        Command::new("hk")
+        Command::new(hk)
             .arg("requests")
             .args(args)
             .current_dir(dir)
@@ -489,11 +541,6 @@ fn close_requests(dir: &Path, session: &str, met: &str, done: &[(String, i64)]) 
             Err(e) => log::warn!("could not run hk requests done {id}: {e}"),
         }
     }
-}
-
-fn which(bin: &str) -> bool {
-    std::env::var_os("PATH")
-        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
 }
 
 fn state_label(s: State) -> &'static str {
@@ -582,6 +629,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         );
         ui.add_space(4.0);
         rules_line(ui, kind, &dir);
+        if !app.milestones_view.has_hk() {
+            ui.label(RichText::new(NO_HK).small().color(TEXT_2()));
+        }
         if let Some(org) = org_standards(&mut app.milestones_view, &dir) {
             org_line(ui, &org);
         }
@@ -951,15 +1001,16 @@ mod tests {
     #[test]
     fn a_timeout_kills_the_whole_check() {
         let start = Instant::now();
-        let (code, out) = run_gate(
-            "sleep 30",
-            Gate::Own,
-            None,
-            Path::new("/tmp"),
-            Duration::from_secs(1),
+        let run = Run {
+            cmd: "sleep 30",
+            gate: Gate::Own,
+            base: None,
+        };
+        let out = run_gate(None, run, Path::new("/tmp"), Duration::from_secs(1));
+        assert!(
+            matches!(&out, Outcome::Unverified(t) if t.contains("timed out")),
+            "{out:?}"
         );
-        assert_eq!(code, None);
-        assert!(out.contains("timed out"), "{out}");
         assert!(
             start.elapsed() < Duration::from_secs(10),
             "took {:?}",
@@ -996,6 +1047,84 @@ mod gate_tests {
         assert_eq!(code, None);
         assert!(out.contains("start") && out.contains("timed out"), "{out}");
         assert!(took < Duration::from_secs(10), "took {took:?}");
+    }
+
+    /// An hk that writes down how it was called and prints `answer`.
+    fn fake_hk(name: &str, answer: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("relay-hk-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("answer"), answer).unwrap();
+        let hk = dir.join("hk");
+        let script = "#!/bin/sh\nd=$(dirname \"$0\")\nprintf '%s\\n' \"$@\" > \"$d/args\"\ncat \"$d/answer\"\n";
+        std::fs::write(&hk, script).unwrap();
+        std::fs::set_permissions(&hk, std::fs::Permissions::from_mode(0o755)).unwrap();
+        hk
+    }
+
+    #[test]
+    fn hk_runs_the_check_and_says_whether_it_tested_anything() {
+        let nothing = include_str!("../../crates/relay-core/tests/hk_verdict/not_checked.json");
+        let hk = fake_hk("json", nothing);
+        let limit = Duration::from_secs(600);
+        let run = |gate, base| {
+            let cmd = "npm run test";
+            let out = run_gate(Some(&hk), Run { cmd, gate, base }, Path::new("/tmp"), limit);
+            let args = std::fs::read_to_string(hk.with_file_name("args")).unwrap();
+            (out, args.lines().map(String::from).collect::<Vec<_>>())
+        };
+        let (out, args) = run(Gate::Tests, None);
+        assert!(
+            matches!(&out, Outcome::Unverified(t) if t.contains("ran no tests")),
+            "{out:?}"
+        );
+        let want = "verdict /tmp --run|npm run test|--timeout 600";
+        assert_eq!(args.join(" "), want.replace('|', " "));
+        assert!(args.contains(&"npm run test".to_string()), "one argument");
+        let (_, args) = run(Gate::HkVerify, Some("abc123"));
+        assert_eq!(args.join(" "), "verdict /tmp --base abc123 --timeout 600");
+        let _ = std::fs::remove_dir_all(hk.parent().unwrap());
+    }
+
+    #[test]
+    fn an_hk_too_old_to_answer_is_named_not_believed() {
+        let hk = fake_hk("old", "hk: unknown command `verdict`\n\nUsage: ...\n");
+        let run = Run {
+            cmd: "npm run test",
+            gate: Gate::Tests,
+            base: None,
+        };
+        let out = run_gate(Some(&hk), run, Path::new("/tmp"), Duration::from_secs(9));
+        assert!(
+            matches!(&out, Outcome::Unverified(t) if t.contains("update hook-n-hooks")
+                && t.contains("unknown command")),
+            "{out:?}"
+        );
+        let _ = std::fs::remove_dir_all(hk.parent().unwrap());
+    }
+
+    #[test]
+    fn without_hk_the_exit_code_speaks_and_the_note_says_so() {
+        let run = |cmd, gate| {
+            let limit = Duration::from_secs(9);
+            run_gate(
+                None,
+                Run {
+                    cmd,
+                    gate,
+                    base: None,
+                },
+                Path::new("/tmp"),
+                limit,
+            )
+        };
+        assert!(matches!(run("true", Gate::Tests), Outcome::Passed(how) if how.contains("hk")));
+        assert_eq!(run("true", Gate::Own), Outcome::Passed(String::new()));
+        assert!(matches!(run("false", Gate::Tests), Outcome::Failed(_)));
+        assert!(matches!(
+            run("hk verify", Gate::HkVerify),
+            Outcome::Unverified(_)
+        ));
     }
 
     #[test]

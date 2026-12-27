@@ -27,15 +27,7 @@ pub enum Incoming {
     /// The terminal moved to another conversation (`/clear`, `/resume`).
     Conversation(String),
     /// A milestone gate finished on its worker thread.
-    Gate {
-        milestone: i64,
-        code: Option<i32>,
-        gate: relay_core::milestones::Gate,
-        /// The files changed while it ran.
-        moved: bool,
-        check: String,
-        output: String,
-    },
+    Gate(crate::milestones::GateResult),
 }
 
 pub struct SessionEvent {
