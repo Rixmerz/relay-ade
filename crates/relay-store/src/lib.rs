@@ -238,8 +238,26 @@ fn add_columns(conn: &Connection, table: &str, columns: &[(&str, &str)]) -> Resu
     Ok(())
 }
 
+/// The legs hold what the user asked and what Claude answered: nobody else on
+/// the machine reads them. SQLite gives its side files the mode of the
+/// database, except to those already there.
+fn close_to_others(path: &Path) {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let _ = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(path);
+    for side in ["", "-wal", "-shm"] {
+        let mut file = path.as_os_str().to_owned();
+        file.push(side);
+        let _ = std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
+        close_to_others(path);
         Self::init(Connection::open(path)?)
     }
 
@@ -916,6 +934,25 @@ mod tests {
         assert_eq!((g.text.as_str(), g.started_at), ("old", None));
         // Running it twice must not fail on columns that now exist.
         migrate(&s.conn)?;
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_user_reads_the_file() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("relay-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("relay.db");
+        // As an older Relay left it.
+        std::fs::write(&path, b"").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let s = Store::open(&path)?;
+        s.add_project("p")?;
+        for f in std::fs::read_dir(&dir).unwrap().flatten() {
+            let mode = f.metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{:?}", f.file_name());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 
