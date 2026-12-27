@@ -50,12 +50,14 @@ The method works best with three pieces, each usable on its own:
 | Piece | Role |
 |---|---|
 | **Relay** (this repository) | Organises: projects, sessions, the queue of legs, milestones, gates. |
-| [**hook-n-hooks**](https://github.com/Rixmerz/hook-n-hooks) (`hk`) | Verifies: Relay runs gates through `hk run` (compact output, full log kept) or `hk verify`; inside each turn its Stop hook already runs the tests of the changed files. Its request ledger records each prompt; when a leg's `/goal` is met, Relay closes the request that stacked it. |
+| [**hook-n-hooks**](https://github.com/Rixmerz/hook-n-hooks) (`hk`) | Verifies: it runs Relay's gates (`hk verdict`) and says whether anything was tested; inside each turn its Stop hook already runs the tests of the changed files. Its request ledger records each prompt; when a leg's `/goal` is met, Relay closes the request that stacked it. |
 | [**good-practices-rules**](https://github.com/Rixmerz/good-practices-rules) | Defines done: rule files Claude loads by file type, from named linters. Relay shows which ones apply to the project, and the organization standards block above it, if any; fix legs point to them. |
 
-Without `hk`, gates run the command directly; without the rule files, the
-milestones view lists them as not installed. Relay never changes either,
-except to close in `hk`'s ledger the requests it finished.
+Without `hk`, gates run the command directly and trust its exit code: a run
+without tests then counts as a pass, and the milestones view says so. Relay
+finds the `hk` of the plugin by the path it leaves in its data folder
+(`bin-path`), or one on `PATH`, or `HK_BIN`. It never changes either project's
+files, except to mark in `hk`'s ledger the requests it finished.
 
 **Requests that stacked a leg.** `hk` records every prompt you submit
 (slash commands aside) as an open request of that Claude session. A prompt
@@ -180,17 +182,17 @@ are in good-practices-rules.
   kind of project, plus the good-practices rule files that apply. Put a leg in
   a milestone from its card menu, or type it under the milestone.
 - **Gates that never hold the queue**: once every leg of a milestone is done,
-  Relay runs its check in the background through hook-n-hooks: `hk run` with
-  the project's usual tests, with its own package manager or runner
+  Relay runs its check in the background through hook-n-hooks: the project's
+  usual tests, with its own package manager or runner
   (`cargo test --workspace`, `pnpm run test`, `uv run pytest -q`,
-  `./gradlew test`), or `hk verify`, from the commit the milestone's first leg
-  started on, when there are none; each milestone can name its own. The queue
+  `./gradlew test`), or what `hk verify` picks, from the commit the milestone's
+  first leg started on, when there are none; each milestone can name its own. The queue
   keeps going meanwhile; a check that fails while another leg changes files
   runs again once the folder is quiet, before any fix is queued. A
   failure adds one fix leg at the end of the queue (the failing output stays
   on the milestone); after 2 fixes it stops adding them and marks the milestone "Needs you". A
   check that cannot run (it does not start, 10 min timeout), or that tests
-  nothing (a build only, no tests, `hk verify` with nothing to check) marks it
+  nothing (a build only, no tests, a run that found none) marks it
   "Not checked".
 - **Earlier conversations**: adding a folder Claude already worked in lists
   its conversations by Claude's title, with how long ago and how many

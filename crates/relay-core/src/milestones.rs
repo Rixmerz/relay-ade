@@ -339,24 +339,18 @@ impl State {
     }
 }
 
-/// What a gate run returned.
+/// What a gate run returned, with what the milestone's note says of it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
-    Passed,
+    /// What is known of the tests that ran; goes after "`<check>` passed".
+    Passed(String),
     Failed(String),
     Unverified(String),
 }
 
-/// What an `hk` older than its exit code 2 for "nothing tested this" printed
-/// while exiting 0.
-const HK_CHECKED_NOTHING: [&str; 4] = [
-    "No changed files to check",
-    "No command checks",
-    "no test covers",
-    "tests skipped",
-];
+const ONLY_BUILDS: &str = "It builds, but the project has no tests to run.";
 
-/// What a gate runs, for reading its exit code.
+/// What a gate runs, for reading its answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gate {
     /// The command the user gave the milestone: its exit code is the answer.
@@ -368,21 +362,37 @@ pub enum Gate {
     HkVerify,
 }
 
-/// `hk verify` uses 0 passed, 1 failed, 2 not checked, and pytest 5 for no
-/// tests; any other command is pass or fail, and `None` (it never started or
-/// timed out) is not checked. A milestone passes only on something that
-/// tested it: a build that works is said, not taken for a pass.
+/// The answer of `hk verdict` in what it printed. It tells a run that tested
+/// something from one that only ended well. `None`: an hk older than that
+/// command, or one that changed its answer.
+///
+/// hk's tests keep the shape of the samples in `tests/hk_verdict`.
+pub fn hk_outcome(gate: Gate, printed: &str) -> Option<Outcome> {
+    let v = printed.lines().rev().find_map(|l| {
+        let v: serde_json::Value = serde_json::from_str(l).ok()?;
+        (v["hk_verdict"] == 1).then_some(v)
+    })?;
+    let text = v["text"].as_str().unwrap_or_default();
+    Some(match (v["verdict"].as_str()?, v["tests"].as_u64()) {
+        ("failed", _) => Outcome::Failed(tail(text, 12)),
+        ("passed", _) if gate == Gate::Build => Outcome::Unverified(ONLY_BUILDS.into()),
+        ("passed", Some(1)) => Outcome::Passed(" · 1 test".into()),
+        ("passed", Some(n)) => Outcome::Passed(format!(" · {n} tests")),
+        ("passed", None) if gate == Gate::Own => Outcome::Passed(String::new()),
+        ("passed", None) => Outcome::Passed("; how many tests ran is not known".into()),
+        _ => Outcome::Unverified(tail(text, 3)),
+    })
+}
+
+/// A command run without hk: its exit code is all there is, and `None` (it
+/// never started or timed out) is not checked. pytest uses 5 for no tests. A
+/// milestone passes only on something that tested it: a build that works is
+/// said, not taken for a pass.
 pub fn outcome(code: Option<i32>, gate: Gate, output: &str) -> Outcome {
-    // A newer hk starts by saying what it checks, and its exit code holds.
-    let old_hk = !output.lines().any(|l| l.starts_with("Checking "));
-    let nothing = || old_hk && HK_CHECKED_NOTHING.iter().any(|t| output.contains(t));
     match code {
-        Some(0) if gate == Gate::Build => {
-            Outcome::Unverified("It builds, but the project has no tests to run.".into())
-        }
-        Some(0) if gate == Gate::HkVerify && nothing() => Outcome::Unverified(tail(output, 3)),
-        Some(0) => Outcome::Passed,
-        Some(2) if gate == Gate::HkVerify => Outcome::Unverified(tail(output, 3)),
+        Some(0) if gate == Gate::Build => Outcome::Unverified(ONLY_BUILDS.into()),
+        Some(0) if gate == Gate::Own => Outcome::Passed(String::new()),
+        Some(0) => Outcome::Passed("; nobody counted its tests, hk is not installed".into()),
         Some(5) if gate == Gate::Tests && output.contains("no tests ran") => {
             Outcome::Unverified(tail(output, 3))
         }
@@ -409,7 +419,7 @@ pub fn after_gate(
     check: &str,
 ) -> (State, u32, Option<String>) {
     match out {
-        Outcome::Passed => (State::Passed, fixes, None),
+        Outcome::Passed(_) => (State::Passed, fixes, None),
         Outcome::Unverified(_) => (State::Unverified, fixes, None),
         Outcome::Failed(_) if fixes >= MAX_FIXES => (State::NeedsYou, fixes, None),
         Outcome::Failed(_) => (State::Fixing, fixes + 1, Some(fix_leg(name, check))),
@@ -521,25 +531,50 @@ mod tests {
     #[test]
     fn exit_codes_map_to_outcomes() {
         let unverified = |c, g, t| matches!(outcome(c, g, t), Outcome::Unverified(_));
-        assert_eq!(outcome(Some(0), Gate::HkVerify, "ok"), Outcome::Passed);
-        assert_eq!(outcome(Some(0), Gate::Own, ""), Outcome::Passed);
-        assert!(unverified(Some(2), Gate::HkVerify, "x"));
+        assert_eq!(outcome(Some(0), Gate::Own, ""), Outcome::Passed("".into()));
+        // Passed, and the note says what nobody looked at.
+        assert!(matches!(
+            outcome(Some(0), Gate::Tests, "0 tests"),
+            Outcome::Passed(how) if how.contains("nobody counted")
+        ));
         assert!(matches!(
             outcome(Some(2), Gate::Own, "x"),
             Outcome::Failed(_)
         ));
         assert!(unverified(None, Gate::Own, "timeout"));
-        // Nothing tested the work: not a pass.
-        for t in [
-            "No changed files to check.",
-            "hk verify: no test covers a.php; only checked that they compile",
-        ] {
-            assert!(unverified(Some(0), Gate::HkVerify, t), "{t}");
-        }
-        let new = "Checking the last commit (2 file(s)).\nhk verify: no test covers b.py";
-        assert_eq!(outcome(Some(0), Gate::HkVerify, new), Outcome::Passed);
         assert!(unverified(Some(0), Gate::Build, ""));
         assert!(unverified(Some(5), Gate::Tests, "no tests ran in 0.01s"));
+    }
+
+    #[test]
+    fn hk_answers_map_to_outcomes() {
+        let passed = include_str!("../tests/hk_verdict/passed.json");
+        let failed = include_str!("../tests/hk_verdict/failed.json");
+        let nothing = include_str!("../tests/hk_verdict/not_checked.json");
+        let read = |gate, text: &str| hk_outcome(gate, text).unwrap();
+        for gate in [Gate::Own, Gate::Tests, Gate::HkVerify] {
+            assert_eq!(read(gate, passed), Outcome::Passed(" · 12 tests".into()));
+            assert!(matches!(read(gate, failed), Outcome::Failed(_)));
+            // It ended well and tested nothing: not a pass, whoever chose it.
+            assert!(matches!(read(gate, nothing), Outcome::Unverified(_)));
+        }
+        assert!(matches!(read(Gate::Build, passed), Outcome::Unverified(_)));
+        let uncounted = passed.replace("12,", "null,");
+        assert_eq!(read(Gate::Own, &uncounted), Outcome::Passed("".into()));
+        assert!(matches!(
+            read(Gate::Tests, &uncounted),
+            Outcome::Passed(how) if how.contains("not known")
+        ));
+        // Whatever else reached the terminal does not hide the answer.
+        let noisy = format!("a warning\n{passed}\nhk: another");
+        assert_eq!(
+            read(Gate::Tests, &noisy),
+            Outcome::Passed(" · 12 tests".into())
+        );
+        // An older hk prints text, a newer one may change the answer.
+        assert_eq!(hk_outcome(Gate::Tests, "✓ npm test"), None);
+        let other = passed.replace("\"hk_verdict\":1", "\"hk_verdict\":2");
+        assert_eq!(hk_outcome(Gate::Tests, &other), None);
     }
 
     #[test]
@@ -554,7 +589,7 @@ mod tests {
             (State::NeedsYou, MAX_FIXES, None)
         );
         assert_eq!(
-            after_gate(1, &Outcome::Passed, "Core", "x"),
+            after_gate(1, &Outcome::Passed(String::new()), "Core", "x"),
             (State::Passed, 1, None)
         );
     }
