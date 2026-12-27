@@ -1,7 +1,8 @@
 name: release
 
-# A tag publishes the release. Running it by hand (workflow_dispatch) builds
-# both packages as artifacts without publishing, to check a build first.
+# A tag publishes the release; tag.yml creates it and starts this on it. Run by
+# hand on a branch (workflow_dispatch), it builds both packages as artifacts
+# without publishing, to check a build first.
 on:
   push:
     tags: ["v*"]
