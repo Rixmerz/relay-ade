@@ -1,8 +1,8 @@
 //! Milestones: groups of legs with a gate that checks them once all are done.
 //!
-//! Pure rules only: what kind of project a folder holds, which milestones and
-//! good-practices rules fit it, the command that checks it, and what a gate's
-//! result means for the milestone. Gates never hold the queue: a failure adds
+//! Pure rules only: what kind of project a folder holds, which milestones fit
+//! it, the command that checks it, and what a gate's result means for the
+//! milestone. Gates never hold the queue: a failure adds
 //! a fix leg at the end, and gives up after [`MAX_FIXES`].
 
 use std::path::Path;
@@ -66,31 +66,6 @@ impl Kind {
             Kind::Other => &["Plan", "Build", "Ship"],
         }
     }
-
-    /// The good-practices rule files Claude loads for this kind, besides the
-    /// ones that always load. Its `tests/run.sh` keeps these names.
-    pub fn rules(self) -> &'static [&'static str] {
-        match self {
-            Kind::Rust => &["general.md", "rust.md"],
-            Kind::Shopify => &["html.md", "css.md"],
-            Kind::Web => &[
-                "general.md",
-                "typescript.md",
-                "typescript-tests.md",
-                "react.md",
-                "css.md",
-            ],
-            Kind::Deno => &["general.md", "deno.md", "typescript.md"],
-            Kind::Python => &["general.md", "python.md", "python-tests.md"],
-            Kind::Go => &["general.md", "go.md"],
-            Kind::Java => &["general.md", "java.md", "java-tests.md", "kotlin.md"],
-            Kind::Dotnet => &["general.md", "csharp.md", "csharp-tests.md"],
-            Kind::Php => &["general.md", "php.md"],
-            Kind::Ruby => &["general.md", "ruby.md"],
-            Kind::Swift => &["general.md", "swift.md"],
-            Kind::Docs | Kind::Other => &[],
-        }
-    }
 }
 
 /// The path for moving a system to a new stack: each step proves the new one
@@ -105,9 +80,6 @@ pub const MIGRATION: [&str; 8] = [
     "Load tests",
     "Local deploy",
 ];
-
-/// Rule files that load in every project: the ones without `paths:`.
-pub const ALWAYS_RULES: [&str; 4] = ["00-how-to.md", "repo.md", "secrets.md", "workflow.md"];
 
 /// Reads the folder's marker files. Shopify comes before Web because themes
 /// often carry a package.json for their tooling.

@@ -51,7 +51,7 @@ The method works best with three pieces, each usable on its own:
 |---|---|
 | **Relay** (this repository) | Organises: projects, sessions, the queue of legs, milestones, gates. |
 | [**hook-n-hooks**](https://github.com/Rixmerz/hook-n-hooks) (`hk`) | Verifies: it runs Relay's gates (`hk verdict`) and says whether anything was tested; inside each turn its Stop hook already runs the tests of the changed files, and a leg that ends on red stops the queue. Its request ledger records each prompt; when a leg's `/goal` is met, Relay closes the request that stacked it. |
-| [**good-practices-rules**](https://github.com/Rixmerz/good-practices-rules) | Defines done: rule files Claude loads by file type, from named linters. Relay shows which ones apply to the project, and the organization standards block above it, if any; fix legs point to them. |
+| [**good-practices-rules**](https://github.com/Rixmerz/good-practices-rules) | Defines how the code is written: rule files Claude loads by file type, from named linters. Relay shows which ones are installed, and the organization standards block above the project, if any; fix legs point to them. |
 
 Without `hk`, gates run the command directly and trust its exit code: a run
 without tests then counts as a pass, and the milestones view says so. Relay

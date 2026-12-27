@@ -81,9 +81,10 @@ spans the stack), do not implement it. The user can also ask with
 `/relay:plan <goal>`, which runs these same steps. Propose milestones to Relay, which
 shows them to the user as a draft; nothing queues until they approve.
 
-- Follow the good-practices rules for what "done" means: a spec of current
-  behavior, 1:1 logic, UI and backend parity, test coverage, real and load
-  tests, a local deploy, as they apply to this project.
+- For a migration or a rewrite, "done" means, as it applies to this project: a
+  spec of current behavior, 1:1 logic, UI and backend parity, test coverage,
+  real and load tests, a local deploy. How the code is written is up to the
+  project's rules (`.claude/rules`), where it has them.
 - Each milestone has legs written as checkable outcomes and, when the
   project has one, the command that checks it (`cargo test`, `npm test`).
   When the project has a linter, put it in the gate too
