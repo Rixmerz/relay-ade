@@ -187,7 +187,9 @@ are in good-practices-rules.
   usual tests, with its own package manager or runner
   (`cargo test --workspace`, `pnpm run test`, `uv run pytest -q`,
   `./gradlew test`), or what `hk verify` picks, from the commit the milestone's
-  first leg started on, when there are none; each milestone can name its own. The queue
+  first leg started on, when there are none; each milestone can name its own. The
+  usual tests cover one language: what the milestone changed in another one of the
+  same repository is checked too. The queue
   keeps going meanwhile; a check that fails while another leg changes files
   runs again once the folder is quiet, before any fix is queued. A
   failure adds one fix leg at the end of the queue (the failing output stays
