@@ -201,8 +201,8 @@ impl App {
         let dir = PathBuf::from(dir);
         let (cmd, gate) = gate_command(&m, &dir);
         // Legs commit their work: without the commit the first one started
-        // from, `hk verify` would only see the last.
-        let base = (gate == Gate::HkVerify)
+        // from, hk would only see the last.
+        let base = (gate != Gate::Own)
             .then(|| self.milestone_base(m.id))
             .flatten();
         let r = self
@@ -219,14 +219,14 @@ impl App {
                 gate,
                 base: base.as_deref(),
             };
-            let out = run_gate(hk.as_deref(), run, &dir, GATE_TIMEOUT);
+            let (check, out) = run_gate(hk.as_deref(), run, &dir, GATE_TIMEOUT);
             let moved = before.is_some() && before != rewind::tree(&dir);
             let _ = tx.send(SessionEvent {
                 session_id,
                 event: Incoming::Gate(GateResult {
                     milestone,
                     moved,
-                    check: cmd,
+                    check,
                     out,
                 }),
             });
@@ -342,28 +342,41 @@ struct Run<'a> {
     base: Option<&'a str>,
 }
 
-/// Runs a milestone's check. hk runs it when there is one, and also says
-/// whether anything was tested; without it the command runs as is, and its
-/// exit code is all there is.
-fn run_gate(hk: Option<&Path>, run: Run, dir: &Path, limit: Duration) -> Outcome {
+/// Runs a milestone's check, and gives the command that answered with what it
+/// said. hk runs it when there is one, and also says whether anything was
+/// tested; without it the command runs as is, and its exit code is all there is.
+fn run_gate(hk: Option<&Path>, run: Run, dir: &Path, limit: Duration) -> (String, Outcome) {
     let Run { cmd, gate, base } = run;
     let Some(hk) = hk else {
         if gate == Gate::HkVerify {
-            return Outcome::Unverified(format!("{NO_HK} This project has no other check."));
+            let why = format!("{NO_HK} This project has no other check.");
+            return (cmd.into(), Outcome::Unverified(why));
         }
         let (code, printed) = run_command(shell(cmd), cmd, dir, limit);
-        return ms::outcome(code, gate, &printed);
+        return (cmd.into(), ms::outcome(code, gate, &printed));
     };
-    let mut c = Command::new(hk);
-    c.arg("verdict").arg(dir);
-    if gate != Gate::HkVerify {
-        c.args(["--run", cmd]);
-    } else if let Some(base) = base {
-        c.args(["--base", base]);
+    let ask = |args: &[&str]| ask_verdict(hk, args, gate, dir, limit);
+    let usual = match (gate, base) {
+        (Gate::HkVerify, Some(base)) => ask(&["--base", base]),
+        (Gate::HkVerify, None) => ask(&[]),
+        _ => ask(&["--run", cmd]),
+    };
+    // The usual command tests one of the languages of a repository. What the
+    // milestone changed in the others is checked too.
+    if let (Gate::Tests, Outcome::Passed(_), Some(base)) = (gate, &usual, base)
+        && let failed @ Outcome::Failed(_) = ask(&["--base", base])
+    {
+        return (format!("{HK_VERIFY} --base {base}"), failed);
     }
+    (cmd.into(), usual)
+}
+
+fn ask_verdict(hk: &Path, args: &[&str], gate: Gate, dir: &Path, limit: Duration) -> Outcome {
+    let mut c = Command::new(hk);
     let secs = limit.as_secs().to_string();
+    c.arg("verdict").arg(dir).args(args);
     c.args(["--timeout", secs.as_str()]);
-    let (_, printed) = run_command(c, cmd, dir, limit + HK_LAST_WORDS);
+    let (_, printed) = run_command(c, "hk verdict", dir, limit + HK_LAST_WORDS);
     ms::hk_outcome(gate, &printed).unwrap_or_else(|| {
         let said = printed.lines().next().unwrap_or("it said nothing");
         let hk = hk.display();
@@ -1104,7 +1117,7 @@ mod tests {
             gate: Gate::Own,
             base: None,
         };
-        let out = run_gate(None, run, Path::new("/tmp"), Duration::from_secs(1));
+        let (_, out) = run_gate(None, run, Path::new("/tmp"), Duration::from_secs(1));
         assert!(
             matches!(&out, Outcome::Unverified(t) if t.contains("timed out")),
             "{out:?}"
@@ -1170,14 +1183,12 @@ mod gate_tests {
 
     /// An hk that writes down how it was called and prints `answer`.
     fn fake_hk(name: &str, answer: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("relay-hk-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("answer"), answer).unwrap();
         let hk = dir.join("hk");
         let script = "#!/bin/sh\nd=$(dirname \"$0\")\nprintf '%s\\n' \"$@\" > \"$d/args\"\ncat \"$d/answer\"\n";
-        std::fs::write(&hk, script).unwrap();
-        std::fs::set_permissions(&hk, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::ui_tests::write_script(&hk, script);
         hk
     }
 
@@ -1188,7 +1199,7 @@ mod gate_tests {
         let limit = Duration::from_secs(600);
         let run = |gate, base| {
             let cmd = "npm run test";
-            let out = run_gate(Some(&hk), Run { cmd, gate, base }, Path::new("/tmp"), limit);
+            let (_, out) = run_gate(Some(&hk), Run { cmd, gate, base }, Path::new("/tmp"), limit);
             let args = std::fs::read_to_string(hk.with_file_name("args")).unwrap();
             (out, args.lines().map(String::from).collect::<Vec<_>>())
         };
@@ -1205,6 +1216,47 @@ mod gate_tests {
         let _ = std::fs::remove_dir_all(hk.parent().unwrap());
     }
 
+    /// A Rust project with a web folder: `cargo test` says nothing of the web.
+    #[test]
+    fn what_changed_in_another_language_is_checked_too() {
+        let hk = fake_hk("mixed", "");
+        let answers = |base: &str| {
+            let passed = include_str!("../../crates/relay-core/tests/hk_verdict/passed.json");
+            // Not echo: some shells read the escapes of the JSON.
+            let script = format!(
+                "#!/bin/sh\ncase \"$*\" in\n*--base*) printf '%s\\n' '{}' ;;\n*) printf '%s\\n' '{}' ;;\nesac\n",
+                base.trim(),
+                passed.trim()
+            );
+            crate::ui_tests::write_script(&hk, &script);
+        };
+        let run = |gate| {
+            let run = Run {
+                cmd: "cargo test --workspace",
+                gate,
+                base: Some("abc123"),
+            };
+            run_gate(Some(&hk), run, Path::new("/tmp"), Duration::from_secs(9))
+        };
+        answers(include_str!(
+            "../../crates/relay-core/tests/hk_verdict/failed.json"
+        ));
+        let (check, out) = run(Gate::Tests);
+        assert!(matches!(out, Outcome::Failed(_)), "{out:?}");
+        // The fix leg must run what failed, not what passed.
+        assert_eq!(check, "hk verify --base abc123");
+        // The user's own command is the whole answer.
+        assert!(matches!(run(Gate::Own).1, Outcome::Passed(_)));
+        // Nothing more to test there: what the usual command said stands.
+        answers(include_str!(
+            "../../crates/relay-core/tests/hk_verdict/not_checked.json"
+        ));
+        let (check, out) = run(Gate::Tests);
+        assert!(matches!(out, Outcome::Passed(_)), "{out:?}");
+        assert_eq!(check, "cargo test --workspace");
+        let _ = std::fs::remove_dir_all(hk.parent().unwrap());
+    }
+
     #[test]
     fn an_hk_too_old_to_answer_is_named_not_believed() {
         let hk = fake_hk("old", "hk: unknown command `verdict`\n\nUsage: ...\n");
@@ -1213,7 +1265,7 @@ mod gate_tests {
             gate: Gate::Tests,
             base: None,
         };
-        let out = run_gate(Some(&hk), run, Path::new("/tmp"), Duration::from_secs(9));
+        let (_, out) = run_gate(Some(&hk), run, Path::new("/tmp"), Duration::from_secs(9));
         assert!(
             matches!(&out, Outcome::Unverified(t) if t.contains("update hook-n-hooks")
                 && t.contains("unknown command")),
@@ -1236,6 +1288,7 @@ mod gate_tests {
                 Path::new("/tmp"),
                 limit,
             )
+            .1
         };
         assert!(matches!(run("true", Gate::Tests), Outcome::Passed(how) if how.contains("hk")));
         assert_eq!(run("true", Gate::Own), Outcome::Passed(String::new()));
