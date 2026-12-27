@@ -159,6 +159,12 @@ CREATE TABLE IF NOT EXISTS milestone_legs (
 CREATE INDEX IF NOT EXISTS milestone_legs_by_milestone ON milestone_legs(milestone_id);
 ";
 
+/// The format of the data (`PRAGMA user_version`). Raise it when a Relay that
+/// does not know the change would misread or lose something: a new status, or a
+/// new column of `goals`, whose rows are written anew on every save. It then
+/// leaves the file alone instead.
+const FORMAT: i64 = 1;
+
 /// The setting holding the highest session id ever given. SQLite reuses the
 /// id of a deleted last row, and the new session would inherit what is kept
 /// under the old one's.
@@ -266,11 +272,23 @@ impl Store {
     }
 
     fn init(conn: Connection) -> Result<Self> {
+        let format: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if format > FORMAT {
+            return Err(Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_SCHEMA),
+                Some(format!(
+                    "a newer Relay wrote this data (format {format}, this one knows {FORMAT}): update Relay"
+                )),
+            ));
+        }
         conn.execute_batch(
             "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;",
         )?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
+        if format < FORMAT {
+            conn.pragma_update(None, "user_version", FORMAT)?;
+        }
         Ok(Self {
             conn,
             cache: RefCell::default(),
@@ -953,6 +971,21 @@ mod tests {
             assert_eq!(mode & 0o077, 0, "{:?}", f.file_name());
         }
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn a_newer_format_is_left_alone() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("relay-format-{}.db", std::process::id()));
+        let s = Store::open(&path)?;
+        s.add_project("p")?;
+        s.conn.pragma_update(None, "user_version", FORMAT + 1)?;
+        drop(s);
+        let before = std::fs::read(&path).unwrap();
+        let refused = Store::open(&path).err().unwrap().to_string();
+        assert!(refused.contains("update Relay"), "{refused}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let _ = std::fs::remove_file(&path);
         Ok(())
     }
 

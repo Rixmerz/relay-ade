@@ -1992,6 +1992,8 @@ fn main() -> eframe::Result {
         Ok(s) => s,
         Err(e) => {
             log::error!("cannot open database: {e}");
+            // Started from the desktop, nobody sees the log.
+            notify::send("Relay cannot start", &e.to_string());
             std::process::exit(1);
         }
     };
