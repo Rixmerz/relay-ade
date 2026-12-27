@@ -1183,14 +1183,12 @@ mod gate_tests {
 
     /// An hk that writes down how it was called and prints `answer`.
     fn fake_hk(name: &str, answer: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("relay-hk-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("answer"), answer).unwrap();
         let hk = dir.join("hk");
         let script = "#!/bin/sh\nd=$(dirname \"$0\")\nprintf '%s\\n' \"$@\" > \"$d/args\"\ncat \"$d/answer\"\n";
-        std::fs::write(&hk, script).unwrap();
-        std::fs::set_permissions(&hk, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::ui_tests::write_script(&hk, script);
         hk
     }
 
@@ -1221,7 +1219,6 @@ mod gate_tests {
     /// A Rust project with a web folder: `cargo test` says nothing of the web.
     #[test]
     fn what_changed_in_another_language_is_checked_too() {
-        use std::os::unix::fs::PermissionsExt;
         let hk = fake_hk("mixed", "");
         let answers = |base: &str| {
             let passed = include_str!("../../crates/relay-core/tests/hk_verdict/passed.json");
@@ -1231,8 +1228,7 @@ mod gate_tests {
                 base.trim(),
                 passed.trim()
             );
-            std::fs::write(&hk, script).unwrap();
-            std::fs::set_permissions(&hk, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::ui_tests::write_script(&hk, &script);
         };
         let run = |gate| {
             let run = Run {

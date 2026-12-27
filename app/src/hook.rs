@@ -361,13 +361,11 @@ mod tests {
 
     #[test]
     fn a_stacked_prompt_is_held_in_hk_and_a_stuck_hk_does_not_hold_the_user() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("relay-hold-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let hk = dir.join("hk");
         let install = |script: &str| {
-            std::fs::write(&hk, format!("#!/bin/sh\n{script}\n")).unwrap();
-            std::fs::set_permissions(&hk, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::ui_tests::write_script(&hk, &format!("#!/bin/sh\n{script}\n"));
         };
         install("echo \"$@\" > args; cat > prompt");
         let payload = serde_json::json!({
