@@ -11,6 +11,12 @@ yanked = "deny"
 # A crate its author stopped maintaining matters when Relay picked it; one
 # deep under eframe is not Relay's to replace. Vulnerabilities always fail.
 unmaintained = "workspace"
+ignore = [
+    # zbus 5 has no fix, and only the tests build it: egui_kittest turns on
+    # eframe's accesskit. [bans] keeps it out of the app. Remove both once
+    # accesskit_unix takes zbus 6.9.
+    { id = "RUSTSEC-2026-0724", reason = "only built for the tests; no fix in zbus 5" },
+]
 
 [licenses]
 version = 2
@@ -32,6 +38,9 @@ private = { ignore = false }
 [bans]
 multiple-versions = "allow"
 wildcards = "allow"
+deny = [
+    { crate = "zbus", wrappers = ["accesskit_unix", "atspi-common", "atspi-proxies"] },
+]
 
 [sources]
 unknown-registry = "deny"
