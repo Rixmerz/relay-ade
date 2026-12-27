@@ -285,6 +285,8 @@ pub struct Engine {
     revived: bool,
     /// A verdict on the goal came in the turn under way.
     verdict_this_turn: bool,
+    /// The leg whose goal was met in the turn under way.
+    met: Option<i64>,
     /// Compact the conversation before starting a leg when the context is
     /// larger than this; `None` never compacts.
     pub compact_above: Option<u64>,
@@ -698,6 +700,7 @@ impl Engine {
         self.awaiting_set = false;
         self.busy = true;
         self.clear_pending = false;
+        self.met = None;
         self.last_text = None;
         self.pending_reason = None;
         let text = self.goals[idx].text.clone();
@@ -954,6 +957,7 @@ impl Engine {
         use TranscriptEvent as E;
         self.stop_blocked = false;
         self.held_open = false;
+        self.met = None;
         self.running_tools.clear();
         self.activity = None;
         self.turn_tools = 0;
@@ -1064,6 +1068,30 @@ impl Engine {
         vec![Action::Send(GOAL_CLEAR.into())]
     }
 
+    /// The leg that was met in the turn `ev` ends. The verdict is written
+    /// while the other Stop hooks may still run, and one of them can send
+    /// Claude back to work: what the turn left is known only when it is over.
+    pub fn met_in_turn(&self, ev: &TranscriptEvent) -> Option<i64> {
+        let over = match ev {
+            TranscriptEvent::TurnEnd => !self.stop_blocked,
+            TranscriptEvent::TurnClosed => self.held_open,
+            _ => false,
+        };
+        self.met.filter(|_| over)
+    }
+
+    /// Leg `id` was met but left something failing: auto-pass stops, since the
+    /// legs after it would build on that, and its card keeps why.
+    pub fn stop_after(&mut self, id: i64, why: &str) {
+        self.autorun = false;
+        if let Some(g) = self.goals.iter_mut().find(|g| g.id == id) {
+            g.reason = Some(match &g.reason {
+                Some(r) => format!("{why}. {r}"),
+                None => why.to_string(),
+            });
+        }
+    }
+
     /// The text of a leg just paused for stalling, once.
     pub fn take_stalled(&mut self) -> Option<String> {
         self.stalled.take()
@@ -1164,6 +1192,7 @@ impl Engine {
         g.summary = self.last_text.take();
         g.reason = reason;
         g.finished_at = Some(now_secs());
+        self.met = Some(g.id);
         self.clear_pending = true;
     }
 
@@ -1867,6 +1896,28 @@ mod tests {
         let mut e = running(&["a"]);
         e.delete(1);
         assert_eq!(e.goals().len(), 1);
+    }
+
+    #[test]
+    fn a_met_leg_is_judged_when_its_turn_is_over() {
+        let mut e = running(&["a", "b"]);
+        assert_eq!(e.met_in_turn(&E::TurnEnd), None);
+        e.on_event(met("a"));
+        // hk sent Claude back to work after the verdict: not over yet.
+        e.on_event(E::StopBlocked);
+        assert_eq!(e.met_in_turn(&E::TurnEnd), None);
+        assert!(e.on_event(E::TurnEnd).is_empty());
+        assert_eq!(e.met_in_turn(&E::AssistantText("fixed".into())), None);
+        // The next stop goes through, or Claude gives up on the hook.
+        assert_eq!(e.met_in_turn(&E::TurnEnd), Some(1));
+        assert_eq!(e.met_in_turn(&E::TurnClosed), Some(1));
+        e.stop_after(1, "Met, but `x` fails");
+        assert!(e.on_event(E::TurnEnd).is_empty(), "the next leg waits");
+        assert_eq!(e.met_in_turn(&E::TurnEnd), None, "said once");
+        assert_eq!(e.set_autorun(true), vec![Action::Send(sent("b"))]);
+        // The closing line of a turn already over ends nothing.
+        e.on_event(met("b"));
+        assert_eq!(e.met_in_turn(&E::TurnClosed), None);
     }
 
     #[test]
