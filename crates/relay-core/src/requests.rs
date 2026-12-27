@@ -3,9 +3,10 @@
 //! hk records every prompt the user submits (slash commands aside) as an open
 //! request of that Claude session. A prompt Relay's hook stacks is blocked
 //! from reaching Claude, but hk's own hook runs on the same submit and still
-//! records it, verbatim: `>> fix the footer`, or a typed list. Relay later
-//! sends that leg as `/goal`, which hk skips, so nothing ever closed the
-//! request. These rules find the requests a met leg completes.
+//! records it, verbatim: `>> fix the footer`, or a typed list. `relay hook`
+//! tells hk that it holds it, so hk does not show it to Claude as pending.
+//! Relay later sends that leg as `/goal`, which hk skips, so nothing else
+//! closes the request. These rules find the requests a finished leg completes.
 
 use crate::engine::split_goals;
 use serde_json::Value;
@@ -13,10 +14,12 @@ use serde_json::Value;
 /// Starts a prompt that stacks even while Claude is idle (see `relay hook`).
 const STACK_PREFIX: &str = ">>";
 
-/// An open request of hk's ledger.
+/// A request of hk's ledger that is not closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
     pub id: u64,
+    /// Kept from Claude by Relay's queue, not one Claude is working on.
+    pub held: bool,
     pub text: String,
     /// Unix seconds when hk recorded it; 0 when it does not say.
     pub at: i64,
@@ -29,10 +32,15 @@ pub fn open_requests(json: &str, session: &str) -> Vec<Request> {
         return Vec::new();
     };
     all.iter()
-        .filter(|r| r["status"] == "open" && r["session"].as_str() == Some(session))
+        .filter(|r| r["session"].as_str() == Some(session))
         .filter_map(|r| {
             Some(Request {
                 id: r["id"].as_u64()?,
+                held: match r["status"].as_str()? {
+                    "held" => true,
+                    "open" => false,
+                    _ => return None,
+                },
                 text: r["text"].as_str()?.to_string(),
                 at: r["ts"].as_i64().unwrap_or(0),
             })
@@ -89,6 +97,7 @@ mod tests {
     fn req(id: u64, text: &str) -> Request {
         Request {
             id,
+            held: false,
             text: text.into(),
             at: 100,
         }
@@ -100,9 +109,17 @@ mod tests {
             {"id":1,"session":"s1","text":"fix the footer","status":"open","ts":100},
             {"id":2,"session":"s2","text":"fix the footer","status":"open"},
             {"id":3,"session":"s1","text":"old","status":"done"},
-            {"id":4,"session":"s1","status":"open"}
+            {"id":4,"session":"s1","status":"open"},
+            {"id":5,"session":"s1","text":">> next","status":"held","note":"relay","ts":100}
         ]"#;
-        assert_eq!(open_requests(json, "s1"), vec![req(1, "fix the footer")]);
+        let held = Request {
+            held: true,
+            ..req(5, ">> next")
+        };
+        assert_eq!(
+            open_requests(json, "s1"),
+            vec![req(1, "fix the footer"), held]
+        );
         assert!(open_requests("hk: not json", "s1").is_empty());
         assert!(open_requests("{}", "s1").is_empty());
     }

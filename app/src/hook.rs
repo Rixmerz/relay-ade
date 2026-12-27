@@ -276,6 +276,21 @@ fn stacking_off(inbox: &str) -> bool {
         .is_some_and(|dir| dir.join(STACKING_OFF).exists())
 }
 
+/// hk's hook runs on this same submit and records the prompt as pending, and
+/// would remind Claude of it after a compaction or in another session: Claude
+/// would then start work that waits in the queue. Best effort: an older hk
+/// does not know the command.
+fn hold_in_hk(hk: &std::path::Path, payload: &serde_json::Value, limit: std::time::Duration) {
+    let (Some(session), Some(prompt)) =
+        (payload["session_id"].as_str(), payload["prompt"].as_str())
+    else {
+        return;
+    };
+    let dir = std::path::Path::new(payload["cwd"].as_str().unwrap_or("."));
+    let args = ["requests", "hold", "--session", session, "--by", "relay"];
+    crate::milestones::ask_hk(hk, dir, &args, prompt, limit);
+}
+
 /// Outside relay (no inbox) the hook lets every prompt through untouched.
 pub fn run() -> i32 {
     let Ok(inbox) = std::env::var(INBOX_ENV) else {
@@ -325,6 +340,10 @@ pub fn run() -> i32 {
         eprintln!("relay hook: cannot write {inbox}: {e}");
         return 0;
     }
+    if let Some(hk) = crate::milestones::find_hk() {
+        // The user waits for this hook, so hk gets a moment and no more.
+        hold_in_hk(&hk, &payload, std::time::Duration::from_secs(2));
+    }
     let out = serde_json::json!({
         "decision": "block",
         "reason": match legs.as_slice() {
@@ -339,6 +358,31 @@ pub fn run() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stacked_prompt_is_held_in_hk_and_a_stuck_hk_does_not_hold_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("relay-hold-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hk = dir.join("hk");
+        let install = |script: &str| {
+            std::fs::write(&hk, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&hk, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        install("echo \"$@\" > args; cat > prompt");
+        let payload = serde_json::json!({
+            "session_id": "s-1", "cwd": dir, "prompt": ">> fix a\nand b"});
+        hold_in_hk(&hk, &payload, std::time::Duration::from_secs(9));
+        let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
+        assert_eq!(read("args"), "requests hold --session s-1 --by relay\n");
+        assert_eq!(read("prompt"), ">> fix a\nand b", "as hk's own hook got it");
+        install("exec sleep 30");
+        let long = serde_json::json!({"session_id": "s-1", "prompt": "x".repeat(200_000)});
+        let start = std::time::Instant::now();
+        hold_in_hk(&hk, &long, std::time::Duration::from_millis(200));
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_off_switch_sits_beside_the_inbox() {

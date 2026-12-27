@@ -1058,7 +1058,7 @@ fn queued_card(
                 if again.clicked() {
                     *action = Some(CardAction::Again(g.id));
                 }
-                if ui.button("Mark done").clicked() {
+                if ui.add(egui::Button::new("Mark done").small()).clicked() {
                     *action = Some(CardAction::MarkDone(g.id));
                 }
             }

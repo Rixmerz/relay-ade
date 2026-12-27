@@ -57,15 +57,16 @@ Without `hk`, gates run the command directly and trust its exit code: a run
 without tests then counts as a pass, and the milestones view says so. Relay
 finds the `hk` of the plugin by the path it leaves in its data folder
 (`bin-path`), or one on `PATH`, or `HK_BIN`. It never changes either project's
-files, except to mark in `hk`'s ledger the requests it finished.
+files, except to mark in `hk`'s ledger the requests it holds or finished.
 
 **Requests that stacked a leg.** `hk` records every prompt you submit
 (slash commands aside) as an open request of that Claude session. A prompt
 Relay's hook stacks never reaches Claude, but `hk`'s hook runs on the same
-submit and records it, and the leg is later sent as `/goal`, which `hk`
-skips: nothing would close it. So when a leg's `/goal` is met and `hk` is on
-`PATH`, Relay runs `hk requests list --json` in the session's folder and
-closes, with `hk requests done <id> --evidence "relay: goal met: <leg>"`,
+submit and records it. Relay's hook tells `hk` that it holds it (`hk requests
+hold`), so `hk` does not remind Claude of work that waits in the queue. The leg
+is later sent as `/goal`, which `hk` skips: nothing would close the request. So
+when a leg's `/goal` is met, Relay runs `hk requests list --json` in the
+session's folder and closes, with `hk requests done <id> --evidence "relay: goal met: <leg>"`,
 the open requests of that session whose prompt stacked the leg (the same
 text once `>>` and spacing are set aside; a pasted list closes once all its
 legs are done). It runs in the background and never holds the queue; a

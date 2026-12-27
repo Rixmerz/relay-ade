@@ -785,7 +785,7 @@ impl App {
         };
         if self.board(session_id).goals().iter().any(done) {
             self.gate_finished(session_id, &before);
-            self.close_hk_requests(session_id, &leg.text);
+            self.close_hk_requests(session_id, &leg.text, true);
         }
     }
 
@@ -1041,11 +1041,16 @@ impl App {
             self.chat.asks.on_event(session_id, &ev, idle);
         }
         let board = self.board(session_id);
-        let met_leg = doing
-            .filter(|_| met)
-            .and_then(|id| board.goals().iter().find(|g| g.id == id))
-            .filter(|g| g.status == relay_core::engine::GoalStatus::Done)
-            .map(|g| g.text.clone());
+        let is_done = |g: &&relay_core::engine::Goal| {
+            g.status == relay_core::engine::GoalStatus::Done && !g.checkpoint
+        };
+        let ended: Vec<(String, bool)> = board
+            .goals()
+            .iter()
+            .filter(is_done)
+            .filter(|g| !before.iter().filter(is_done).any(|b| b.id == g.id))
+            .map(|g| (g.text.clone(), met && doing == Some(g.id)))
+            .collect();
         if let Some(leg) = board.take_stalled() {
             let msg = if board.autorun {
                 format!("Set aside a leg Claude can only wait on; the queue goes on: {leg}")
@@ -1089,8 +1094,8 @@ impl App {
         if any_done {
             self.gate_finished(session_id, &before);
         }
-        if let Some(leg) = met_leg {
-            self.close_hk_requests(session_id, &leg);
+        for (leg, met) in ended {
+            self.close_hk_requests(session_id, &leg, met);
         }
         actions
     }

@@ -371,6 +371,48 @@ fn run_gate(hk: Option<&Path>, run: Run, dir: &Path, limit: Duration) -> Outcome
     })
 }
 
+/// Asks hk something it answers at once, with `input` on its stdin. `None`
+/// when it did not end in time; an hk without the command says so at once.
+pub(crate) fn ask_hk(
+    hk: &Path,
+    dir: &Path,
+    args: &[&str],
+    input: &str,
+    limit: Duration,
+) -> Option<String> {
+    let mut child = Command::new(hk)
+        .args(args)
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    // On its own thread: a long input fills the pipe of an hk that does not
+    // read. Dropped after writing, since hk reads to the end.
+    if let Some(mut to) = child.stdin.take() {
+        let input = input.to_string();
+        std::thread::spawn(move || std::io::Write::write_all(&mut to, input.as_bytes()));
+    }
+    let (out, closed) = collect(child.stdout.take());
+    let start = Instant::now();
+    let ended = loop {
+        match child.try_wait() {
+            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(5)),
+            Ok(Some(_)) => break true,
+            _ => break false,
+        }
+    };
+    if !ended {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    let _ = closed.recv_timeout(limit);
+    let out = out.lock().unwrap_or_else(PoisonError::into_inner);
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
 /// The hk to ask: `HK_BIN`, else the one whose hooks run in the sessions
 /// (it leaves its path at the start of each), else the one on `PATH`. The
 /// plugin keeps its own copy, which is on no `PATH` but Claude's.
@@ -477,10 +519,12 @@ fn collect(
 }
 
 impl App {
-    /// A leg's `/goal` was met: closes the hk requests its prompt opened, on a
-    /// worker thread. Best effort: without `hk`, or on any failure, the queue
-    /// goes on and the reason is only logged.
-    pub(crate) fn close_hk_requests(&mut self, session_id: i64, met: &str) {
+    /// A leg is done: closes the hk requests its prompt opened, on a worker
+    /// thread. One that went as a plain prompt (not `met`) only closes the copy
+    /// Relay held: hk recorded it again when it reached Claude. Best effort:
+    /// without `hk`, or on any failure, the queue goes on and the reason is
+    /// only logged.
+    pub(crate) fn close_hk_requests(&mut self, session_id: i64, leg: &str, met: bool) {
         let Some(hk) = find_hk() else {
             return;
         };
@@ -499,12 +543,20 @@ impl App {
             .filter(|g| g.status == GoalStatus::Done && !g.checkpoint)
             .map(|g| (g.text.clone(), g.finished_at.unwrap_or(0)))
             .collect();
-        let met = met.to_string();
-        std::thread::spawn(move || close_requests(&hk, Path::new(&dir), &claude, &met, &done));
+        let leg = leg.to_string();
+        std::thread::spawn(move || {
+            close_requests(&hk, Path::new(&dir), &claude, (&leg, met), &done);
+        });
     }
 }
 
-fn close_requests(hk: &Path, dir: &Path, session: &str, met: &str, done: &[(String, i64)]) {
+fn close_requests(
+    hk: &Path,
+    dir: &Path,
+    session: &str,
+    (leg, met): (&str, bool),
+    done: &[(String, i64)],
+) {
     let hk = |args: &[&str]| {
         Command::new(hk)
             .arg("requests")
@@ -527,10 +579,15 @@ fn close_requests(hk: &Path, dir: &Path, session: &str, met: &str, done: &[(Stri
             return;
         }
     };
-    let open = relay_core::requests::open_requests(&list, session);
+    let mut open = relay_core::requests::open_requests(&list, session);
+    open.retain(|r| met || r.held);
     let done: Vec<(&str, i64)> = done.iter().map(|(t, at)| (t.as_str(), *at)).collect();
-    let evidence = relay_core::requests::evidence(met);
-    for id in relay_core::requests::completed_by(&open, met, &done) {
+    let evidence = if met {
+        relay_core::requests::evidence(leg)
+    } else {
+        "relay: sent to Claude as a prompt".to_string()
+    };
+    for id in relay_core::requests::completed_by(&open, leg, &done) {
         let id = id.to_string();
         match hk(&["done", id.as_str(), "--evidence", evidence.as_str()]) {
             Ok(o) if o.status.success() => log::info!("closed hk request #{id}: {evidence}"),
