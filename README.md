@@ -349,9 +349,10 @@ Elsewhere, build it and copy `packaging/relay.desktop` and
 cargo build --release -p relay   # target/release/relay
 ```
 
-Pushing a `v*` tag runs `.github/workflows/release.yml`, which tests, builds
-and attaches a Linux tarball and a macOS disk image to a GitHub release.
-Running the workflow by hand builds both as artifacts without publishing.
+A new version in `Cargo.toml` is tagged when it reaches `main`, which runs
+`.github/workflows/release.yml`: it tests, builds and attaches a Linux tarball
+and a macOS disk image to a GitHub release. Running that workflow by hand on a
+branch builds both as artifacts without publishing.
 
 Optional on Linux: a Nerd Font (for prompt icons), `libnotify`
 (notifications) and `xdg-utils` (links).
