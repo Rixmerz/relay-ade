@@ -327,6 +327,8 @@ fn card(app: &mut App, c: &Value) -> Answer {
         "prompt" => CardAction::AsPrompt(need()?, true),
         "goal" => CardAction::AsPrompt(need()?, false),
         "rewind" => CardAction::Rewind(need()?),
+        "again" => CardAction::Again(need()?),
+        "done" => CardAction::MarkDone(need()?),
         "handoff" => {
             let to = c["to"]
                 .as_i64()
@@ -335,7 +337,7 @@ fn card(app: &mut App, c: &Value) -> Answer {
         }
         other => return Err(format!("unknown card action {other:?}")),
     };
-    let passing = matches!(action, CardAction::SendNow(_));
+    let passing = matches!(action, CardAction::SendNow(_) | CardAction::Again(_));
     if passing && !app.is_live(sid) {
         return Err(NOT_OPEN.into());
     }
@@ -501,7 +503,7 @@ Commands (session defaults to the selected one):
   open session=N | select session=N
   add session=N text=T                  a leg added in Relay
   stack session=N text=T                a leg as the hook writes it
-  card session=N action=pass|delete|retry|halt|move|edit|prompt|goal|rewind|handoff id=N [to=N] [text=T]
+  card session=N action=pass|delete|retry|halt|move|edit|prompt|goal|rewind|handoff|again|done id=N [to=N] [text=T]
   autorun session=N on=true|false
   blocked session=N reason=T [holds_queue=true]
                                         only the user can unblock the running leg:

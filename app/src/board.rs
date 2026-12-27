@@ -211,6 +211,10 @@ pub(crate) enum CardAction {
     Rewind(i64),
     /// Send a finished leg's outcome to another session as context.
     HandOff(i64, i64),
+    /// Send a leg cut short again.
+    Again(i64),
+    /// A leg cut short was finished after all.
+    MarkDone(i64),
 }
 
 /// Carries out a card action. The board and `relay ctl` both come here, so a
@@ -235,15 +239,28 @@ pub(crate) fn run_action(app: &mut App, sid: i64, a: CardAction) {
         app.apply(sid, actions);
         return;
     }
+    if let CardAction::MarkDone(id) = a {
+        let before = app.board(sid).goals().to_vec();
+        let actions = app.board(sid).mark_done(id);
+        app.apply(sid, actions);
+        app.gate_finished(sid, &before);
+        return;
+    }
     let b = app.board(sid);
     let actions = match a {
+        CardAction::Again(id) => {
+            b.reorder(id, 0);
+            b.set_autorun(true)
+        }
         CardAction::Move(id, to) => {
+            let held = holds_queue(b, id);
             b.reorder(id, to);
-            Vec::new()
+            go_on(b, held)
         }
         CardAction::Delete(id) => {
             let index = b.goals().iter().position(|g| g.id == id);
             let goal = index.map(|i| b.goals()[i].clone());
+            let held = holds_queue(b, id);
             b.delete(id);
             // The running leg stays: there is nothing to undo.
             if b.goals().iter().any(|g| g.id == id) {
@@ -261,9 +278,10 @@ pub(crate) fn run_action(app: &mut App, sid: i64, a: CardAction) {
                     milestone,
                 });
             }
-            Vec::new()
+            go_on(app.board(sid), held)
         }
         CardAction::MoveTo(id, to) => {
+            let held = holds_queue(b, id);
             if let Some(goal) = b.take_goal(id) {
                 let ms = app.store.leg_milestone(sid, id).ok().flatten();
                 let _ = app.store.assign_leg(sid, id, None);
@@ -276,7 +294,7 @@ pub(crate) fn run_action(app: &mut App, sid: i64, a: CardAction) {
                 }
                 app.apply(to, actions);
             }
-            Vec::new()
+            go_on(app.board(sid), held)
         }
         CardAction::SetMilestone(id, m) => {
             let r = app.store.assign_leg(sid, id, m);
@@ -293,9 +311,23 @@ pub(crate) fn run_action(app: &mut App, sid: i64, a: CardAction) {
             b.set_as_prompt(id, plain);
             Vec::new()
         }
-        CardAction::Halt | CardAction::Rewind(_) | CardAction::HandOff(..) => Vec::new(),
+        CardAction::Halt
+        | CardAction::Rewind(_)
+        | CardAction::HandOff(..)
+        | CardAction::MarkDone(_) => Vec::new(),
     };
     app.apply(sid, actions);
+}
+
+/// Whether the queue waits for the user to say what to do with leg `id`.
+fn holds_queue(b: &relay_core::engine::Engine, id: i64) -> bool {
+    b.goals().iter().any(|g| g.id == id && g.is_interrupted())
+}
+
+/// Once the user decided about the leg that held the queue, it goes on.
+fn go_on(b: &mut relay_core::engine::Engine, held: bool) -> Vec<relay_core::engine::Action> {
+    let on = b.autorun;
+    if held { b.set_autorun(on) } else { Vec::new() }
 }
 
 /// What the running card shows besides the goal itself.
@@ -1011,14 +1043,30 @@ fn queued_card(
                 egui::Label::new(RichText::new(plain(r)).small().color(BATON_TEXT()))
                     .selectable(false),
             )
-            .on_hover_text("Relay set this leg aside (Claude kept waiting on you, or you cleared its /goal), so the legs after it run first. Drag it when it can go on, and it runs again.");
+            .on_hover_text(if g.is_interrupted() {
+                "The legs after it may build on it, so the queue waits for you: look at what it left, then send it again or mark it done."
+            } else {
+                "Relay set this leg aside (Claude kept waiting on you, or you cleared its /goal), so the legs after it run first. Drag it when it can go on, and it runs again."
+            });
         }
         ui.horizontal(|ui| {
+            if g.is_interrupted() {
+                let again = ui
+                    .add_enabled(q.live && !q.waiting, egui::Button::new("Send again").small())
+                    .on_hover_text("Claude goes on in the same conversation, with what it already did")
+                    .on_disabled_hover_text("Open the session first");
+                if again.clicked() {
+                    *action = Some(CardAction::Again(g.id));
+                }
+                if ui.button("Mark done").clicked() {
+                    *action = Some(CardAction::MarkDone(g.id));
+                }
+            }
             if q.passing {
                 ui.label(RichText::new("Sent · waiting for Claude to take it").small().color(TEXT_2()))
                     .on_hover_text("Claude has the prompt; this card finishes when it shows up in the conversation");
             }
-            let send = (!q.passing).then(|| {
+            let send = (!q.passing && !g.is_interrupted()).then(|| {
                 ui.add_enabled(q.live && !q.waiting, egui::Button::new("Pass now").small())
                     .on_hover_text(
                         "Send it to Claude now as a plain prompt; the running leg keeps going",

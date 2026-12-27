@@ -130,6 +130,24 @@ pub fn find_transcript(uuid: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// What a transcript says happened from `since` on (Unix seconds), with the
+/// second of each event. A line without a time takes the one before it.
+pub fn events_since(path: &std::path::Path, since: i64) -> Vec<(i64, TranscriptEvent)> {
+    let text = std::fs::read(path).unwrap_or_default();
+    let mut at = 0;
+    let mut out = Vec::new();
+    for line in String::from_utf8_lossy(&text).lines() {
+        let time = serde_json::from_str::<serde_json::Value>(line)
+            .ok()
+            .and_then(|v| v["timestamp"].as_str()?.parse::<jiff::Timestamp>().ok());
+        at = time.map_or(at, |t| t.as_second());
+        if at >= since {
+            out.extend(parse_line(line).into_iter().map(|e| (at, e)));
+        }
+    }
+    out
+}
+
 /// What a tailer follows: one session's transcript and inbox.
 pub struct Tail {
     pub session_id: i64,

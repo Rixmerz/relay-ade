@@ -64,6 +64,13 @@ impl Goal {
             .is_some_and(|r| SET_ASIDE.iter().any(|why| r.starts_with(why)))
     }
 
+    /// Whether this leg was running when its terminal closed and nobody knows
+    /// how it ended.
+    pub fn is_interrupted(&self) -> bool {
+        let why = self.reason.as_deref().unwrap_or_default();
+        self.status == GoalStatus::Queued && why.starts_with(INTERRUPTED)
+    }
+
     /// Whether starting this leg types it as a plain prompt instead of `/goal`.
     pub fn sends_as_prompt(&self) -> bool {
         self.as_prompt.unwrap_or_else(|| is_question(&self.text))
@@ -304,8 +311,12 @@ pub const REFUSED: &str =
     "Refused: Claude did not take this /goal (it may be too long, or hooks are off)";
 /// The reason on a leg typed several times that never reached Claude.
 pub const LOST: &str = "Not delivered: Claude never got this prompt";
+/// The reason on a leg that ran when its terminal closed. The legs after it
+/// may build on what it left half done, and sending it again could do its work
+/// twice: only this one holds the queue until the user says what to do.
+pub const INTERRUPTED: &str = "Interrupted: the session closed before Relay saw how this ended";
 /// What the reason of a leg auto-pass skips starts with.
-const SET_ASIDE: [&str; 5] = [STALLED, CLEARED, BLOCKED, REFUSED, LOST];
+const SET_ASIDE: [&str; 6] = [STALLED, CLEARED, BLOCKED, REFUSED, LOST, INTERRUPTED];
 /// Turns with no verdict before a confirmed `/goal` counts as lost.
 const SILENT_LIMIT: u8 = 2;
 /// The same while background work runs.
@@ -324,11 +335,13 @@ struct PlainLeg {
 
 impl Engine {
     /// Restores a board. A goal that was running when relay closed goes back to
-    /// the head of the queue: its terminal is gone and must be relaunched.
+    /// the head of the queue, marked as cut short: its terminal is gone and
+    /// must be relaunched (see `settle_interrupted`).
     pub fn new(mut goals: Vec<Goal>) -> Self {
         if let Some(d) = goals.iter().position(|g| g.status == GoalStatus::Doing) {
             let mut g = goals.remove(d);
             g.status = GoalStatus::Queued;
+            g.reason = Some(INTERRUPTED.to_string());
             goals.insert(0, g);
         }
         let last_id = goals.iter().map(|g| g.id).max().unwrap_or(0);
@@ -473,6 +486,7 @@ impl Engine {
             .goals
             .iter()
             .position(|g| g.id == id && g.status == GoalStatus::Queued)?;
+        self.owe_clear(id);
         Some(self.goals.remove(i))
     }
 
@@ -480,6 +494,11 @@ impl Engine {
     pub fn push_goal(&mut self, mut goal: Goal) -> Vec<Action> {
         goal.id = self.next_id();
         goal.status = GoalStatus::Queued;
+        // Moved by the user, like in `reorder`: the queue it goes to has
+        // nothing half done.
+        if goal.is_interrupted() {
+            goal.reason = None;
+        }
         self.goals.push(goal);
         self.pump()
     }
@@ -552,6 +571,7 @@ impl Engine {
 
     /// Deletes a goal that is not running. Confirmation is the UI's job.
     pub fn delete(&mut self, id: i64) {
+        self.owe_clear(id);
         self.goals
             .retain(|g| g.id != id || g.status == GoalStatus::Doing);
     }
@@ -694,7 +714,7 @@ impl Engine {
         {
             return Vec::new();
         }
-        if self.block_clear || self.compacting {
+        if self.block_clear || self.compacting || self.goals.iter().any(Goal::is_interrupted) {
             return Vec::new();
         }
         if let Some(i) = self.goals.iter().position(|g| {
@@ -1229,10 +1249,67 @@ impl Engine {
         }
     }
 
+    /// What became of the leg a closed terminal left running. `past` is what
+    /// the transcript says since the leg started, with the second of each
+    /// event. Claude may have finished it; anything else, a leg that looks
+    /// like it never arrived included, stays as it is, for the user.
+    pub fn settle_interrupted(&mut self, past: Vec<(i64, TranscriptEvent)>) {
+        use TranscriptEvent as E;
+        let Some(i) = self.goals.iter().position(Goal::is_interrupted) else {
+            return;
+        };
+        let text = words(&self.goals[i].text);
+        let mut said = None;
+        for (at, ev) in past {
+            match ev {
+                E::AssistantText(t) => said = Some(t),
+                E::GoalStatus {
+                    met: true,
+                    condition,
+                    reason,
+                } if as_typed(&condition) == text => return self.finished(i, at, reason, said),
+                _ => {}
+            }
+        }
+    }
+
+    /// The user says a leg cut short needs no more work.
+    pub fn mark_done(&mut self, id: i64) -> Vec<Action> {
+        let cut_short = |g: &Goal| g.id == id && g.is_interrupted();
+        if let Some(i) = self.goals.iter().position(cut_short) {
+            self.owe_clear(id);
+            self.finished(i, now_secs(), Some("You marked it done".into()), None);
+        }
+        self.pump()
+    }
+
+    /// Claude Code brings a goal back when its session resumes: the one of a
+    /// leg cut short that leaves the queue has to go, unless the next leg's
+    /// takes its place.
+    fn owe_clear(&mut self, id: i64) {
+        self.clear_pending |= self.goals.iter().any(|g| g.id == id && g.is_interrupted());
+    }
+
+    /// Leg `i`, out of the queue and after the ones done before it.
+    fn finished(&mut self, i: usize, at: i64, why: Option<String>, summary: Option<String>) {
+        let mut g = self.goals.remove(i);
+        g.status = GoalStatus::Done;
+        g.finished_at = Some(at);
+        g.reason = why;
+        g.summary = summary;
+        let waits = |g: &Goal| g.status != GoalStatus::Done;
+        let to = self.goals.iter().position(waits);
+        self.goals.insert(to.unwrap_or(self.goals.len()), g);
+    }
+
     /// The terminal closed or died: nothing is running any more, and the queue
     /// waits for the user to turn autorun back on.
     pub fn detach(&mut self) {
+        let ran = self.doing_index().is_some();
         self.requeue_doing();
+        if ran && let Some(g) = self.goals.first_mut() {
+            g.reason = Some(INTERRUPTED.to_string());
+        }
         // Everything else was about that terminal: a leg passed into it, a
         // usage limit or a count of silent turns must not reach the next one.
         *self = Self {
@@ -1860,12 +1937,81 @@ mod tests {
     }
 
     #[test]
-    fn detach_requeues_and_unblocks() {
-        let mut e = running(&["a"]);
+    fn a_leg_cut_short_holds_the_queue_until_the_user_decides() {
+        let mut e = running(&["a", "b"]);
         e.detach();
         assert!(!e.is_busy());
-        assert_eq!(e.goals()[0].status, GoalStatus::Queued);
+        assert!(e.goals()[0].is_interrupted());
+        // Neither sent again nor passed over.
+        assert!(e.set_autorun(true).is_empty());
+        // Another start of Relay says the same.
+        let mut e = Engine::new(running(&["a", "b"]).goals().to_vec());
+        assert!(e.set_autorun(true).is_empty());
+        e.reorder(1, 0);
         assert_eq!(e.set_autorun(true), vec![Action::Send(sent("a"))]);
+
+        let mut e = Engine::new(running(&["a", "b"]).goals().to_vec());
+        e.autorun = true;
+        assert_eq!(e.mark_done(1), vec![Action::Send(sent("b"))]);
+        assert_eq!(e.goals()[0].status, GoalStatus::Done);
+        // Claude Code brings the old goal back; with nothing after it, it goes.
+        let clear = vec![Action::Send(GOAL_CLEAR.into())];
+        let mut e = Engine::new(running(&["a"]).goals().to_vec());
+        e.autorun = true;
+        assert_eq!(e.mark_done(1), clear);
+        let mut e = Engine::new(running(&["a"]).goals().to_vec());
+        e.delete(1);
+        assert_eq!(e.set_autorun(true), clear);
+        // In another session's queue there is nothing half done to wait for.
+        let mut e = Engine::new(running(&["a"]).goals().to_vec());
+        let mut other = Engine::default();
+        other.push_goal(e.take_goal(1).unwrap());
+        assert_eq!(other.set_autorun(true), vec![Action::Send(sent("a"))]);
+        assert_eq!(e.set_autorun(true), clear);
+        // Only a leg cut short is marked by hand.
+        let mut e = running(&["a", "b"]);
+        assert!(e.mark_done(2).is_empty());
+        assert_eq!(e.goals()[1].status, GoalStatus::Queued);
+    }
+
+    #[test]
+    fn the_transcript_says_how_a_leg_cut_short_ended() {
+        let cut = || {
+            let mut old = running(&["old"]);
+            old.on_event(met("old"));
+            let mut goals = old.goals().to_vec();
+            goals.extend(running(&["", "a", "b"]).goals().to_vec());
+            goals[1].id = 2;
+            goals[2].id = 3;
+            Engine::new(goals)
+        };
+        let typed = |t: &str| E::UserPrompt(sent(t));
+        // Met after Relay stopped reading: done, and the queue goes on.
+        let mut e = cut();
+        e.settle_interrupted(vec![
+            (10, typed("a")),
+            (12, E::AssistantText("all green".into())),
+            (15, met(typed_condition("a").as_str())),
+        ]);
+        let texts: Vec<_> = e.goals().iter().map(|g| g.text.as_str()).collect();
+        assert_eq!(texts, ["old", "a", "b"]);
+        let a = &e.goals()[1];
+        assert_eq!((a.status, a.finished_at), (GoalStatus::Done, Some(15)));
+        assert_eq!(a.summary.as_deref(), Some("all green"));
+        assert_eq!(e.set_autorun(true), vec![Action::Send(sent("b"))]);
+        // Another goal's verdict is not its own.
+        let mut e = cut();
+        e.settle_interrupted(vec![(10, typed("a")), (15, met("c"))]);
+        assert!(e.goals()[0].is_interrupted());
+        // Not seen there at all, as after a `/clear`: no reason to repeat it.
+        let mut e = cut();
+        e.settle_interrupted(vec![(10, typed("something else"))]);
+        assert!(e.set_autorun(true).is_empty());
+    }
+
+    /// What Claude Code repeats back for a leg sent as `/goal`.
+    fn typed_condition(leg: &str) -> String {
+        sent(leg).trim_start_matches("/goal ").to_string()
     }
 
     #[test]
@@ -2084,6 +2230,7 @@ mod tests {
         e.on_event(E::RateLimited("hit your limit".into()));
         e.detach();
         assert!(!e.is_passing(b) && e.rate_limited().is_none() && !e.autorun);
+        e.reorder(e.goals()[0].id, 0);
         assert_eq!(e.set_autorun(true), vec![Action::Send(sent("a"))]);
         e.add_goal("c");
         assert_eq!(e.goals()[2].id, b + 1, "ids go on");
