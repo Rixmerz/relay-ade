@@ -27,7 +27,7 @@ Plan this goal for Relay, without implementing any of it: $ARGUMENTS
      (`cargo test --workspace`, `npm test`), with the project's linter
      before it when there is one. Leave it out to use the project's usual
      tests; without any, name a gate or the milestone ends "Not checked".
-   Follow the good-practices meaning of done as it applies here: a spec of
+   For a migration or a rewrite, "done" means, as it applies here: a spec of
    current behavior before changing it, 1:1 logic, UI and backend parity,
    tests, real and load tests, a local deploy.
 5. Send it in one call, with the JSON in single quotes (escape any single

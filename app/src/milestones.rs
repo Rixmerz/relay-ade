@@ -1,7 +1,7 @@
 //! Milestones (Ctrl+Shift+M): a project's legs grouped into steps, each closed
 //! by a gate. Relay organises, hook-n-hooks runs the check and says whether it
-//! tested anything (`hk verify`), and the good-practices rules say what "done
-//! well" means. A gate never holds the queue: it runs in the background, and a
+//! tested anything (`hk verdict`), and the good-practices rules say how the
+//! code is written. A gate never holds the queue: it runs in the background, and a
 //! failure only adds a fix leg at the end.
 
 use std::collections::HashMap;
@@ -675,19 +675,22 @@ fn paint_marker(painter: &egui::Painter, c: egui::Pos2, s: State) {
     ));
 }
 
-/// The rule files for this kind, with whether they are installed for the
-/// user or in the project.
-fn rules(kind: Kind, dir: &Path) -> Vec<(String, bool)> {
-    let roots = [session::claude_dir(), Some(dir.join(".claude"))];
-    let roots = roots.map(|r| r.map(|r| r.join("rules/good-practices")));
-    kind.rules()
-        .iter()
-        .chain(ms::ALWAYS_RULES.iter())
-        .map(|f| {
-            let there = roots.iter().flatten().any(|r| r.join(f).is_file());
-            (f.to_string(), there)
-        })
-        .collect()
+/// The good-practices rules installed for the user or in the project. Which
+/// ones fit a project is for their installer to know.
+fn installed_rules(claude_dir: Option<PathBuf>, project: &Path) -> Vec<String> {
+    let roots = [claude_dir, Some(project.join(".claude"))];
+    let mut names: Vec<String> = roots
+        .into_iter()
+        .flatten()
+        .filter_map(|r| std::fs::read_dir(r.join("rules/good-practices")).ok())
+        .flatten()
+        .flatten()
+        .filter_map(|f| f.file_name().into_string().ok())
+        .filter(|f| f.ends_with(".md"))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 enum Act {
@@ -724,7 +727,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             .color(TEXT_2()),
         );
         ui.add_space(4.0);
-        rules_line(ui, kind, &dir);
+        rules_line(ui, &dir);
         if !app.milestones_view.has_hk() {
             ui.label(RichText::new(NO_HK).small().color(TEXT_2()));
         }
@@ -826,17 +829,16 @@ fn header(app: &mut App, ui: &mut egui::Ui, title: &str, kind: Option<Kind>) {
     ui.add_space(6.0);
 }
 
-fn rules_line(ui: &mut egui::Ui, kind: Kind, dir: &Path) {
+fn rules_line(ui: &mut egui::Ui, dir: &Path) {
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Good practices:").small().color(TEXT_2()));
-        for (f, there) in rules(kind, dir) {
-            let t = RichText::new(&f).small().monospace();
-            if there {
-                ui.label(t.color(TEXT()));
-            } else {
-                ui.label(t.color(MUTED()).strikethrough())
-                    .on_hover_text("Not installed, neither for you nor in this project");
-            }
+        let rules = installed_rules(session::claude_dir(), dir);
+        if rules.is_empty() {
+            let none = "not installed, neither for you nor in this project";
+            ui.label(RichText::new(none).small().color(MUTED()));
+        }
+        for f in rules {
+            ui.label(RichText::new(f).small().monospace().color(TEXT()));
         }
     });
 }
@@ -1118,6 +1120,27 @@ mod tests {
 #[cfg(test)]
 mod gate_tests {
     use super::*;
+
+    #[test]
+    fn the_rules_shown_are_the_ones_installed() {
+        let base = std::env::temp_dir().join(format!("relay-rules-{}", std::process::id()));
+        let (user, project) = (base.join("user"), base.join("project"));
+        for (root, name) in [
+            (user.clone(), "general.md"),
+            (project.join(".claude"), "general.md"),
+            (project.join(".claude"), "zig.md"),
+            (project.join(".claude"), ".sums"),
+        ] {
+            let dir = root.join("rules/good-practices");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(name), "x").unwrap();
+        }
+        // A rule Relay never heard of shows like any other.
+        let found = installed_rules(Some(user), &project);
+        assert_eq!(found, ["general.md", "zig.md"]);
+        assert!(installed_rules(None, &base).is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     fn gate(cmd: &str, limit: u64) -> (Option<i32>, String, Duration) {
         let start = Instant::now();

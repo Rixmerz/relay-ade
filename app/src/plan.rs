@@ -130,7 +130,7 @@ pub fn parse(session: i64, c: &Value) -> Result<Draft, String> {
 /// The prompt that asks Claude for a plan of a large goal, without doing it.
 pub fn ask_prompt(goal: &str) -> String {
     format!(
-        "Plan this goal, do not implement it yet: {goal}. Split it into milestones that follow the good-practices rules (behavior spec, 1:1 logic, UI and backend parity, test coverage, real and load tests, local deploy, as they apply), each with checkable legs and the command that checks it, then propose it with `$RELAY_BIN ctl plan` as the goal-stacking skill describes."
+        "Plan this goal, do not implement it yet: {goal}. Split it into milestones (for a migration or a rewrite: behavior spec, 1:1 logic, UI and backend parity, test coverage, real and load tests, local deploy, as they apply), each with checkable legs and the command that checks it, then propose it with `$RELAY_BIN ctl plan` as the goal-stacking skill describes."
     )
 }
 
