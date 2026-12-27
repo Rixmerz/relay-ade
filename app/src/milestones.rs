@@ -371,6 +371,9 @@ fn run_gate(hk: Option<&Path>, run: Run, dir: &Path, limit: Duration) -> Outcome
     })
 }
 
+/// The window waits for these answers, which hk reads from its own files.
+const ASK_LIMIT: Duration = Duration::from_secs(2);
+
 /// Asks hk something it answers at once, with `input` on its stdin. `None`
 /// when it did not end in time; an hk without the command says so at once.
 pub(crate) fn ask_hk(
@@ -413,12 +416,21 @@ pub(crate) fn ask_hk(
     Some(String::from_utf8_lossy(&out).into_owned())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The hk of the test on this thread.
+    pub(crate) static TEST_HK: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// The hk to ask: `HK_BIN`, else the one whose hooks run in the sessions
 /// (it leaves its path at the start of each), else the one on `PATH`. The
 /// plugin keeps its own copy, which is on no `PATH` but Claude's.
 pub(crate) fn find_hk() -> Option<PathBuf> {
     let named = std::env::var_os("HK_BIN").map(PathBuf::from);
     // A test must not depend on what the machine it runs on has installed.
+    #[cfg(test)]
+    let named = TEST_HK.with_borrow(Clone::clone).or(named);
     if cfg!(test) {
         return named;
     }
@@ -519,6 +531,33 @@ fn collect(
 }
 
 impl App {
+    /// A turn that met a leg's `/goal` is over. The evaluator only reads what
+    /// Claude said; hk ran the tests, and may have let the turn end on red:
+    /// then the queue stops here, once for each state of the files.
+    pub(crate) fn stop_if_red(&mut self, hk: &Path, session_id: i64, leg: i64) {
+        let Ok(Some(s)) = self.store.session(session_id) else {
+            return;
+        };
+        let (Some(claude), Ok(Some((_, dir)))) =
+            (s.claude_id, self.store.session_place(session_id))
+        else {
+            return;
+        };
+        let args = ["verdict", ".", "--last", "--session", &claude];
+        let Some(red) = ask_hk(hk, Path::new(&dir), &args, "", ASK_LIMIT)
+            .and_then(|printed| ms::left_red(&printed))
+        else {
+            return;
+        };
+        if self.told_red.insert(session_id, red.tree.clone()) == Some(red.tree) {
+            return;
+        }
+        let why = format!("Met, but `{}` fails", red.check);
+        self.board(session_id).stop_after(leg, &why);
+        let msg = format!("{why}. The legs after it wait: turn auto-pass on to go on anyway.");
+        self.notify_unless_seen(session_id, "Relay: a leg ended on red", &msg);
+    }
+
     /// A leg is done: closes the hk requests its prompt opened, on a worker
     /// thread. One that went as a plain prompt (not `met`) only closes the copy
     /// Relay held: hk recorded it again when it reached Claude. Best effort:

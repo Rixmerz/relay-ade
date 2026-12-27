@@ -362,16 +362,38 @@ pub enum Gate {
     HkVerify,
 }
 
-/// The answer of `hk verdict` in what it printed. It tells a run that tested
-/// something from one that only ended well. `None`: an hk older than that
-/// command, or one that changed its answer.
+/// The object `hk verdict` prints, in whatever else reached the terminal.
+/// `None`: an hk older than that command, or one that changed its answer.
 ///
 /// hk's tests keep the shape of the samples in `tests/hk_verdict`.
-pub fn hk_outcome(gate: Gate, printed: &str) -> Option<Outcome> {
-    let v = printed.lines().rev().find_map(|l| {
+fn verdict(printed: &str) -> Option<serde_json::Value> {
+    printed.lines().rev().find_map(|l| {
         let v: serde_json::Value = serde_json::from_str(l).ok()?;
         (v["hk_verdict"] == 1).then_some(v)
-    })?;
+    })
+}
+
+/// Tests that a session's last turn left failing, as `hk verdict --last`
+/// tells it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Red {
+    pub check: String,
+    /// Stays the same while the files hk judged do.
+    pub tree: String,
+}
+
+pub fn left_red(printed: &str) -> Option<Red> {
+    let v = verdict(printed)?;
+    (v["verdict"] == "failed").then(|| Red {
+        check: v["commands"][0].as_str().unwrap_or("the check").into(),
+        tree: v["tree"].as_str().unwrap_or_default().into(),
+    })
+}
+
+/// What `hk verdict` answered, for a gate. It tells a run that tested
+/// something from one that only ended well.
+pub fn hk_outcome(gate: Gate, printed: &str) -> Option<Outcome> {
+    let v = verdict(printed)?;
     let text = v["text"].as_str().unwrap_or_default();
     Some(match (v["verdict"].as_str()?, v["tests"].as_u64()) {
         ("failed", _) => Outcome::Failed(tail(text, 12)),
@@ -575,6 +597,13 @@ mod tests {
         assert_eq!(hk_outcome(Gate::Tests, "✓ npm test"), None);
         let other = passed.replace("\"hk_verdict\":1", "\"hk_verdict\":2");
         assert_eq!(hk_outcome(Gate::Tests, &other), None);
+
+        let red = left_red(&failed.replace("\"tree\":null", "\"tree\":\"77\"")).unwrap();
+        assert_eq!(
+            (red.check.as_str(), red.tree.as_str()),
+            ("cargo test --workspace", "77")
+        );
+        assert_eq!((left_red(passed), left_red(nothing)), (None, None));
     }
 
     #[test]

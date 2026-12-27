@@ -1353,6 +1353,57 @@ fn a_leg_cut_short_asks_what_to_do_and_its_milestone_goes_on() {
     assert_eq!(wait_gate(app, m).state, relay_store::MsState::Passed);
 }
 
+/// The evaluator only reads what Claude says; hk ran the tests.
+#[test]
+fn a_leg_that_ends_on_red_stops_the_queue_once() {
+    use relay_core::transcript::TranscriptEvent as E;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("relay-red-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let hk = dir.join("hk");
+    let answers = |verdict: &str, tree: u32| {
+        let v = serde_json::json!({"hk_verdict": 1, "verdict": verdict, "tests": null,
+            "commands": ["npm test"], "text": "", "tree": tree.to_string()});
+        std::fs::write(&hk, format!("#!/bin/sh\necho '{v}'\n")).unwrap();
+        std::fs::set_permissions(&hk, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    crate::milestones::TEST_HK.set(Some(hk.clone()));
+    let (mut app, sid) = app_with_goals(&["a", "b", "c", "d"]);
+    app.store.set_claude_id(sid, "conversation-1").unwrap();
+    let _ = app.board(sid).set_autorun(true);
+    let met = |app: &mut App, leg: &str| {
+        let verdict = E::GoalStatus {
+            met: true,
+            condition: leg.into(),
+            reason: Some("Claude said so".into()),
+        };
+        assert!(app.on_transcript(sid, verdict).is_empty());
+    };
+    // hk sent Claude back, and Claude fixed it: the turn did not end on red.
+    answers("failed", 1);
+    met(&mut app, "a");
+    let _ = app.on_transcript(sid, E::StopBlocked);
+    assert!(app.on_transcript(sid, E::TurnEnd).is_empty());
+    assert!(app.board(sid).autorun);
+    answers("passed", 2);
+    assert_eq!(app.on_transcript(sid, E::TurnEnd).len(), 1);
+
+    answers("failed", 3);
+    met(&mut app, "b");
+    assert!(app.on_transcript(sid, E::TurnEnd).is_empty());
+    let why = app.board(sid).goals()[1].reason.clone().unwrap();
+    assert_eq!(why, "Met, but `npm test` fails. Claude said so");
+    // The user goes on anyway, and a leg that touches nothing is not stopped.
+    assert_eq!(app.board(sid).set_autorun(true).len(), 1);
+    met(&mut app, "c");
+    assert_eq!(app.on_transcript(sid, E::TurnEnd).len(), 1);
+    answers("passed", 4);
+    met(&mut app, "d");
+    let _ = app.on_transcript(sid, E::TurnEnd);
+    assert!(app.board(sid).autorun);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_queue_goes_on_without_the_leg_cut_short() {
     for elsewhere in [false, true] {

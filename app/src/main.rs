@@ -178,6 +178,8 @@ pub struct App {
     flag_pending: bool,
     /// Sessions where Claude waits for the user, with what it asked.
     needs_you: HashMap<i64, String>,
+    /// The failing files the queue already stopped for, by session.
+    told_red: HashMap<i64, String>,
     /// Sessions held by a usage limit, and when to pick the work up again.
     /// Wall clock, since `Instant` stands still while the machine sleeps.
     limit_until: HashMap<i64, std::time::SystemTime>,
@@ -345,6 +347,7 @@ impl App {
             error: None,
             flag_pending: false,
             needs_you: HashMap::new(),
+            told_red: HashMap::new(),
             limit_until: HashMap::new(),
             palette: Default::default(),
             overview: false,
@@ -440,6 +443,7 @@ impl App {
             self.live.remove(&id);
             self.boards.remove(&id);
             self.saved.remove(&id);
+            self.told_red.remove(&id);
             self.unread.remove(&id);
             self.forget_run(id);
             if self.selected == Some(id) {
@@ -1031,6 +1035,12 @@ impl App {
                 .is_some_and(|(t, _, _)| t.trim() == p.trim())
         {
             self.unsent.remove(&session_id);
+        }
+        // Before the board hears that the turn is over and sends the next leg.
+        if let Some(leg) = self.board(session_id).met_in_turn(&ev)
+            && let Some(hk) = milestones::find_hk()
+        {
+            self.stop_if_red(&hk, session_id, leg);
         }
         // A met verdict on a leg Relay sent: its hk request, if any, is done.
         let met = matches!(ev, E::GoalStatus { met: true, .. });
