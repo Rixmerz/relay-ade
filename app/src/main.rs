@@ -295,7 +295,10 @@ pub(crate) fn data_base() -> PathBuf {
 
 fn db_path() -> PathBuf {
     let dir = data_base();
-    if let Err(e) = std::fs::create_dir_all(&dir) {
+    let made =
+        std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
+            .create(&dir);
+    if let Err(e) = made {
         log::error!("cannot create {}: {e}", dir.display());
     }
     let db = dir.join("relay.db");
