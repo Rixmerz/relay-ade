@@ -689,8 +689,12 @@ impl App {
         };
         // Claude only writes a transcript after the first prompt; resuming an
         // id without one exits at once, so a fresh id is started instead.
+        let transcript = s.claude_id.as_deref().and_then(session::find_transcript);
+        if let Some(t) = &transcript {
+            self.settle_interrupted(session_id, t);
+        }
         let program = s.claude_id.as_ref().map(|uuid| {
-            let flag = if session::find_transcript(uuid).is_some() {
+            let flag = if transcript.is_some() {
                 "--resume"
             } else {
                 "--session-id"
@@ -763,6 +767,26 @@ impl App {
             },
         );
         self.remember_open();
+    }
+
+    /// The tailer reads a transcript from its end on, so what Claude did since
+    /// Relay stopped reading is looked up here: a leg it finished is done, and
+    /// is not sent again.
+    fn settle_interrupted(&mut self, session_id: i64, transcript: &std::path::Path) {
+        let before = self.board(session_id).goals().to_vec();
+        let Some(leg) = before.iter().find(|g| g.is_interrupted()) else {
+            return;
+        };
+        let past = session::events_since(transcript, leg.started_at.unwrap_or(0));
+        self.board(session_id).settle_interrupted(past);
+        self.persist(session_id);
+        let done = |g: &relay_core::engine::Goal| {
+            g.id == leg.id && g.status == relay_core::engine::GoalStatus::Done
+        };
+        if self.board(session_id).goals().iter().any(done) {
+            self.gate_finished(session_id, &before);
+            self.close_hk_requests(session_id, &leg.text);
+        }
     }
 
     /// Saves which sessions run now; quitting keeps the last list, which is
@@ -866,11 +890,13 @@ impl App {
             self.unsent
                 .insert(session_id, (t, std::time::Instant::now(), 0));
         }
+        // Written down first: if Relay ended between the two, the leg would
+        // look unsent, and go again without anyone being asked.
+        self.note_leg_start(session_id);
+        self.persist(session_id);
         if let Some(l) = self.live.get(&session_id) {
             l.input.actions(actions);
         }
-        self.note_leg_start(session_id);
-        self.persist(session_id);
     }
 
     pub(crate) fn persist(&mut self, session_id: i64) {

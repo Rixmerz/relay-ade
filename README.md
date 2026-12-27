@@ -194,6 +194,10 @@ are in good-practices-rules.
   check that cannot run (it does not start, 10 min timeout), or that tests
   nothing (a build only, no tests, a run that found none) marks it
   "Not checked".
+- **A leg cut short is never repeated by itself.** If Relay or the session
+  closes while Claude works on a leg, opening the session reads what the
+  conversation says since: a leg Claude finished is done. Otherwise the queue
+  waits, and the card offers to send it again or to mark it done.
 - **Earlier conversations**: adding a folder Claude already worked in lists
   its conversations by Claude's title, with how long ago and how many
   prompts each had; the ones you tick become sessions,

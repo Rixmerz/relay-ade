@@ -1290,6 +1290,89 @@ fn finishing_a_milestone_runs_its_gate_without_holding_the_queue() {
     assert_eq!((ms.state, ms.fixes), (MsState::Passed, 0));
 }
 
+/// Runs the first leg, and forgets the board as a new start of Relay does.
+fn cut_short(app: &mut App, sid: i64) {
+    let _ = app.board(sid).set_autorun(true);
+    app.persist(sid);
+    app.boards.clear();
+    assert!(app.board(sid).goals()[0].is_interrupted());
+}
+
+#[test]
+fn a_leg_claude_finished_after_relay_closed_is_not_sent_again() {
+    use relay_core::engine::{GOAL_PROOF, GoalStatus};
+    let (mut app, sid) = app_with_goals(&["build the parser", "next"]);
+    cut_short(&mut app, sid);
+    let transcript = std::env::temp_dir().join(format!("relay-cut-{}", std::process::id()));
+    let line = |v: serde_json::Value| v.to_string() + "\n";
+    let at = |secs: i64| {
+        let t = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(secs);
+        t.to_string()
+    };
+    let verdict = |secs: i64| {
+        line(
+            serde_json::json!({"type": "attachment", "timestamp": at(secs), "attachment": {
+            "type": "goal_status", "met": true, "reason": "done",
+            "condition": format!("build the parser{GOAL_PROOF}")}}),
+        )
+    };
+    // A verdict from before this try is about an earlier one.
+    let prompt = line(
+        serde_json::json!({"type": "user", "timestamp": at(1), "message": {
+        "role": "user", "content": "build the parser"}}),
+    );
+    std::fs::write(&transcript, verdict(-3600) + &prompt).unwrap();
+    app.settle_interrupted(sid, &transcript);
+    assert!(app.board(sid).goals()[0].is_interrupted());
+
+    std::fs::write(&transcript, verdict(-3600) + &prompt + &verdict(5)).unwrap();
+    app.settle_interrupted(sid, &transcript);
+    let kept = app.store.goals(sid).unwrap();
+    assert_eq!(kept[0].status, GoalStatus::Done);
+    let _ = std::fs::remove_file(&transcript);
+}
+
+#[test]
+fn a_leg_cut_short_asks_what_to_do_and_its_milestone_goes_on() {
+    use relay_core::engine::GoalStatus;
+    let (mut app, sid) = app_with_goals(&["build the parser", "next"]);
+    let m = app.store.add_milestone(1, "Core").unwrap();
+    app.store.set_milestone_gate(m, Some("true")).unwrap();
+    let id = app.board(sid).goals()[0].id;
+    app.persist(sid);
+    app.store.assign_leg(sid, id, Some(m)).unwrap();
+    cut_short(&mut app, sid);
+    let mut h = harness(app);
+    h.run();
+    // Not running here, so it cannot be sent; it can be marked.
+    assert!(h.query_by_label("Send again").is_some());
+    h.get_by_label("Mark done").click();
+    h.run_steps(3);
+    let app = h.state_mut();
+    assert_eq!(app.board(sid).goals()[0].status, GoalStatus::Done);
+    assert_eq!(wait_gate(app, m).state, relay_store::MsState::Passed);
+}
+
+#[test]
+fn a_queue_goes_on_without_the_leg_cut_short() {
+    for elsewhere in [false, true] {
+        let (mut app, sid) = app_with_goals(&["build the parser", "next"]);
+        cut_short(&mut app, sid);
+        let _ = app.board(sid).set_autorun(true);
+        assert!(app.board(sid).doing().is_none());
+        let id = app.board(sid).goals()[0].id;
+        let route = app.store.add_route(1, "/tmp/other").unwrap();
+        let other = app.store.add_session(route, "other", None).unwrap();
+        let gone = match elsewhere {
+            true => board::CardAction::MoveTo(id, other),
+            false => board::CardAction::Delete(id),
+        };
+        board::run_action(&mut app, sid, gone);
+        let doing = app.board(sid).doing().map(|g| g.text.clone());
+        assert_eq!(doing.as_deref(), Some("next"));
+    }
+}
+
 #[test]
 fn a_leg_finished_during_a_check_gets_checked_too() {
     use relay_store::MsState;
