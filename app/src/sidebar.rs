@@ -1,9 +1,9 @@
 //! Left panel: projects (ordered) > paths > sessions.
 
 use crate::App;
-use crate::theme::{self, BATON, BRICK, DONE, LINE_FIELD, MUTED, RAISED, TEXT, TEXT_2};
+use crate::theme::{self, BATON, BRICK, DONE, LINE_FIELD, MUTED, RAISED, TEXT, TEXT_2, WAITING};
 use eframe::egui::{self, RichText, Sense, Stroke, vec2};
-use relay_core::engine::GoalStatus;
+use relay_core::engine::{GoalStatus, Stop};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
@@ -66,6 +66,14 @@ pub struct ClaudeOptions {
     /// Any other flags, split on whitespace.
     pub extra: String,
 }
+
+/// Models offered in the dialog, by the short names `claude --model` takes.
+const MODELS: [(&str, &str); 4] = [
+    ("", "Claude's default"),
+    ("opus", "Opus"),
+    ("sonnet", "Sonnet"),
+    ("haiku", "Haiku"),
+];
 
 /// Permission modes offered in the dialog, with what each one means.
 const MODES: [(&str, &str); 4] = [
@@ -148,14 +156,30 @@ pub fn is_armed(armed: &Option<(Target, Instant)>, target: Target) -> bool {
     armed.is_some_and(|(t, at)| t == target && at.elapsed() <= CONFIRM_WINDOW)
 }
 
-/// A row's "⋯" that shows only while the pointer is on the row (or a menu
-/// is open), so a list of projects and folders is not a column of dots.
+/// A row's "⋯" that shows only while the pointer or the focus is on the row (or
+/// a menu is open), so a list of projects and folders is not a column of dots.
 /// `row_hovered` must come from the whole row's Ui: the right-aligned Ui this
 /// draws in is empty while the button is hidden, so it never holds the pointer.
-fn row_more_button(ui: &mut egui::Ui, row_hovered: bool, add: impl FnOnce(&mut egui::Ui)) {
+fn row_more_button(
+    ui: &mut egui::Ui,
+    row_hovered: bool,
+    name: &egui::Response,
+    add: impl FnOnce(&mut egui::Ui),
+) {
     let menu_open = egui::Popup::is_any_open(ui.ctx());
-    if row_hovered || menu_open {
-        more_button(ui, add);
+    // Whether the name or the button had the focus in the last frame: Tab goes
+    // from one to the other only if the button is still there to take it.
+    let id = ui.scope_id().with("row-focus");
+    let focused = name.has_focus();
+    let was = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let on_button =
+        (row_hovered || menu_open || focused || was) && more_button(ui, add).has_focus();
+    ui.data_mut(|d| d.insert_temp(id, focused || on_button));
+    if focused {
+        let ring = Stroke::new(2.0, BATON());
+        let around = name.rect.expand(2.0);
+        ui.painter()
+            .rect_stroke(around, theme::R_CONTROL, ring, egui::StrokeKind::Outside);
     }
 }
 
@@ -169,29 +193,56 @@ fn row_hovered(ui: &egui::Ui) -> bool {
     ui.rect_contains_pointer(row)
 }
 
-pub fn more_button(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    menu_button(ui, egui::PopupCloseBehavior::CloseOnClick, add);
+pub fn more_button(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) -> egui::Response {
+    let dots = RichText::new("⋯").color(MUTED());
+    menu_button(ui, dots, egui::PopupCloseBehavior::CloseOnClick, add).on_hover_text("Actions")
 }
 
-/// A "⋯" menu of settings: it stays open while its toggles and buttons are
+/// The app's settings, by name. The menu stays open while its toggles and buttons are
 /// used (checking for an update, then installing it), and closes on a click
 /// outside it or Escape.
 fn settings_button(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    menu_button(ui, egui::PopupCloseBehavior::CloseOnClickOutside, add);
+    let name = RichText::new("Settings").small().color(TEXT_2());
+    menu_button(ui, name, egui::PopupCloseBehavior::CloseOnClickOutside, add)
+        .on_hover_text("For every session: theme, notifications, updates and more");
 }
 
 fn menu_button(
     ui: &mut egui::Ui,
+    text: RichText,
     close: egui::PopupCloseBehavior,
     add: impl FnOnce(&mut egui::Ui),
-) {
+) -> egui::Response {
     // Frameless until hovered, so rows show names rather than button boxes.
-    let button = egui::Button::new(RichText::new("⋯").color(MUTED())).frame_when_inactive(false);
+    let button = egui::Button::new(text).frame_when_inactive(false);
     let config = egui::containers::menu::MenuConfig::new().close_behavior(close);
     let (resp, _) = egui::containers::menu::MenuButton::from_button(button)
         .config(config)
         .ui(ui, add);
-    resp.on_hover_text("Actions");
+    resp
+}
+
+/// Every theme, and a way to bring in another.
+fn theme_menu(app: &mut App, ui: &mut egui::Ui) {
+    let current = crate::themes::current(&app.store);
+    let mut imported = false;
+    for t in crate::themes::list(&app.store) {
+        let on = t.key == current;
+        imported |= on && t.imported;
+        if theme::with_marks(ui, |ui| ui.radio(on, &t.name)).clicked() {
+            app.use_theme(ui.ctx(), &t.key);
+        }
+    }
+    ui.separator();
+    let hint = "A base16 scheme: a .yaml file with the colors base00 to base0F";
+    if ui.button("Import a theme…").on_hover_text(hint).clicked() {
+        pick_folder(app, ui.ctx(), PickFor::Theme);
+    }
+    if imported && ui.button("Remove this theme").clicked() {
+        app.use_theme(ui.ctx(), crate::themes::DEFAULT);
+        let r = crate::themes::remove(&app.store, &current);
+        app.report(r);
+    }
 }
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
@@ -209,7 +260,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 let key = crate::REOPEN;
                 let mut on = app.store.setting(key).ok().flatten().as_deref() == Some("1");
                 let toggle =
-                    theme::with_marks(ui, |ui| ui.checkbox(&mut on, "Reopen sessions on start"))
+                    theme::with_marks(ui, |ui| ui.checkbox(&mut on, "Reopen the last session on start"))
                         .on_hover_text("Relaunch the session you were in when Relay closed; the others wait for a click");
                 if toggle.changed() {
                     let r = app.store.set_setting(key, if on { "1" } else { "0" });
@@ -254,7 +305,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 let mut phone = app.phone_enabled();
                 let toggle = theme::with_marks(ui, |ui| ui.checkbox(&mut phone, "Phone page"))
                     .on_hover_text(
-                        "A page with each queue and a Pass now button. It listens on this computer only \
+                        "A web page with each queue and a Pass now button. It listens on this computer only \
                          (127.0.0.1) and needs its secret link; reach it from a phone through a tunnel \
                          such as Tailscale or SSH. Turning it off stops it at once.",
                     );
@@ -273,14 +324,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 {
                     ui.ctx().copy_text(link);
                 }
-                let mut light = theme::is_light();
-                if theme::with_marks(ui, |ui| ui.checkbox(&mut light, "Light theme")).changed() {
-                    theme::set_light(ui.ctx(), light);
-                    let r = app
-                        .store
-                        .set_setting(crate::THEME, if light { "light" } else { "dark" });
-                    app.report(r);
-                }
+                ui.menu_button("Theme", |ui| theme_menu(app, ui));
                 ui.separator();
                 crate::quiet::menu(app, ui);
                 ui.separator();
@@ -297,9 +341,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(4.0);
     let projects = app.store.projects().unwrap_or_default();
     if projects.is_empty() {
-        theme::empty_state(ui, "No projects yet.");
+        theme::empty_state(
+            ui,
+            "No projects yet. A project is a folder Claude works in.",
+        );
         ui.vertical_centered(|ui| {
-            if ui.add(theme::primary_button("New project")).clicked() {
+            if ui.add(egui::Button::new("New project")).clicked() {
                 open_new_project(app);
             }
         });
@@ -402,6 +449,8 @@ enum PickFor {
     NewProject,
     /// Another folder of this project.
     Route(i64),
+    /// A theme file, not a folder.
+    Theme,
 }
 
 /// A folder dialog on screen.
@@ -410,7 +459,7 @@ pub(crate) struct Picking {
     answer: std::sync::mpsc::Receiver<Option<std::path::PathBuf>>,
 }
 
-/// Opens the system's folder dialog; `take_picked` hears the answer. It stays
+/// Opens the system's folder or file dialog; `take_picked` hears the answer. It stays
 /// open for as long as the user likes, and the queues must run meanwhile.
 fn pick_folder(app: &mut App, ctx: &egui::Context, what: PickFor) {
     if app.ui_state.picking.is_some() {
@@ -419,7 +468,14 @@ fn pick_folder(app: &mut App, ctx: &egui::Context, what: PickFor) {
     let (tx, answer) = std::sync::mpsc::channel();
     let ctx = ctx.clone();
     let ask = move || {
-        if tx.send(rfd::FileDialog::new().pick_folder()).is_ok() {
+        let dialog = rfd::FileDialog::new();
+        let picked = match what {
+            PickFor::Theme => dialog
+                .add_filter("base16 theme", &["yaml", "yml"])
+                .pick_file(),
+            PickFor::NewProject | PickFor::Route(_) => dialog.pick_folder(),
+        };
+        if tx.send(picked).is_ok() {
             ctx.request_repaint();
         }
     };
@@ -452,6 +508,12 @@ pub(crate) fn take_picked(app: &mut App, ctx: &egui::Context) {
                 form.folder = dir.to_string_lossy().into_owned();
             }
         }
+        PickFor::Theme => {
+            let r = crate::themes::import(&app.store, &dir);
+            if let Some(key) = app.report(r) {
+                app.use_theme(ctx, &key);
+            }
+        }
         PickFor::Route(project) => {
             let r = app.store.add_route(project, &dir.to_string_lossy());
             if let Some(route) = app.report(r) {
@@ -482,7 +544,8 @@ fn new_project_field(app: &mut App, ui: &mut egui::Ui) {
             ui.add_space(12.0);
             ui.label(RichText::new("Folder").color(TEXT_2()));
             ui.horizontal(|ui| {
-                let path = ui.add(
+                let path = theme::field(
+                    ui,
                     egui::TextEdit::singleline(&mut form.folder)
                         .hint_text("~/code/my-app")
                         .desired_width(320.0),
@@ -497,7 +560,8 @@ fn new_project_field(app: &mut App, ui: &mut egui::Ui) {
             }
             ui.add_space(8.0);
             ui.label(RichText::new("Name").color(TEXT_2()));
-            let name = ui.add(
+            let name = theme::field(
+                ui,
                 egui::TextEdit::singleline(&mut form.name)
                     .hint_text("Taken from the folder")
                     .desired_width(f32::INFINITY),
@@ -565,12 +629,31 @@ fn settings_dialog(app: &mut App, ui: &mut egui::Ui) {
             );
             ui.add_space(10.0);
             let l = ui.label(RichText::new("Model").color(TEXT_2()));
-            ui.add(
+            ui.horizontal_wrapped(|ui| {
+                for (model, name) in MODELS {
+                    if ui
+                        .selectable_label(opts.model.trim() == model, name)
+                        .clicked()
+                    {
+                        opts.model = model.to_string();
+                    }
+                }
+            });
+            theme::field(
+                ui,
                 egui::TextEdit::singleline(&mut opts.model)
-                    .hint_text("Claude's default (e.g. opus, sonnet)")
+                    .hint_text("Or a model's full name")
                     .desired_width(f32::INFINITY),
             )
             .labelled_by(l.id);
+            let one_word = opts.model.split_whitespace().count() <= 1;
+            if !one_word {
+                ui.label(
+                    RichText::new("A model's name has no spaces.")
+                        .small()
+                        .color(BRICK()),
+                );
+            }
             ui.add_space(8.0);
             ui.label(RichText::new("Permissions").color(TEXT_2()));
             for (mode, what) in MODES {
@@ -580,7 +663,8 @@ fn settings_dialog(app: &mut App, ui: &mut egui::Ui) {
             }
             ui.add_space(8.0);
             let l = ui.label(RichText::new("Extra flags").color(TEXT_2()));
-            ui.add(
+            theme::field(
+                ui,
                 egui::TextEdit::singleline(&mut opts.extra)
                     .hint_text("--add-dir ../shared")
                     .font(egui::TextStyle::Monospace)
@@ -589,7 +673,9 @@ fn settings_dialog(app: &mut App, ui: &mut egui::Ui) {
             .labelled_by(l.id);
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                save = ui.add(theme::primary_button("Save")).clicked();
+                save = ui
+                    .add_enabled(one_word, theme::primary_button("Save"))
+                    .clicked();
                 cancel = ui.button("Cancel").clicked();
             });
         });
@@ -711,7 +797,7 @@ fn project_row(
             if is_armed(&app.ui_state.armed, target) {
                 return;
             }
-            row_more_button(ui, hovered, |ui| {
+            row_more_button(ui, hovered, &name, |ui| {
                 if let Some(r) = &single {
                     folder_items(app, ui, r);
                     ui.separator();
@@ -759,7 +845,8 @@ fn rename_field(app: &mut App, ui: &mut egui::Ui, project_id: i64) -> bool {
     if *id != project_id {
         return false;
     }
-    let field = ui.add(
+    let field = theme::field(
+        ui,
         egui::TextEdit::singleline(draft)
             .font(theme::title(13.0))
             .hint_text("Project name")
@@ -792,7 +879,8 @@ fn filter_field(app: &mut App, ui: &mut egui::Ui) {
     if small && !asked && !app.ui_state.filter_open {
         return;
     }
-    let field = ui.add(
+    let field = theme::field(
+        ui,
         egui::TextEdit::singleline(&mut app.ui_state.filter)
             .hint_text("Filter projects and sessions (Ctrl+Shift+K)")
             .desired_width(f32::INFINITY),
@@ -880,16 +968,20 @@ fn project_name(app: &App, project_id: i64) -> String {
         .unwrap_or_default()
 }
 
+/// Adds a Claude session to a folder; a click on it launches it.
+pub(crate) fn new_claude_session(app: &mut App, route: i64) {
+    let n = app.store.sessions(route).map(|v| v.len()).unwrap_or(0) + 1;
+    let uuid = uuid::Uuid::new_v4().to_string();
+    let name = format!("claude {n}");
+    let r = app.store.add_session(route, &name, Some(&uuid));
+    app.report(r);
+}
+
 /// What a folder's menu offers besides removing it; a project with one
 /// folder shows these in its own menu, since its folder has no row.
 fn folder_items(app: &mut App, ui: &mut egui::Ui, r: &relay_store::Route) {
     if ui.button("New Claude session").clicked() {
-        let n = app.store.sessions(r.id).map(|v| v.len()).unwrap_or(0) + 1;
-        let uuid = uuid::Uuid::new_v4().to_string();
-        let res = app
-            .store
-            .add_session(r.id, &format!("claude {n}"), Some(&uuid));
-        app.report(res);
+        new_claude_session(app, r.id);
     }
     if ui.button("New shell").clicked() {
         let res = app.store.add_session(r.id, "shell", None);
@@ -917,7 +1009,9 @@ fn route_row(app: &mut App, ui: &mut egui::Ui, r: &relay_store::Route) {
         .unwrap_or(r.path.clone());
     ui.horizontal(|ui| {
         ui.add_space(4.0);
-        ui.label(RichText::new(name).monospace().color(TEXT_2()))
+        let name = egui::Label::new(RichText::new(name).monospace().color(TEXT_2()));
+        let name = ui
+            .add(name.sense(Sense::focusable_noninteractive()))
             .on_hover_text(&r.path);
         let hovered = row_hovered(ui);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -933,7 +1027,7 @@ fn route_row(app: &mut App, ui: &mut egui::Ui, r: &relay_store::Route) {
             if is_armed(&app.ui_state.armed, target) {
                 return;
             }
-            row_more_button(ui, hovered, |ui| {
+            row_more_button(ui, hovered, &name, |ui| {
                 folder_items(app, ui, r);
                 ui.separator();
                 if ui
@@ -952,12 +1046,18 @@ fn session_row(app: &mut App, ui: &mut egui::Ui, s: &relay_store::Session) {
     let live = app.is_live(s.id);
     let state = app.state(s.id);
     let (finished, total) = leg_counts(app.board(s.id).goals());
+    let red = app.board(s.id).held_by_red().is_some();
+    let review = app.board(s.id).stop() == Some(Stop::Review);
+    let checked = all_met(app.board(s.id).goals());
     let selected = app.selected == Some(s.id);
     let armed = is_armed(&app.ui_state.armed, target);
 
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
     let painter = ui.painter_at(rect);
-    if selected || resp.hovered() {
+    let menu_id = resp.id.with("menu-open");
+    let menu_open = ui.data(|d| d.get_temp::<bool>(menu_id)).unwrap_or(false);
+    let pointed = ui.rect_contains_pointer(rect) || resp.has_focus() || menu_open;
+    if selected || pointed {
         painter.rect_filled(rect, theme::R_CONTROL, RAISED());
     }
     if selected {
@@ -975,10 +1075,15 @@ fn session_row(app: &mut App, ui: &mut egui::Ui, s: &relay_store::Session) {
     let cy = rect.center().y;
     paint_state(&painter, egui::pos2(rect.left() + 18.0, cy), state);
     // The status keeps its place; a long name is cut with "…" before it.
-    let mut name_right = rect.right() - 10.0;
-    if let Some((text, color)) = row_status(state, finished, total).filter(|_| !armed) {
+    // While the row is pointed at, its "⋯" takes the room at the end.
+    let dots_w = if pointed && !armed { 32.0 } else { 0.0 };
+    let end = rect.right() - 10.0 - dots_w;
+    let mut name_right = end;
+    if let Some((text, color)) =
+        row_status(state, (red, review), checked, (finished, total)).filter(|_| !armed)
+    {
         let r = painter.text(
-            egui::pos2(rect.right() - 10.0, cy),
+            egui::pos2(end, cy),
             egui::Align2::RIGHT_CENTER,
             text,
             egui::FontId::monospace(12.0),
@@ -999,52 +1104,38 @@ fn session_row(app: &mut App, ui: &mut egui::Ui, s: &relay_store::Session) {
     let top = cy - galley.size().y / 2.0;
     painter.galley(egui::pos2(left, top), galley, TEXT());
     let mut hover = state.label().to_string();
+    if red {
+        hover.push_str(" · the tests fail");
+    } else if review {
+        hover.push_str(" · stopped for your review");
+    }
     if total > 0 {
-        hover.push_str(&format!(" · {finished} of {total} legs finished"));
+        hover.push_str(&format!(" · {finished} of {total} legs done"));
     }
     if !live {
         hover.push_str(" · click to launch");
     }
+    // The row is painted by hand: without this a screen reader finds no name.
+    let spoken = format!("{}: {hover}", s.name);
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, true, selected, spoken.as_str())
+    });
     let resp = resp.on_hover_text(hover);
     // Launching moves the row up, so a double click's second press lands on
     // another session: it must not launch that one too.
     if resp.clicked() && !resp.double_clicked() {
         app.open_session(ui.ctx(), s.id);
     }
-    resp.context_menu(|ui| {
-        if s.claude_id.is_some() && ui.button("Session settings…").clicked() {
-            app.ui_state.settings = Some((s.id, ClaudeOptions::load(&app.store, s.id)));
-        }
-        let beside = app
-            .selected
-            .is_some_and(|sel| sel != s.id && app.is_live(sel));
-        if beside
-            && ui
-                .button("Open beside")
-                .on_hover_text("Two terminals side by side")
-                .clicked()
-        {
-            if !live {
-                let back = app.selected;
-                app.open_session(ui.ctx(), s.id);
-                app.selected = back;
-            }
-            app.split = Some(s.id);
-        }
-        if ui
-            .add_enabled(live, egui::Button::new("Stop terminal"))
-            .clicked()
-        {
-            app.close_session(s.id);
-        }
-        ui.separator();
-        if ui
-            .button(RichText::new("Delete session").color(BRICK()))
-            .clicked()
-        {
-            arm(&mut app.ui_state.armed, target);
-        }
-    });
+    resp.context_menu(|ui| session_menu(app, ui, s));
+    if dots_w > 0.0 {
+        let builder = egui::UiBuilder::new()
+            .max_rect(rect.shrink2(vec2(6.0, 0.0)))
+            .layout(egui::Layout::right_to_left(egui::Align::Center));
+        let dots = more_button(&mut ui.new_child(builder), |ui| session_menu(app, ui, s));
+        let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&dots));
+        let kept = open || dots.has_focus();
+        ui.data_mut(|d| d.insert_temp(menu_id, kept));
+    }
     if armed {
         let mut child = ui.new_child(
             egui::UiBuilder::new()
@@ -1063,14 +1154,51 @@ fn session_row(app: &mut App, ui: &mut egui::Ui, s: &relay_store::Session) {
     }
 }
 
-/// Finished and total legs, review stops left out.
+/// What a session's "⋯" and a right click on its row offer.
+fn session_menu(app: &mut App, ui: &mut egui::Ui, s: &relay_store::Session) {
+    let live = app.is_live(s.id);
+    if s.claude_id.is_some() && ui.button("Session settings…").clicked() {
+        app.ui_state.settings = Some((s.id, ClaudeOptions::load(&app.store, s.id)));
+    }
+    let beside = app
+        .selected
+        .is_some_and(|sel| sel != s.id && app.is_live(sel));
+    if beside
+        && ui
+            .button("Open beside")
+            .on_hover_text("Two terminals side by side")
+            .clicked()
+    {
+        if !live {
+            let back = app.selected;
+            app.open_session(ui.ctx(), s.id);
+            app.selected = back;
+        }
+        app.split = Some(s.id);
+    }
+    if ui
+        .add_enabled(live, egui::Button::new("Stop terminal"))
+        .clicked()
+    {
+        app.close_session(s.id);
+    }
+    ui.separator();
+    if ui
+        .button(RichText::new("Delete session").color(BRICK()))
+        .clicked()
+    {
+        arm(&mut app.ui_state.armed, Target::Session(s.id));
+    }
+}
+
 /// The words at the right of a session row, so its state reads without
 /// opening it: what needs the user first, then work in progress, then a
 /// finished queue; otherwise the leg count.
 fn row_status(
     state: crate::SessionState,
-    finished: usize,
-    total: usize,
+    (red, review): (bool, bool),
+    checked: bool,
+    (finished, total): (usize, usize),
 ) -> Option<(String, egui::Color32)> {
     use crate::SessionState as S;
     let count = if total > 0 {
@@ -1079,15 +1207,27 @@ fn row_status(
         String::new()
     };
     match state {
-        S::NeedsYou => Some(("needs you".into(), BATON())),
+        S::NeedsYou => Some(("needs you".into(), WAITING())),
+        _ if red => Some(("tests fail".into(), BRICK())),
+        _ if review => Some(("review".into(), TEXT())),
         S::Limited => Some(("limit".into(), MUTED())),
         S::Working => Some((format!("working{count}"), TEXT_2())),
-        _ if total > 0 && finished == total => Some((format!("done{count}"), theme::DONE())),
+        _ if total > 0 && finished == total => {
+            let color = if checked { DONE() } else { MUTED() };
+            Some((format!("done{count}"), color))
+        }
         _ if total > 0 => Some((count.trim_start().to_string(), MUTED())),
         _ => None,
     }
 }
 
+/// Whether a check marked every leg met.
+fn all_met(goals: &[relay_core::engine::Goal]) -> bool {
+    let mut legs = goals.iter().filter(|g| !g.checkpoint);
+    legs.all(|g| g.outcome == Some(relay_core::engine::Outcome::Met))
+}
+
+/// Finished and total legs, review stops left out.
 pub fn leg_counts(goals: &[relay_core::engine::Goal]) -> (usize, usize) {
     let legs = goals.iter().filter(|g| !g.checkpoint);
     let total = legs.clone().count();
@@ -1105,7 +1245,7 @@ pub fn paint_state(painter: &egui::Painter, c: egui::Pos2, state: crate::Session
             painter.circle_stroke(c, 3.5, Stroke::new(1.0, LINE_FIELD()));
         }
         S::Idle => {
-            painter.circle_filled(c, 3.5, DONE());
+            painter.circle_filled(c, 3.5, MUTED());
         }
         S::Working => {
             painter.circle_filled(c, 4.0, BATON());
@@ -1115,7 +1255,7 @@ pub fn paint_state(painter: &egui::Painter, c: egui::Pos2, state: crate::Session
             painter.line_segment([c + vec2(0.0, -2.0), c], Stroke::new(1.5, LINE_FIELD()));
         }
         S::NeedsYou => {
-            painter.circle_filled(c, 6.0, BATON());
+            painter.circle_filled(c, 6.0, WAITING());
             painter.text(
                 c,
                 egui::Align2::CENTER_CENTER,
@@ -1134,13 +1274,22 @@ mod tests {
     #[test]
     fn rows_say_what_each_session_is_doing() {
         use crate::SessionState as S;
-        let text = |s, f, t| row_status(s, f, t).map(|(w, _)| w);
+        let text = |s, f, t| row_status(s, (false, false), true, (f, t)).map(|(w, _)| w);
         assert_eq!(text(S::NeedsYou, 1, 3).as_deref(), Some("needs you"));
         assert_eq!(text(S::Working, 1, 3).as_deref(), Some("working 1/3"));
         assert_eq!(text(S::Working, 0, 0).as_deref(), Some("working"));
         assert_eq!(text(S::Idle, 3, 3).as_deref(), Some("done 3/3"));
         assert_eq!(text(S::Idle, 1, 3).as_deref(), Some("1/3"));
         assert_eq!(text(S::Stopped, 0, 0), None);
+        let held = |stops| row_status(S::Idle, stops, true, (1, 2)).unwrap().0;
+        assert_eq!(held((true, false)), "tests fail");
+        assert_eq!(held((false, true)), "review");
+        let done = |checked| {
+            row_status(S::Idle, (false, false), checked, (2, 2))
+                .unwrap()
+                .1
+        };
+        assert_eq!((done(true), done(false)), (DONE(), MUTED()));
     }
 
     #[test]

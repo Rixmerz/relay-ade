@@ -143,7 +143,11 @@ fn esc(s: &str) -> String {
 }
 
 fn page(token: &str) -> String {
-    let state = ctl(&json!({"cmd": "state"}));
+    html(token, &ctl(&json!({"cmd": "state"})))
+}
+
+/// The page for what `relay ctl state` answered.
+fn html(token: &str, state: &Value) -> String {
     let mut body = String::new();
     for s in state["sessions"].as_array().into_iter().flatten() {
         let sid = s["id"].as_i64().unwrap_or(0);
@@ -157,6 +161,9 @@ fn page(token: &str) -> String {
         if let Some(n) = needs {
             body.push_str(&format!("<p class=need>Needs you: {n}</p>"));
         }
+        if let Some(leg) = s["held_by_red"].as_str().map(esc) {
+            body.push_str(&format!("<p class=red>The tests fail after: {leg}</p>"));
+        }
         for g in s["goals"].as_array().into_iter().flatten() {
             let status = g["status"].as_str().unwrap_or("");
             if status == "Done" {
@@ -164,7 +171,14 @@ fn page(token: &str) -> String {
             }
             let text = esc(g["text"].as_str().unwrap_or(""));
             let id = g["id"].as_i64().unwrap_or(0);
-            let button = if status == "Queued" {
+            // A review stop is a place in the queue: there is nothing to send.
+            let stop = g["checkpoint"].as_bool().unwrap_or(false);
+            let words = match status {
+                "Doing" => "Running",
+                _ if stop => "Review stop",
+                _ => "Waiting",
+            };
+            let button = if status == "Queued" && !stop {
                 format!(
                     "<form method=post action=\"/pass?t={token}&session={sid}&id={id}\"><button>Pass now</button></form>"
                 )
@@ -172,7 +186,7 @@ fn page(token: &str) -> String {
                 String::new()
             };
             body.push_str(&format!(
-                "<div class=leg><span>{status}</span> {text}{button}</div>"
+                "<div class=leg><span>{words}</span> {text}{button}</div>"
             ));
         }
         body.push_str("</section>");
@@ -180,12 +194,17 @@ fn page(token: &str) -> String {
     if body.is_empty() {
         body = "<p>No sessions.</p>".into();
     }
+    let p = crate::theme::palette();
+    let [bg, text, muted, line, baton, on_baton, brick] = [
+        p.canvas, p.text, p.muted, p.line, p.baton, p.canvas, p.brick,
+    ]
+    .map(crate::theme::css);
     format!(
         "<!DOCTYPE html><html lang=en><meta name=viewport content=\"width=device-width,initial-scale=1\"><title>Relay</title>\
-<style>body{{font:16px/1.5 system-ui,sans-serif;margin:16px;background:#1c1a17;color:#ece6dc}}h2{{font-size:18px;margin:16px 0 4px}}\
-.leg{{padding:10px 0;border-top:1px solid #3a352e}}.leg span{{color:#b5ab9c;font-size:14px;margin-right:6px}}\
-.need{{color:#f0a35e}}button{{min-height:44px;margin-top:6px;padding:0 16px;font:inherit;background:#e8913a;color:#1c1a17;border:0;border-radius:6px}}\
-a{{color:#ece6dc}}</style><h1>Relay</h1><p><a href=\"/?t={token}\">Refresh</a></p>{body}</html>"
+<style>body{{font:16px/1.5 system-ui,sans-serif;margin:16px;background:{bg};color:{text}}}h2{{font-size:18px;margin:16px 0 4px}}\
+.leg{{padding:10px 0;border-top:1px solid {line}}}.leg span{{color:{muted};font-size:14px;margin-right:6px}}\
+.need{{font-weight:600}}.red{{color:{brick}}}button{{min-height:44px;margin-top:6px;padding:0 16px;font:inherit;background:{baton};color:{on_baton};border:0;border-radius:6px}}\
+a{{color:{text}}}</style><h1>Relay</h1><p><a href=\"/?t={token}\">Refresh</a></p>{body}</html>"
     )
 }
 
@@ -229,6 +248,25 @@ mod tests {
         assert!(!same("abc", "abd"));
         assert!(!same("abc", "ab"));
         assert_eq!(param(&parse_target("/").1, "t"), None);
+    }
+
+    #[test]
+    fn the_page_offers_to_send_only_what_can_be_sent() {
+        let leg = |id: i64, status: &str, stop: bool| json!({"id": id, "text": format!("leg {id}"), "status": status, "checkpoint": stop});
+        let state = json!({"sessions": [{
+            "id": 7, "project": "shop", "name": "api", "held_by_red": "leg <1>",
+            "goals": [leg(1, "Done", false), leg(2, "Doing", false), leg(3, "Queued", true), leg(4, "Queued", false)],
+        }]});
+        let page = html("abc", &state);
+        assert_eq!(page.matches("Pass now").count(), 1);
+        assert!(page.contains("/pass?t=abc&session=7&id=4"));
+        assert!(page.contains("The tests fail after: leg &lt;1&gt;"));
+        for words in ["Running", "Review stop", "Waiting"] {
+            assert!(page.contains(words), "{words}");
+        }
+        if let Some(to) = std::env::var_os("RELAY_PHONE_HTML") {
+            std::fs::write(to, page).unwrap();
+        }
     }
 
     #[test]

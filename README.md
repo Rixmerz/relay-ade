@@ -121,18 +121,19 @@ are in good-practices-rules.
 - **Projects > folders > sessions**, saved in SQLite
   (`$XDG_DATA_HOME/relay/relay.db`). "New project" asks for a folder and a
   name and creates a first Claude session. Nothing launches at startup;
-  a session starts when you click it. "Reopen sessions on start" relaunches
-  only the session you were in.
+  a session starts when you click it. "Reopen the last session on start"
+  relaunches the one you were in.
 - **Stack from Claude's own prompt.** A bundled `UserPromptSubmit` hook moves
   anything typed while Claude is busy, or any line starting with `>>`, into
-  Relay's queue. Slash commands always pass. Stacking turns *Auto-pass* on.
+  Relay's queue. Slash commands always pass. Stacking turns *Auto-pass* on,
+  unless the queue stopped for you: failing tests or a review stop.
   A pasted list (`- item`, `1. item`) stacks one leg per item; prose stays
   one leg. It is on in every session Relay opens, with nothing to set up;
-  "Stack prompts typed while Claude works" in the ⋯ menu beside Projects
+  "Stack prompts typed while Claude works" in Settings
   turns it off for all sessions at once, running ones included.
 - **The relay track** per session: numbered legs, running → next → queued →
   finished. Drag to reorder, double-click to edit, *Pass now* to run a leg at
-  once, *Run again* on a finished one, two-step delete. Finished legs show how
+  once, *Run again* on a finished one, delete with *Undo*. Finished legs show how
   long they took, the tokens they spent, the files they changed and Claude's
   closing message. Deleting shows an *Undo* toast.
 - **What is happening now.** The running leg shows the tool Claude uses and
@@ -147,12 +148,13 @@ are in good-practices-rules.
   `/compact Keep only what the next goal needs: <next leg>`, waits until the
   transcript shows the command finished (or failed), then sends the leg. A
   leg is compacted for once, so a compaction that frees little never loops.
-  "Compact between legs" in the ⋯ menu beside Projects turns it off.
+  "Compact between legs" in Settings turns it off.
 - **Review stops** halt auto-pass at a chosen point. A per-session **leg
   time limit** stops a leg that runs too long. A **usage limit** holds the
   queue and resumes it at the reset time Claude names (or after 30 min).
-- **Command palette** (Ctrl+Shift+P): go to any session, add legs, queue a
-  saved template, add a review stop, split the view, switch theme, and
+- **Command palette** (*Search* in the top bar, or Ctrl+Shift+P): go to any session, add legs, queue a
+  saved template, add a review stop, split the view, switch theme, show or
+  hide the panels, and
   search every leg ever run.
 - **All sessions** (Ctrl+Shift+O): one card per session, the ones that need
   you first.
@@ -213,7 +215,15 @@ are in good-practices-rules.
   Markdown; files dropped on the window (from a file manager or a browser's
   downloads, on Wayland too) type their paths into the terminal.
 - **Pass now** types the leg into the running turn as a plain prompt; the
-  running leg keeps going. It counts as done once Claude takes it.
+  running leg keeps going. It leaves the queue once Claude takes it, marked
+  "Sent, not checked". While Claude is idle and Auto-pass is off, *Start* sends
+  the next leg as its card says, `/goal` included.
+- **A finished leg says how it ended.** A green ✔ means the `/goal` evaluator
+  marked it met. "Tests fail" means it did, but the project's tests failed when
+  the leg ended (needs hook-n-hooks): the queue stops, says so, and offers
+  *Send again* and *Go on anyway*. "Not checked" marks a plain prompt.
+- **The queue says why it waits**: Auto-pass is off, the session is closed,
+  Claude waits for an answer, a review stop, or a usage limit.
 - **Each card says how it goes**: "sends as /goal" or "sends as a prompt"
   (questions default to a prompt); switch it in the card's ⋯ menu. A leg
   already waiting in the queue is not queued twice, and a long one shows its
@@ -225,7 +235,7 @@ are in good-practices-rules.
   moves under "Inactive" at the end of the sidebar, a whole project once all
   its sessions did. Opening one brings it back. A session with legs still to
   run never folds, and the filter finds folded ones too. Change the time, or
-  turn it off, in the ⋯ menu beside Projects.
+  turn it off, in Settings.
 - **A real terminal** (alacritty_terminal in egui): Nerd Font icons for prompt
   themes such as Oh My Posh, powerline separators drawn as exact shapes, bold,
   italic, underline and strikeout, a palette tuned to the theme, mouse
@@ -237,8 +247,9 @@ are in good-practices-rules.
   the clipboard (also over ssh) but never read it, and input methods compose
   at the cursor.
 - **Desktop notifications** when a leg finishes while Relay is in the
-  background, and once when Claude waits on you. "Notify only when Claude
-  needs you" (Projects ⋯) silences finished legs.
+  background, and once when Claude waits on you or the queue reaches a
+  review stop. "Notify only when Claude
+  needs you" (Settings) silences finished legs.
 - **Plans for large goals**: type one under Milestones ("migrate the API to
   Axum"), or `/relay:plan <goal>` in a Claude session, and Claude splits it into milestones, checkable legs and the check
   of each, following the good-practices rules. It arrives as a draft
@@ -249,9 +260,10 @@ are in good-practices-rules.
   "Use the migration path" starts from Spec of current behavior → Port 1:1 →
   UI parity → Backend parity → Test coverage → Real-world tests → Load tests
   → Local deploy.
-- **Night shift** (palette): open sessions with queued legs run them on
-  their own. Back at the window, "While you were away" lists what finished,
-  which milestones failed their check twice and which sessions wait on you.
+- **Night shift** (All sessions, or the palette): open sessions with queued legs run them on
+  their own. Back at the window, "Night shift report" lists what finished,
+  which milestones still fail after 2 fixes and which sessions wait on you.
+  A queue that stopped for failing tests or a review stays stopped.
 - **Undo a leg**: when a leg starts in a git folder, Relay notes HEAD and a
   snapshot of uncommitted work. "Undo this leg" in a finished card's ⋯ menu
   resets the folder there and queues the leg again; what the folder held is
@@ -266,11 +278,16 @@ are in good-practices-rules.
 - **Stack templates**: "Save as one stack" in Add legs keeps several legs as
   one template (`run the tests → fix what fails → commit`) that queues them
   in order.
-- **Phone page** (Projects ⋯): each queue with a Pass now button. It listens
+- **Themes** (Settings → Theme, or the palette): EDS dark (the default), light
+  and high contrast, Relay dark and light, the four Catppuccin flavors and
+  Monokai. "Import a theme…" reads any
+  [base16](https://github.com/tinted-theming/schemes) `.yaml` file. Relay
+  adjusts a color only when it is too close to its background to read.
+- **Phone page** (Settings): each queue with a Pass now button. It listens
   on 127.0.0.1 only (port 8765, or the next free one) and needs its secret
   link ("Copy the phone link"); reach it through a tunnel such as Tailscale
   or SSH. Turning it off stops it at once.
-- **Updates** (Projects ⋯): Relay checks GitHub for a newer release once a
+- **Updates** (Settings): Relay checks GitHub for a newer release once a
   day (or on "Check for updates") and shows "Update to vX" in the top bar,
   only once that release's file for this computer is fully uploaded (a
   release still being built is not offered). The download must match the
@@ -299,7 +316,7 @@ are in good-practices-rules.
 | Ctrl+Shift+M | Milestones of the current project |
 | Ctrl+Shift+J | Chat about your sessions |
 | Ctrl+Shift+Enter | Pass the next leg now |
-| Ctrl+Shift+B / Ctrl+Shift+G | Fold the sidebar / the relay panel |
+| Ctrl+Shift+B / Ctrl+Shift+G | Fold the sidebar / the queue |
 | Ctrl+= / Ctrl+- / Ctrl+0 | Terminal zoom (remembered per session) |
 | Ctrl+Shift+F | Find in the terminal's scrollback |
 | Click / Ctrl+click | On a link or path: choose what to do / open it |
@@ -418,9 +435,10 @@ unit tests cannot see Claude's input box, its dialogs or its transcript timing.
 
 ## Design
 
-The visual language (a relay track at night: graphite, one vermilion baton) is
-documented in [DESIGN.md](DESIGN.md); tokens live in `app/src/theme.rs`. Fonts
-are bundled Noto (SIL OFL 1.1, `app/assets/fonts`).
+The visual language (a relay track at night, one baton as the accent) is
+documented in [DESIGN.md](DESIGN.md). Shared tokens come from EDS as
+`app/src/eds.rs`; Relay's roles live in `app/src/theme.rs`. Fonts are bundled:
+Inter, JetBrains Mono and Noto (SIL OFL 1.1, `app/assets/fonts`).
 
 ## Layout
 
@@ -437,5 +455,5 @@ described above: use it, adapt it, build on it.
 
 The binary bundles third-party code under its own permissive licenses:
 Rust crates under MIT, Apache-2.0, BSD, Zlib, Unicode, BSL-1.0 and MPL-2.0
-(`cargo metadata` lists each), and the Noto fonts under the SIL Open Font
-License 1.1 (`app/assets/fonts`).
+(`cargo metadata` lists each), and the Inter, JetBrains Mono and Noto fonts
+under the SIL Open Font License 1.1 (`app/assets/fonts`).

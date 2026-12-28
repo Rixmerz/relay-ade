@@ -397,7 +397,8 @@ impl Terminal {
                     .inner_margin(egui::Margin::symmetric(8, 6))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            let edit = ui.add(
+                            let edit = crate::theme::field(
+                                ui,
                                 egui::TextEdit::singleline(&mut search.query)
                                     .hint_text("Find in scrollback")
                                     .desired_width(180.0),
@@ -419,13 +420,17 @@ impl Terminal {
                                 step = Some(Direction::Left);
                             }
                             if ui
-                                .small_button("↑")
+                                .add(crate::theme::compact_button("↑"))
                                 .on_hover_text("Previous (Shift+Enter)")
                                 .clicked()
                             {
                                 step = Some(Direction::Left);
                             }
-                            if ui.small_button("↓").on_hover_text("Next (Enter)").clicked() {
+                            if ui
+                                .add(crate::theme::compact_button("↓"))
+                                .on_hover_text("Next (Enter)")
+                                .clicked()
+                            {
                                 step = Some(Direction::Right);
                             }
                             let label = if search.found.is_some() || search.query.is_empty() {
@@ -438,7 +443,10 @@ impl Terminal {
                                     .small()
                                     .color(crate::theme::MUTED()),
                             );
-                            close = ui.small_button("×").on_hover_text("Close (Esc)").clicked()
+                            close = ui
+                                .add(crate::theme::compact_button("×"))
+                                .on_hover_text("Close (Esc)")
+                                .clicked()
                                 || ui.input(|i| i.key_pressed(Key::Escape));
                         });
                     });
@@ -949,7 +957,7 @@ impl Terminal {
             painter.hline(
                 x(link.cols.start)..=x(link.cols.end),
                 y,
-                egui::Stroke::new(1.0, crate::theme::BATON()),
+                egui::Stroke::new(1.0, crate::theme::TEXT_2()),
             );
         }
         let colors = content.colors;

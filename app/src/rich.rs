@@ -2,7 +2,7 @@
 //! and numbered lists, bold, inline code, links, and blocks of text meant to be
 //! pasted somewhere. Anything else shows as written.
 
-use crate::theme::{self, BATON_TEXT, LINE, MUTED, RAISED, SELECTED, TEXT};
+use crate::theme::{self, LINE, MUTED, RAISED, SELECTED, TEXT};
 use eframe::egui::{self, RichText};
 
 /// How long a copy button says it worked.
@@ -105,7 +105,7 @@ pub fn line(ui: &mut egui::Ui, text: &str, title: bool) {
                 Style::Link(url) => link(ui, &text, &url),
                 Style::Code => {
                     let code = rich.font(egui::FontId::monospace(13.0));
-                    ui.label(code.color(BATON_TEXT()).background_color(SELECTED()));
+                    ui.label(code.background_color(SELECTED()));
                 }
                 Style::Bold => {
                     ui.label(rich.font(theme::title(14.0)));
@@ -123,7 +123,7 @@ pub fn line(ui: &mut egui::Ui, text: &str, title: bool) {
 
 /// The address shows under the pointer: the text is what some agent wrote.
 fn link(ui: &mut egui::Ui, text: &str, url: &str) {
-    let shown = RichText::new(text).color(BATON_TEXT()).underline();
+    let shown = RichText::new(text).color(TEXT()).underline();
     let resp = ui
         .add(egui::Label::new(shown).sense(egui::Sense::click()))
         .on_hover_cursor(egui::CursorIcon::PointingHand)

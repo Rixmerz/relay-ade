@@ -101,11 +101,11 @@ pub fn group(ui: &mut egui::Ui, count: usize, alone: bool, add: impl FnOnce(&mut
         .show_unindented(ui, add)
         .header_response
         .on_hover_text(
-            "Sessions you have not used lately. Change after how long in the ⋯ menu above",
+            "Sessions you have not used lately. Change after how long in Settings, above",
         );
 }
 
-/// The setting, in the sidebar's ⋯ menu.
+/// The setting, in the sidebar's Settings menu.
 pub fn menu(app: &mut App, ui: &mut egui::Ui) {
     let current = days(app);
     let mut chosen = current;

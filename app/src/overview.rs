@@ -3,7 +3,7 @@
 //! watched without switching between them.
 
 use crate::sidebar::{leg_counts, paint_state};
-use crate::theme::{self, BATON, LINE, MUTED, RAISED, TEXT, TEXT_2};
+use crate::theme::{self, BATON, BRICK, LINE, MUTED, RAISED, TEXT, TEXT_2, WAITING};
 use crate::{App, SessionState};
 use eframe::egui::{self, RichText};
 
@@ -17,6 +17,10 @@ struct Card {
     next: Option<String>,
     finished: usize,
     total: usize,
+    /// Its queue stopped because the tests fail.
+    red: bool,
+    /// Its queue waits at a review stop.
+    review: bool,
     note: Option<String>,
 }
 
@@ -30,6 +34,8 @@ fn cards(app: &mut App) -> Vec<Card> {
             _ => None,
         };
         let b = app.board(id);
+        let red = b.held_by_red().is_some();
+        let review = b.stop() == Some(relay_core::engine::Stop::Review);
         let (finished, total) = leg_counts(b.goals());
         let running = b.doing().map(|g| g.text.clone());
         let next = b
@@ -45,12 +51,16 @@ fn cards(app: &mut App) -> Vec<Card> {
             next,
             finished,
             total,
+            red,
+            review,
             note,
         });
     }
-    // Sessions that need the user first, then working ones, stopped last.
+    // Sessions that need the user first, or whose tests fail, then working ones,
+    // stopped last.
     out.sort_by_key(|c| match c.state {
         SessionState::NeedsYou => 0,
+        _ if c.red || c.review => 0,
         SessionState::Working => 1,
         SessionState::Limited => 2,
         SessionState::Idle => 3,
@@ -67,12 +77,24 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 .color(TEXT()),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .button("Back to terminal")
-                .on_hover_text("Ctrl+Shift+O")
-                .clicked()
-            {
-                app.overview = false;
+            let on = app.shift_since().is_some();
+            let (label, hint) = if on {
+                (
+                    "End night shift",
+                    "Shows what finished, what failed and which sessions wait on you",
+                )
+            } else {
+                (
+                    "Start night shift",
+                    "Every open session runs its queue on its own; a report waits for you when you are back",
+                )
+            };
+            if ui.button(label).on_hover_text(hint).clicked() {
+                if on {
+                    app.end_shift();
+                } else {
+                    crate::palette::start_shift(app);
+                }
             }
         });
     });
@@ -176,7 +198,7 @@ fn heat_ui(ui: &mut egui::Ui, heat: &[Hot]) {
                 egui::Rect::from_min_size(rect.min, egui::vec2(w.max(3.0), 10.0)),
                 2.0,
                 if h.sessions.len() > 1 {
-                    BATON()
+                    TEXT()
                 } else {
                     MUTED()
                 },
@@ -202,8 +224,10 @@ fn heat_ui(ui: &mut egui::Ui, heat: &[Hot]) {
 }
 
 fn card(ui: &mut egui::Ui, c: &Card, width: f32) -> egui::Response {
-    let border = if c.state == SessionState::NeedsYou {
-        BATON()
+    let border = if c.red {
+        BRICK()
+    } else if c.state == SessionState::NeedsYou {
+        WAITING()
     } else {
         LINE()
     };
@@ -222,6 +246,18 @@ fn card(ui: &mut egui::Ui, c: &Card, width: f32) -> egui::Response {
                 });
         })
         .response;
+    let stop = match (c.red, c.review) {
+        (true, _) => ", the tests fail",
+        (_, true) => ", stopped for your review",
+        _ => "",
+    };
+    let spoken = format!("{}: {}{stop}", c.name, c.state.label());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, spoken.as_str()));
+    if resp.has_focus() {
+        let ring = egui::Stroke::new(2.0, BATON());
+        ui.painter()
+            .rect_stroke(resp.rect, theme::R_CARD, ring, egui::StrokeKind::Inside);
+    }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -244,6 +280,16 @@ fn card_body(ui: &mut egui::Ui, c: &Card) {
             });
             ui.label(RichText::new(&c.name).color(TEXT()));
             ui.add_space(4.0);
+            if c.red {
+                ui.label(RichText::new("✖ Tests fail").small().color(BRICK()));
+            }
+            if c.review {
+                ui.label(
+                    RichText::new("‖ Stopped for your review")
+                        .small()
+                        .color(TEXT()),
+                );
+            }
             if let Some(n) = &c.note {
                 ui.label(RichText::new(n).small().color(TEXT()));
             }

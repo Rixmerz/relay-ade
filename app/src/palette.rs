@@ -28,11 +28,14 @@ enum Command {
     AddLegs,
     AddReviewStop,
     Template(String),
-    ToggleTheme,
+    Theme(String),
+    NewSession,
     ToggleOverview,
     ToggleMilestones,
     ToggleChat,
     Intro,
+    ToggleSidebar,
+    ToggleBoard,
     SplitWith(i64),
     CloseSplit,
     StartShift,
@@ -149,19 +152,39 @@ fn rows(app: &mut App) -> Vec<Row> {
         command: Command::ToggleChat,
     });
     out.push(Row {
-        label: "Introduction and hook setup".into(),
-        hint: "What Relay does; add or remove the hook".into(),
+        label: "How Relay works".into(),
+        hint: "The introduction".into(),
         command: Command::Intro,
     });
+    let fold = |hidden: bool, what: &str| {
+        let verb = if hidden { "Show" } else { "Hide" };
+        format!("{verb} the {what}")
+    };
     out.push(Row {
-        label: if theme::is_light() {
-            "Dark theme".into()
-        } else {
-            "Light theme".into()
-        },
-        hint: String::new(),
-        command: Command::ToggleTheme,
+        label: fold(app.hide_sidebar, "sidebar"),
+        hint: "Ctrl+Shift+B".into(),
+        command: Command::ToggleSidebar,
     });
+    out.push(Row {
+        label: fold(app.hide_board, "queue"),
+        hint: "Ctrl+Shift+G".into(),
+        command: Command::ToggleBoard,
+    });
+    let current = crate::themes::current(&app.store);
+    for t in crate::themes::list(&app.store) {
+        out.push(Row {
+            label: format!("Theme: {}", t.name),
+            hint: if t.key == current { "in use" } else { "" }.into(),
+            command: Command::Theme(t.key),
+        });
+    }
+    if app.selected.is_some() {
+        out.push(Row {
+            label: "New Claude session".into(),
+            hint: "In this session's folder".into(),
+            command: Command::NewSession,
+        });
+    }
     if live {
         if app.split.is_some() {
             out.push(Row {
@@ -222,7 +245,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .frame(theme::dialog_frame())
         .show(ctx, |ui| {
             ui.set_width(520.0);
-            let field = ui.add(
+            let field = theme::field(
+                ui,
                 egui::TextEdit::singleline(&mut st.query)
                     .hint_text("Go to a session, run an action, or search past legs")
                     .desired_width(f32::INFINITY),
@@ -292,13 +316,15 @@ fn run(app: &mut App, ctx: &egui::Context, c: Command) {
                 queue_template(app, sid, &t);
             }
         }
-        Command::ToggleTheme => {
-            let light = !theme::is_light();
-            theme::set_light(ctx, light);
-            let r = app
-                .store
-                .set_setting(crate::THEME, if light { "light" } else { "dark" });
-            app.report(r);
+        Command::Theme(key) => app.use_theme(ctx, &key),
+        Command::NewSession => {
+            let place = app.selected.and_then(|s| app.store.session_place(s).ok()?);
+            if let Some((project, path)) = place {
+                let routes = app.store.routes(project).unwrap_or_default();
+                if let Some(r) = routes.iter().find(|r| r.path == path) {
+                    crate::sidebar::new_claude_session(app, r.id);
+                }
+            }
         }
         Command::ToggleOverview => {
             app.overview = !app.overview;
@@ -307,6 +333,8 @@ fn run(app: &mut App, ctx: &egui::Context, c: Command) {
         }
         Command::ToggleChat => crate::chat::toggle(app),
         Command::Intro => crate::intro::open(app),
+        Command::ToggleSidebar => app.hide_sidebar = !app.hide_sidebar,
+        Command::ToggleBoard => app.hide_board = !app.hide_board,
         Command::ToggleMilestones => {
             app.milestones_view.open = !app.milestones_view.open;
             app.overview = false;
@@ -328,15 +356,22 @@ fn run(app: &mut App, ctx: &egui::Context, c: Command) {
             app.split = Some(id);
         }
         Command::CloseSplit => app.split = None,
-        Command::StartShift => {
-            if app.start_shift() == 0 {
-                app.error = Some(
-                    "No open session has queued legs: open the sessions to run tonight first"
-                        .into(),
-                );
-            }
-        }
+        Command::StartShift => start_shift(app),
         Command::EndShift => app.end_shift(),
+    }
+}
+
+/// Starts the night shift, or says why there is nothing to run.
+pub(crate) fn start_shift(app: &mut App) {
+    let held = app.held_sessions();
+    if app.start_shift() == 0 && held.is_empty() {
+        app.error =
+            Some("No open session has queued legs: open the sessions to run tonight first".into());
+    } else if !held.is_empty() {
+        app.error = Some(format!(
+            "Left out of the shift until you decide in their queue: {}",
+            held.join(", ")
+        ));
     }
 }
 
@@ -411,13 +446,13 @@ fn add_legs_dialog(app: &mut App, ctx: &egui::Context) {
                     .small()
                     .color(TEXT_2()),
             );
-            let edit = ui
-                .add(
-                    egui::TextEdit::multiline(&mut draft)
-                        .desired_rows(6)
-                        .desired_width(f32::INFINITY),
-                )
-                .labelled_by(hint.id);
+            let edit = theme::field(
+                ui,
+                egui::TextEdit::multiline(&mut draft)
+                    .desired_rows(6)
+                    .desired_width(f32::INFINITY),
+            )
+            .labelled_by(hint.id);
             if !edit.has_focus() && draft.is_empty() {
                 edit.request_focus();
             }
@@ -452,7 +487,7 @@ fn add_legs_dialog(app: &mut App, ctx: &egui::Context) {
                 for (i, t) in list.iter().enumerate() {
                     ui.horizontal(|ui| {
                         if ui
-                            .small_button("✕")
+                            .add(theme::compact_button("✕"))
                             .on_hover_text("Remove template")
                             .clicked()
                         {

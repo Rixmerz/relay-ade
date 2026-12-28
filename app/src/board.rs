@@ -1,5 +1,5 @@
 //! Right panel: the relay track of the selected session. Goals are numbered
-//! legs read top to bottom: running, next (takes the baton), queued, finished.
+//! legs read top to bottom: running, next, queued, finished.
 
 use crate::App;
 use crate::sidebar::more_button;
@@ -8,7 +8,7 @@ use crate::theme::{
     TEXT_2,
 };
 use eframe::egui::{self, Color32, RichText};
-use relay_core::engine::{Goal, GoalStatus, now_secs};
+use relay_core::engine::{Goal, GoalStatus, Outcome, PASSED_ALONG, now_secs};
 use std::time::Instant;
 
 const SUMMARY_PREVIEW: usize = 180;
@@ -126,6 +126,7 @@ fn done_in_view(
 ) {
     let times = (g.started_at, g.finished_at, g.tokens);
     let content = hash_of((&g.text, &g.summary, &g.reason, &g.files, times));
+    let content = hash_of((content, g.outcome.map(|o| o as u8)));
     in_view(ui, st, g.id, content, |ui, _| {
         let top = ui.cursor().min;
         done_card(ui, g, others, action);
@@ -137,13 +138,13 @@ fn done_in_view(
 /// one pasted wall of text does not push the rest of the queue off screen.
 const CARD_TEXT_MAX: usize = 240;
 
-/// Why Pass now and Send now are off while Claude waits in the terminal.
+/// Why Pass now is off while Claude waits in the terminal.
 const WAITING_HINT: &str = "Claude is waiting for your answer in the terminal; answer it first";
 
 /// How long the "Added to the queue" toast stays.
 const STACKED_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// "Added to the queue" with Send now / Keep queued, for a prompt typed
+/// "Added to the queue" with Pass now / Keep queued, for a prompt typed
 /// while Claude worked. Keeping it queued is the default: the toast goes.
 fn stacked_toast(app: &mut App, ui: &mut egui::Ui, sid: i64) {
     let Some((s, id, at)) = app.board_state.stacked else {
@@ -167,7 +168,7 @@ fn stacked_toast(app: &mut App, ui: &mut egui::Ui, sid: i64) {
     let (mut now, mut keep) = (false, false);
     egui::Frame::new()
         .fill(RAISED())
-        .stroke(egui::Stroke::new(1.0, theme::BATON()))
+        .stroke(egui::Stroke::new(1.0, LINE_FIELD()))
         .corner_radius(theme::R_CONTROL)
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
@@ -177,9 +178,11 @@ fn stacked_toast(app: &mut App, ui: &mut egui::Ui, sid: i64) {
             ui.horizontal(|ui| {
                 let waiting = app.dialog_open(sid);
                 now = ui
-                    .add_enabled(!waiting, theme::primary_button("Send now"))
+                    .add_enabled(!waiting, theme::primary_button("Pass now"))
                     .on_disabled_hover_text(WAITING_HINT)
-                    .on_hover_text("Send it to Claude now; the running leg keeps going")
+                    .on_hover_text(
+                        "Send it to Claude now, as you wrote it. The running leg keeps going, and nothing checks how this one ends.",
+                    )
                     .clicked();
                 keep = ui.button("Keep queued").clicked();
             });
@@ -211,8 +214,12 @@ pub(crate) enum CardAction {
     Rewind(i64),
     /// Send a finished leg's outcome to another session as context.
     HandOff(i64, i64),
-    /// Send a leg cut short again.
+    /// Send a leg cut short, or one that left the tests failing, again.
     Again(i64),
+    /// Start a queued leg the way its card says, with auto-pass left as it is.
+    Start(i64),
+    /// Turn auto-pass on, past whatever stopped the queue.
+    GoOn,
     /// A leg cut short was finished after all.
     MarkDone(i64),
 }
@@ -222,7 +229,7 @@ pub(crate) enum CardAction {
 pub(crate) fn run_action(app: &mut App, sid: i64, a: CardAction) {
     // Keys typed now would land in Claude's open dialog (and could answer it)
     // instead of reaching Claude as a prompt.
-    if matches!(a, CardAction::SendNow(_)) && app.dialog_open(sid) {
+    if matches!(a, CardAction::SendNow(_) | CardAction::Start(_)) && app.dialog_open(sid) {
         app.error = Some(WAITING_HINT.into());
         return;
     }
@@ -246,12 +253,20 @@ pub(crate) fn run_action(app: &mut App, sid: i64, a: CardAction) {
         app.gate_finished(sid, &before);
         return;
     }
+    if matches!(a, CardAction::Again(_)) {
+        // The same files may fail again, and that must stop the queue again.
+        app.told_red.remove(&sid);
+    }
+    if let CardAction::Again(id) = a {
+        let actions = app.board(sid).again(id);
+        keep_milestone(app, sid, id);
+        app.apply(sid, actions);
+        return;
+    }
     let b = app.board(sid);
     let actions = match a {
-        CardAction::Again(id) => {
-            b.reorder(id, 0);
-            b.set_autorun(true)
-        }
+        CardAction::Start(id) => b.start_leg(id),
+        CardAction::GoOn => b.set_autorun(true),
         CardAction::Move(id, to) => {
             let held = holds_queue(b, id);
             b.reorder(id, to);
@@ -312,11 +327,28 @@ pub(crate) fn run_action(app: &mut App, sid: i64, a: CardAction) {
             Vec::new()
         }
         CardAction::Halt
+        | CardAction::Again(_)
         | CardAction::Rewind(_)
         | CardAction::HandOff(..)
         | CardAction::MarkDone(_) => Vec::new(),
     };
     app.apply(sid, actions);
+}
+
+/// The new copy of finished leg `id` belongs to the same milestone.
+fn keep_milestone(app: &mut App, sid: i64, id: i64) {
+    let Some(milestone) = app.store.leg_milestone(sid, id).ok().flatten() else {
+        return;
+    };
+    let goals = app.board(sid).goals();
+    let text = goals.iter().find(|g| g.id == id).map(|g| g.text.clone());
+    let copy =
+        |g: &&Goal| g.id != id && g.status != GoalStatus::Done && Some(&g.text) == text.as_ref();
+    if let Some(copy) = goals.iter().find(copy).map(|g| g.id) {
+        app.persist(sid);
+        let r = app.store.assign_leg(sid, copy, Some(milestone));
+        app.report(r);
+    }
 }
 
 /// Whether the queue waits for the user to say what to do with leg `id`.
@@ -344,11 +376,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(8.0);
     let Some(sid) = app.selected else {
         ui.label(
-            RichText::new("Relay")
+            RichText::new("Queue")
                 .font(theme::title(15.0))
                 .color(TEXT()),
         );
-        theme::empty_state(ui, "Open a session to see its legs");
+        theme::empty_state(ui, "Open a session to see its queue.");
         return;
     };
     if app.board_state.session != Some(sid) {
@@ -381,6 +413,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             b.context_tokens(),
         )
     };
+    let can_start = app.board(sid).can_start();
     let others = other_sessions(app, sid);
     let ms_list: Vec<(i64, String)> = app
         .store
@@ -397,11 +430,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(4.0);
     undo_toast(app, ui, sid);
     stacked_toast(app, ui, sid);
+    let mut action = None;
+    held_line(app, ui, sid, &mut action);
     overlap_warning(app, ui, sid, &goals);
     if goals.is_empty() {
         theme::empty_state(
             ui,
-            "No legs yet. Type in Claude's prompt while it works, or start a line with >>",
+            "No legs yet. A leg is one task for Claude: type it in Claude's prompt while it works, or start a line with >>.",
         );
         ui.vertical_centered(|ui| {
             if ui.button("Add legs…").clicked() {
@@ -411,7 +446,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
 
-    let mut action = None;
     egui::ScrollArea::vertical()
         .auto_shrink(false)
         .show(ui, |ui| {
@@ -455,6 +489,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     total: queued.len(),
                     leg: first_queued + i - stops,
                     after_running: !running.is_empty(),
+                    autorun,
+                    busy: !can_start,
                     live,
                     waiting,
                     passing: passing.contains(&g.id),
@@ -467,7 +503,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 let st = &mut app.board_state;
                 let content = hash_of((
                     (&g.text, g.sends_as_prompt(), g.stacked, ctx.milestone),
-                    (i == 0, ctx.after_running, live, waiting, ctx.passing),
+                    (i == 0, i + 1 == queued.len(), ctx.after_running),
+                    (autorun, ctx.busy, live, waiting, ctx.passing),
                     st.expanded.contains(&g.id),
                 ));
                 rects.push(in_view(ui, st, g.id, content, |ui, st| {
@@ -478,7 +515,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             if !done.is_empty() {
                 ui.add_space(14.0);
                 ui.separator();
-                section(ui, "Finished", done.len());
+                section(
+                    ui,
+                    "Finished",
+                    done.iter().filter(|g| !g.checkpoint).count(),
+                );
                 // The list runs newest first: the first few stay open and
                 // older ones fold under "N earlier".
                 let (recent, older) = done.split_at(done.len().min(DONE_SHOWN));
@@ -510,7 +551,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 fn header(app: &mut App, ui: &mut egui::Ui, sid: i64, live: bool, autorun: bool, goals: &[Goal]) {
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new("Relay")
+            RichText::new("Queue")
                 .font(theme::title(15.0))
                 .color(TEXT()),
         );
@@ -520,8 +561,8 @@ fn header(app: &mut App, ui: &mut egui::Ui, sid: i64, live: bool, autorun: bool,
             let toggle = theme::with_marks(ui, |ui| {
                 ui.add_enabled(live, egui::Checkbox::new(&mut on, "Auto-pass"))
             })
-            .on_hover_text("Pass the baton to the next leg when one finishes. Off after a restart.")
-            .on_disabled_hover_text("Open the session to run its queue");
+            .on_hover_text("Send the next leg when one finishes. With hook-n-hooks installed, it stops if the tests fail. Off after a restart.")
+            .on_disabled_hover_text("Launch the session to run its queue");
             if toggle.changed() {
                 let actions = app.board(sid).set_autorun(on);
                 app.apply(sid, actions);
@@ -577,6 +618,13 @@ fn header_menu(app: &mut App, ui: &mut egui::Ui, sid: i64, goals: &[Goal]) {
         }
     }
     ui.separator();
+    if ui
+        .button("Hide the queue")
+        .on_hover_text("Ctrl+Shift+G hides it and brings it back")
+        .clicked()
+    {
+        app.hide_board = true;
+    }
     let transcript = app
         .store
         .session(sid)
@@ -744,6 +792,167 @@ fn undo_toast(app: &mut App, ui: &mut egui::Ui, sid: i64) {
     }
 }
 
+/// Why the queue is not moving, and what to do about it, above its legs. A
+/// queue that stopped on its own must not look like one that ended well.
+fn held_line(app: &mut App, ui: &mut egui::Ui, sid: i64, action: &mut Option<CardAction>) {
+    let live = app.is_live(sid);
+    let waiting = app.needs_you.contains_key(&sid);
+    let limit = app.resume_time(sid);
+    let b = app.board(sid);
+    let left = b.goals().iter().any(|g| g.status == GoalStatus::Queued);
+    let ready = live && !waiting;
+    let hint = if waiting {
+        WAITING_HINT
+    } else {
+        "Launch the session first"
+    };
+    if let Some(g) = b.held_by_red().cloned() {
+        notice(ui, BRICK(), |ui| {
+            let title = if left {
+                "✖ Queue stopped: the tests fail"
+            } else {
+                "✖ The tests fail"
+            };
+            ui.label(RichText::new(title).font(theme::title(14.0)).color(TEXT()));
+            ui.add(
+                egui::Label::new(RichText::new(format!("After: {}", g.text)).color(TEXT_2()))
+                    .truncate(),
+            );
+            ui.horizontal_wrapped(|ui| {
+                let again = ui
+                    .add_enabled(ready, theme::compact_button("Send again"))
+                    .on_hover_text("Claude does this leg over, before the rest of the queue")
+                    .on_disabled_hover_text(hint);
+                if again.clicked() {
+                    *action = Some(CardAction::Again(g.id));
+                }
+                if left {
+                    let on = ui
+                        .add_enabled(ready, theme::compact_button("Go on anyway"))
+                        .on_hover_text(
+                            "Turn auto-pass on and send the next leg, with the tests failing",
+                        )
+                        .on_disabled_hover_text(hint);
+                    if on.clicked() {
+                        *action = Some(CardAction::GoOn);
+                    }
+                }
+            });
+            closed_line(ui, live);
+        });
+        return;
+    }
+    if !left {
+        return;
+    }
+    if b.held_for_review() {
+        notice(ui, LINE_FIELD(), |ui| {
+            ui.label(
+                RichText::new("‖ Stopped for your review")
+                    .font(theme::title(14.0))
+                    .color(TEXT()),
+            );
+            let on = ui
+                .add_enabled(ready, theme::compact_button("Go on"))
+                .on_hover_text("Turn auto-pass on and send the next leg")
+                .on_disabled_hover_text(hint);
+            if on.clicked() {
+                *action = Some(CardAction::GoOn);
+            }
+            closed_line(ui, live);
+        });
+        return;
+    }
+    let cut_short = b
+        .goals()
+        .iter()
+        .find(|g| g.status == GoalStatus::Queued)
+        .is_some_and(Goal::is_interrupted);
+    let why = if !live {
+        "The session is closed. Launch it to run its queue.".to_string()
+    } else if waiting {
+        "Claude waits for your answer in the terminal.".to_string()
+    } else if let (Some(at), true) = (limit, b.rate_limited().is_some()) {
+        format!("Usage limit reached. The queue goes on at {at}.")
+    } else if cut_short {
+        "The first leg was cut short. Send it again or mark it done.".to_string()
+    } else if !b.autorun {
+        "Auto-pass is off. Legs wait until you start them.".to_string()
+    } else {
+        return;
+    };
+    ui.label(RichText::new(why).small().color(TEXT_2()));
+    ui.add_space(4.0);
+}
+
+/// Why a notice's buttons are off when the session does not run.
+fn closed_line(ui: &mut egui::Ui, live: bool) {
+    if !live {
+        let line = RichText::new("The session is closed. Launch it to go on.").small();
+        ui.label(line.color(TEXT_2()));
+    }
+}
+
+/// A boxed message at the top of the queue.
+fn notice(ui: &mut egui::Ui, edge: Color32, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(RAISED())
+        .stroke(egui::Stroke::new(1.0, edge))
+        .corner_radius(theme::R_CONTROL)
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        });
+    ui.add_space(8.0);
+}
+
+/// How a finished leg's end looks: its mark, and the words that go with it.
+pub(crate) struct Ending {
+    pub mark: &'static str,
+    pub color: Color32,
+    pub words: &'static str,
+    hint: &'static str,
+}
+
+/// Only a leg something checked gets the green mark.
+pub(crate) fn ending(g: &Goal) -> Ending {
+    let (mark, color, words, hint) = match g.outcome {
+        Some(Outcome::Met) => (
+            "✔",
+            DONE(),
+            "Met",
+            "Claude's /goal evaluator marked it met, for this reason",
+        ),
+        Some(Outcome::Red | Outcome::RedPassed) => (
+            "✖",
+            BRICK(),
+            "Tests fail",
+            "The /goal evaluator marked it met, but the project's tests failed when it ended",
+        ),
+        Some(Outcome::Sent) if g.reason.as_deref() == Some(PASSED_ALONG) => (
+            "→",
+            MUTED(),
+            "Sent, not checked",
+            "Claude took it during another leg. Nothing checked how it went.",
+        ),
+        Some(Outcome::Sent) => (
+            "→",
+            MUTED(),
+            "Answered, not checked",
+            "It went as a plain prompt, so it ended with Claude's reply",
+        ),
+        Some(Outcome::ByHand) => ("✔", MUTED(), "Marked done by you", "You said it was done"),
+        None => ("✔", MUTED(), "", "Finished before Relay kept how legs end"),
+    };
+    Ending {
+        mark,
+        color,
+        words,
+        hint,
+    }
+}
+
 /// Finished legs, oldest first, as a Markdown list with their summaries.
 pub fn finished_markdown(goals: &[Goal]) -> String {
     let mut out = String::new();
@@ -751,7 +960,14 @@ pub fn finished_markdown(goals: &[Goal]) -> String {
         .iter()
         .filter(|g| g.status == GoalStatus::Done && !g.checkpoint)
     {
-        out.push_str(&format!("- {}\n", g.text));
+        let red = if g.outcome.is_some_and(Outcome::is_red) {
+            " (tests fail)"
+        } else if g.outcome == Some(Outcome::Sent) {
+            " (not checked)"
+        } else {
+            ""
+        };
+        out.push_str(&format!("- {}{red}\n", g.text));
         if let Some(s) = &g.summary {
             let first = plain(s)
                 .lines()
@@ -807,7 +1023,7 @@ fn section(ui: &mut egui::Ui, name: &str, n: usize) {
 enum Mark {
     /// Filled baton disc: the running leg.
     Running,
-    /// Baton ring: the leg that takes the baton next.
+    /// Baton ring: the leg that goes next.
     Next,
     /// Grey ring: further down the queue.
     Waiting,
@@ -906,7 +1122,7 @@ fn running_card(ui: &mut egui::Ui, g: &Goal, info: &RunInfo, action: &mut Option
             ui.label(RichText::new(state).small().color(BATON_TEXT()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let stop = ui
-                    .add_enabled(info.live, egui::Button::new("Stop").small())
+                    .add_enabled(info.live, theme::compact_button("Stop"))
                     .on_hover_text(
                         "Interrupt this leg, put it back in the queue and pause auto-pass",
                     );
@@ -953,6 +1169,9 @@ fn running_card(ui: &mut egui::Ui, g: &Goal, info: &RunInfo, action: &mut Option
     });
 }
 
+/// Room a "move" arrow takes on a card, with the space beside it.
+const ARROW_W: f32 = 42.0;
+
 #[derive(Clone, Copy)]
 struct QueueCtx<'a> {
     index: usize,
@@ -961,6 +1180,9 @@ struct QueueCtx<'a> {
     leg: usize,
     /// A leg is running, so the first queued one is "Next".
     after_running: bool,
+    autorun: bool,
+    /// Something is under way, so a leg started now would not reach Claude.
+    busy: bool,
     live: bool,
     /// Claude waits for an answer in the terminal; typed keys would go there.
     waiting: bool,
@@ -998,8 +1220,10 @@ fn queued_card(
         }
         // Selectable text would take the press and turn a drag into a selection.
         if next {
-            let label = if q.after_running {
-                "Next · takes the baton"
+            let label = if !q.autorun || g.is_interrupted() {
+                "Next · waits for you"
+            } else if q.after_running {
+                "Next · goes when the running leg ends"
             } else {
                 "Next"
             };
@@ -1040,7 +1264,7 @@ fn queued_card(
         .on_hover_text(why);
         if let Some(r) = g.reason.as_deref().filter(|_| g.is_stalled()) {
             ui.add(
-                egui::Label::new(RichText::new(plain(r)).small().color(BATON_TEXT()))
+                egui::Label::new(RichText::new(plain(r)).small().color(TEXT()))
                     .selectable(false),
             )
             .on_hover_text(if g.is_interrupted() {
@@ -1052,13 +1276,13 @@ fn queued_card(
         ui.horizontal(|ui| {
             if g.is_interrupted() {
                 let again = ui
-                    .add_enabled(q.live && !q.waiting, egui::Button::new("Send again").small())
+                    .add_enabled(q.live && !q.waiting, theme::compact_button("Send again"))
                     .on_hover_text("Claude goes on in the same conversation, with what it already did")
-                    .on_disabled_hover_text("Open the session first");
+                    .on_disabled_hover_text("Launch the session first");
                 if again.clicked() {
                     *action = Some(CardAction::Again(g.id));
                 }
-                if ui.add(egui::Button::new("Mark done").small()).clicked() {
+                if ui.add(theme::compact_button("Mark done")).clicked() {
                     *action = Some(CardAction::MarkDone(g.id));
                 }
             }
@@ -1066,15 +1290,29 @@ fn queued_card(
                 ui.label(RichText::new("Sent · waiting for Claude to take it").small().color(TEXT_2()))
                     .on_hover_text("Claude has the prompt; this card finishes when it shows up in the conversation");
             }
+            let idle = !q.autorun && !q.after_running && !q.busy;
+            if next && idle && !q.passing && !g.is_interrupted() && !g.sends_as_prompt() {
+                let start = ui
+                    .add_enabled(q.live && !q.waiting, theme::compact_button("Start"))
+                    .on_hover_text("Send it as /goal: Claude works until the evaluator marks it met. The legs after it still wait.")
+                    .on_disabled_hover_text(if q.waiting {
+                        WAITING_HINT
+                    } else {
+                        "Launch the session first"
+                    });
+                if start.clicked() {
+                    *action = Some(CardAction::Start(g.id));
+                }
+            }
             let send = (!q.passing && !g.is_interrupted()).then(|| {
-                ui.add_enabled(q.live && !q.waiting, egui::Button::new("Pass now").small())
+                ui.add_enabled(q.live && !q.waiting, theme::compact_button("Pass now"))
                     .on_hover_text(
-                        "Send it to Claude now as a plain prompt; the running leg keeps going",
+                        "Send the text to Claude now, as you wrote it. The running leg keeps going, and nothing checks how this one ends.",
                     )
                     .on_disabled_hover_text(if q.waiting {
                         WAITING_HINT
                     } else {
-                        "Open the session first"
+                        "Launch the session first"
                     })
             });
             if send.is_some_and(|r| r.clicked()) {
@@ -1143,12 +1381,15 @@ fn queued_card(
                         *action = Some(CardAction::Delete(g.id));
                     }
                 });
-                if q.index + 1 < q.total
-                    && ui.small_button("↓").on_hover_text("Move down").clicked()
+                // A narrow panel keeps these in the menu only.
+                let arrows = ui.available_width() > 2.0 * ARROW_W;
+                if arrows
+                    && q.index + 1 < q.total
+                    && ui.add(theme::compact_button("↓")).on_hover_text("Move down").clicked()
                 {
                     *action = Some(CardAction::Move(g.id, q.index + 1));
                 }
-                if q.index > 0 && ui.small_button("↑").on_hover_text("Move up").clicked() {
+                if arrows && q.index > 0 && ui.add(theme::compact_button("↑")).on_hover_text("Move up").clicked() {
                     *action = Some(CardAction::Move(g.id, q.index - 1));
                 }
             });
@@ -1188,22 +1429,31 @@ fn checkpoint_card(
             .label(
                 RichText::new("‖ Stop here for review")
                     .small()
-                    .color(BATON_TEXT()),
+                    .color(TEXT_2()),
             )
             .on_hover_text("Auto-pass halts when it reaches this point");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .small_button("✕")
+                .add(theme::compact_button("✕"))
                 .on_hover_text("Remove the stop")
                 .clicked()
             {
                 *action = Some(CardAction::Delete(g.id));
             }
-            if q.index + 1 < q.total && ui.small_button("↓").on_hover_text("Move down").clicked()
+            if q.index + 1 < q.total
+                && ui
+                    .add(theme::compact_button("↓"))
+                    .on_hover_text("Move down")
+                    .clicked()
             {
                 *action = Some(CardAction::Move(g.id, q.index + 1));
             }
-            if q.index > 0 && ui.small_button("↑").on_hover_text("Move up").clicked() {
+            if q.index > 0
+                && ui
+                    .add(theme::compact_button("↑"))
+                    .on_hover_text("Move up")
+                    .clicked()
+            {
                 *action = Some(CardAction::Move(g.id, q.index - 1));
             }
         });
@@ -1214,7 +1464,7 @@ fn checkpoint_card(
     let p = ui.painter();
     let mut x = rect.left() + RAIL / 2.0 - 8.0;
     while x < rect.left() + RAIL - 4.0 {
-        p.hline(x..=x + 3.0, y, egui::Stroke::new(1.5, BATON()));
+        p.hline(x..=x + 3.0, y, egui::Stroke::new(1.5, LINE_FIELD()));
         x += 6.0;
     }
     ui.add_space(8.0);
@@ -1239,7 +1489,8 @@ fn edit_text(
             .small()
             .color(MUTED()),
     );
-    let edit = ui.add(
+    let edit = theme::field(
+        ui,
         egui::TextEdit::multiline(draft)
             .desired_rows(2)
             .desired_width(f32::INFINITY)
@@ -1492,7 +1743,11 @@ fn done_card(
         ui.horizontal(|ui| {
             ui.label(RichText::new("‖ Stopped for review").small().color(MUTED()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("✕").on_hover_text("Remove").clicked() {
+                if ui
+                    .add(theme::compact_button("✕"))
+                    .on_hover_text("Remove")
+                    .clicked()
+                {
                     *action = Some(CardAction::Delete(g.id));
                 }
             });
@@ -1501,7 +1756,8 @@ fn done_card(
         return;
     }
     ui.horizontal(|ui| {
-        ui.label(RichText::new("✔").color(DONE()));
+        let end = ending(g);
+        ui.label(RichText::new(end.mark).color(end.color));
         ui.vertical(|ui| {
             // "⋯" first, then the title wraps in the width left: a long
             // title laid out on one line would widen the whole panel, and
@@ -1559,7 +1815,7 @@ fn done_card(
                     });
                 });
             });
-            summary(ui, g);
+            summary(ui, g, &end);
         });
     });
     ui.add_space(6.0);
@@ -1575,8 +1831,15 @@ fn elapsed(secs: i64) -> String {
     }
 }
 
-fn summary(ui: &mut egui::Ui, g: &Goal) {
+fn summary(ui: &mut egui::Ui, g: &Goal, end: &Ending) {
+    let red = g.outcome.is_some_and(Outcome::is_red);
     let mut meta = Vec::new();
+    if red {
+        ui.label(RichText::new(end.words).color(BRICK()))
+            .on_hover_text(end.hint);
+    } else if !end.words.is_empty() {
+        meta.push(end.words.to_string());
+    }
     if let (Some(a), Some(b)) = (g.started_at, g.finished_at) {
         meta.push(format!("Took {}", elapsed(b - a)));
     }
@@ -1584,7 +1847,8 @@ fn summary(ui: &mut egui::Ui, g: &Goal) {
         meta.push(format!("{} tokens", short_count(t as u64)));
     }
     if !meta.is_empty() {
-        ui.label(RichText::new(meta.join(" · ")).small().color(MUTED()));
+        ui.label(RichText::new(meta.join(" · ")).small().color(MUTED()))
+            .on_hover_text(end.hint);
     }
     if !g.files.is_empty() {
         egui::CollapsingHeader::new(
@@ -1620,9 +1884,15 @@ fn summary(ui: &mut egui::Ui, g: &Goal) {
                 .show(ui, |ui| ui.label(RichText::new(&s).color(TEXT_2())));
         }
     }
-    if let Some(r) = &g.reason {
-        ui.label(RichText::new(plain(r)).small().color(MUTED()))
-            .on_hover_text("Why the /goal evaluator marked it met");
+    // On the other endings the reason only repeats the words above.
+    let said = matches!(
+        g.outcome,
+        None | Some(Outcome::Met | Outcome::Red | Outcome::RedPassed)
+    );
+    if let Some(r) = g.reason.as_ref().filter(|_| said) {
+        let color = if red { TEXT_2() } else { MUTED() };
+        ui.label(RichText::new(plain(r)).small().color(color))
+            .on_hover_text(end.hint);
     }
 }
 

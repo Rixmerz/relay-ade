@@ -1640,7 +1640,7 @@ fn render_milestones() {
 #[test]
 #[ignore = "writes PNGs for a visual check"]
 fn render_intro() {
-    for step in 0..4 {
+    for step in 0..2 {
         let (mut app, _) = app_with_goals(&[]);
         crate::intro::open(&mut app);
         let mut h = window(app, egui::vec2(900.0, 560.0));
@@ -1679,7 +1679,9 @@ fn a_stacked_prompt_offers_send_now() {
         );
     h.run_steps(3);
     h.get_by_label("Added to the queue");
-    h.get_by_label("Send now").click();
+    // The notice comes above the card, which offers the same.
+    let first = h.get_all_by_label("Pass now").next();
+    first.expect("the notice offers it").click();
     h.run_steps(3);
     // The prompt joins the running turn; the running leg keeps its goal.
     let doing = h.state_mut().board(sid).doing().map(|g| g.text.clone());
@@ -2446,8 +2448,7 @@ fn the_notify_toggle_is_saved() {
     let app = App::new(store);
     let mut h = big_window(app);
     assert!(!h.state().notify_needs_only());
-    // The Projects header's "⋯" is the first one in the sidebar.
-    h.get_all_by_label("⋯").next().unwrap().click();
+    h.get_by_label("Settings").click();
     h.run();
     h.get_by_label("Notify only when Claude needs you").click();
     h.run();
@@ -2506,7 +2507,7 @@ fn render_update_available() {
     });
     h.run_steps(3);
     assert!(h.query_by_label("Update to v0.2.2").is_some());
-    h.get_all_by_label("⋯").next().unwrap().click();
+    h.get_by_label("Settings").click();
     h.run_steps(3);
     assert!(h.query_by_label("Install v0.2.2").is_some());
     h.render()
@@ -2762,7 +2763,7 @@ fn settings_menu_stays_open_on_clicks_inside() {
         .with_context_setup(crate::theme::install)
         .build_eframe(move |_| App::new(Store::open(&path).unwrap()));
     h.run_steps(2);
-    h.get_all_by_label("⋯").next().unwrap().click();
+    h.get_by_label("Settings").click();
     h.run_steps(3);
     h.get_by_label("Check for updates daily").click();
     h.run_steps(3);
@@ -2936,7 +2937,7 @@ fn many_legs_do_not_overlap_the_wordmark() {
             view > wordmark,
             "at {width}px Milestones starts at {view}, wordmark ends at {wordmark}"
         );
-        let leg = bar.get_by_label("Leg 1 of 39").rect().left();
+        let leg = bar.get_by_label("0 of 39 done").rect().left();
         assert!(leg > view, "the leg label sits right of the view buttons");
         if width > 1500.0 {
             bar.render()
@@ -3404,4 +3405,267 @@ fn render_chat() {
         .save("../target/chat-light.png")
         .unwrap();
     crate::theme::set_light(&ctx, false);
+}
+
+/// A queue of three whose first leg ended with `outcome`, one still waiting.
+fn after_a_leg(outcome: relay_core::engine::Outcome, reason: Option<&str>) -> (App, i64) {
+    use relay_core::engine::{Goal, GoalStatus};
+    let (mut app, sid) = app_with_goals(&[]);
+    let leg = |id, text: &str, status| Goal {
+        id,
+        text: text.into(),
+        status,
+        ..Goal::default()
+    };
+    let goals = vec![
+        Goal {
+            outcome: Some(outcome),
+            reason: reason.map(str::to_string),
+            ..leg(1, "The invoice total rounds the tax", GoalStatus::Done)
+        },
+        leg(2, "The export keeps empty rows", GoalStatus::Queued),
+    ];
+    *app.board(sid) = relay_core::engine::Engine::new(goals);
+    (app, sid)
+}
+
+#[test]
+fn a_leg_that_left_the_tests_failing_never_looks_finished_well() {
+    use egui_kittest::kittest::NodeT;
+    use relay_core::engine::Outcome;
+    let (app, sid) = after_a_leg(Outcome::Red, Some("Met, but `make test` fails"));
+    let mut h = harness(app);
+    h.run();
+    h.get_by_label("✖ Queue stopped: the tests fail");
+    h.get_by_label("Tests fail");
+    assert!(h.query_by_label("✔").is_none());
+    // The session is closed here, so the buttons say what is missing.
+    assert!(h.get_by_label("Send again").accesskit_node().is_disabled());
+    board::run_action(h.state_mut(), sid, board::CardAction::GoOn);
+    h.run_steps(3);
+    assert!(
+        h.query_by_label("✖ Queue stopped: the tests fail")
+            .is_none()
+    );
+    h.get_by_label("Tests fail");
+}
+
+#[test]
+fn only_a_checked_leg_gets_the_check_mark() {
+    use relay_core::engine::{Outcome, PASSED_ALONG};
+    for (outcome, reason, words, checked) in [
+        (Outcome::Met, None, "Met", true),
+        (
+            Outcome::Sent,
+            Some(PASSED_ALONG),
+            "Sent, not checked",
+            false,
+        ),
+        (Outcome::Sent, None, "Answered, not checked", false),
+    ] {
+        let (app, _) = after_a_leg(outcome, reason);
+        let mut h = harness(app);
+        h.run();
+        h.get_by_label(words);
+        assert_eq!(h.query_by_label("✔").is_some(), checked, "{words}");
+    }
+}
+
+#[test]
+fn the_next_leg_does_not_promise_to_go_while_auto_pass_is_off() {
+    let (app, sid) = app_with_goals(&["alpha goal", "beta goal"]);
+    let mut h = harness(app);
+    h.run();
+    h.get_by_label("Next · waits for you");
+    let _ = h.state_mut().board(sid).set_autorun(true);
+    h.run_steps(3);
+    h.get_by_label("Next · goes when the running leg ends");
+}
+
+#[test]
+fn every_button_of_a_card_is_tall_enough() {
+    use egui_kittest::kittest::NodeT;
+    let (app, _) = app_with_goals(&["alpha goal", "beta goal"]);
+    let mut h = harness(app);
+    h.run();
+    let buttons: Vec<_> = h
+        .query_all_by_role(egui::accesskit::Role::Button)
+        .map(|b| (b.accesskit_node().label(), b.rect().height()))
+        .collect();
+    assert!(buttons.len() > 4);
+    for (name, height) in buttons {
+        assert!(
+            height >= crate::theme::CONTROL_H,
+            "{name:?} is {height} px high"
+        );
+    }
+}
+
+#[test]
+fn a_session_row_has_a_name_and_a_menu_of_its_own() {
+    let (store, _) = busy_day();
+    let mut h = big_window(App::new(store));
+    let row = h.get_by_role_and_label(
+        egui::accesskit::Role::Button,
+        "backend: Stopped · 5 of 6 legs done · click to launch",
+    );
+    let at = row.rect().center();
+    h.hover_at(at);
+    h.run();
+    let menu = h
+        .get_all_by_label("⋯")
+        .map(|n| n.rect().center())
+        .find(|c| (c.y - at.y).abs() < 4.0)
+        .expect("the row shows its menu");
+    click_plain(&mut h, menu);
+    h.get_by_label("Delete session").click();
+    h.run();
+    h.get_by_label("Confirm delete");
+    assert!(h.state().live.is_empty(), "the menu opens no session");
+}
+
+#[test]
+fn the_first_run_offers_a_project_in_the_middle() {
+    let mut h = big_window(App::new(Store::in_memory().unwrap()));
+    h.get_by_label("Create your first project").click();
+    h.run();
+    h.get_by_label("Create project");
+}
+
+/// Every way the queue can be held, in both themes, plus the first run and the
+/// session dialog, as `target/held-*.png`.
+#[test]
+#[ignore = "renders with wgpu; run by hand"]
+fn render_held_queue() {
+    use relay_core::engine::{Outcome, PASSED_ALONG};
+    for light in [false, true] {
+        let theme = if light { "light" } else { "dark" };
+        let shot = |mut h: Harness<'static, App>, name: &str| {
+            let ctx = h.ctx.clone();
+            crate::theme::set_light(&ctx, light);
+            h.run_steps(4);
+            let file = format!("../target/held-{name}-{theme}.png");
+            h.render().expect("render").save(file).unwrap();
+        };
+        for (name, outcome, reason) in [
+            (
+                "red",
+                Outcome::Red,
+                Some("Met, but `make test` fails. The total adds up"),
+            ),
+            ("sent", Outcome::Sent, Some(PASSED_ALONG)),
+            ("met", Outcome::Met, Some("The total adds up")),
+        ] {
+            let (app, _) = after_a_leg(outcome, reason);
+            shot(big_window(app), name);
+        }
+        let (mut app, sid) = app_with_goals(&[]);
+        app.board(sid).add_checkpoint();
+        let _ = app.board(sid).set_autorun(true);
+        app.board(sid).add_goal("The export keeps empty rows");
+        shot(big_window(app), "review");
+        shot(
+            big_window(App::new(Store::in_memory().unwrap())),
+            "first-run",
+        );
+        let (store, a) = busy_day();
+        let mut app = App::new(store);
+        app.ui_state.settings = Some((a, crate::sidebar::ClaudeOptions::default()));
+        shot(big_window(app), "session-settings");
+        let h = big_window(App::new(busy_day().0));
+        let row = h.get_by_label_contains("frontend:").rect().center();
+        h.hover_at(row);
+        // Last, so that the palette, shared by every test, ends dark again.
+        let ctx = h.ctx.clone();
+        shot(h, "row-hover");
+        crate::theme::set_light(&ctx, false);
+    }
+}
+
+#[test]
+fn a_red_leg_sent_again_stays_in_its_milestone() {
+    let (mut app, sid) = after_a_leg(relay_core::engine::Outcome::Red, None);
+    app.persist(sid);
+    let (project, _) = app.store.session_place(sid).unwrap().unwrap();
+    let m = app.store.add_milestone(project, "Billing").unwrap();
+    app.store.assign_leg(sid, 1, Some(m)).unwrap();
+    board::run_action(&mut app, sid, board::CardAction::Again(1));
+    let copy = app.board(sid).doing().expect("it goes first").id;
+    assert_eq!(app.store.leg_milestone(sid, copy).unwrap(), Some(m));
+}
+
+#[test]
+fn a_prompt_stacked_at_a_stop_does_not_set_the_queue_going() {
+    use relay_core::engine::{Outcome, Stop};
+    let stack = |app: &mut App, sid| {
+        app.tx
+            .send(session::SessionEvent {
+                session_id: sid,
+                event: session::Incoming::Stacked("also fix the footer".into()),
+            })
+            .unwrap();
+        app.drain_events();
+        let b = app.board(sid);
+        assert_eq!(b.goals().last().unwrap().text, "also fix the footer");
+        (b.autorun, b.stop())
+    };
+    let (mut app, sid) = after_a_leg(Outcome::Red, None);
+    assert_eq!(stack(&mut app, sid), (false, Some(Stop::Red)));
+    let (mut app, sid) = app_with_goals(&[]);
+    app.board(sid).add_checkpoint();
+    let _ = app.board(sid).set_autorun(true);
+    assert_eq!(stack(&mut app, sid), (false, Some(Stop::Review)));
+    // With nothing to decide, stacking still sets it going.
+    let (mut app, sid) = app_with_goals(&[]);
+    assert_eq!(stack(&mut app, sid), (true, None));
+}
+
+#[test]
+fn the_shift_report_counts_a_stopped_queue_as_waiting() {
+    let (mut app, sid) = after_a_leg(relay_core::engine::Outcome::Red, None);
+    app.board(sid).add_goal("The next leg");
+    let report = app.build_report(0);
+    let why = report.sessions.iter().find_map(|s| s.needs_you.clone());
+    assert_eq!(why.as_deref(), Some("the queue stopped: the tests fail"));
+}
+
+#[test]
+fn tab_reaches_a_projects_menu() {
+    let mut h = big_window(App::new(busy_day().0));
+    let hidden = h.query_all_by_label("⋯").count();
+    let name = {
+        let app = h.state();
+        app.store.projects().unwrap()[0].name.clone()
+    };
+    h.get_by_label(&name).focus();
+    h.run();
+    assert_eq!(h.query_all_by_label("⋯").count(), hidden + 1);
+    h.key_press(egui::Key::Tab);
+    h.run();
+    h.key_press(egui::Key::Enter);
+    h.run();
+    h.get_by_label("New Claude session");
+}
+
+/// The queue and a menu in every theme on offer, as `target/theme-*.png`.
+#[test]
+#[ignore = "renders with wgpu; run by hand"]
+fn render_themes() {
+    for t in crate::themes::list(&Store::in_memory().unwrap()) {
+        let (mut app, _) = after_a_leg(relay_core::engine::Outcome::Red, Some("Met, but it fails"));
+        app.overview = t.key == "monokai";
+        let mut h = big_window(app);
+        let ctx = h.ctx.clone();
+        h.state_mut().use_theme(&ctx, &t.key);
+        h.run_steps(4);
+        let settings = h.get_by_label("Settings").rect().center();
+        click_plain(&mut h, settings);
+        h.run_steps(3);
+        h.get_by_label_contains("Theme").click();
+        h.run_steps(4);
+        h.get_by_label("Import a theme…");
+        let file = format!("../target/theme-{}.png", t.key);
+        h.render().expect("render").save(file).unwrap();
+        crate::theme::set_light(&ctx, false);
+    }
 }

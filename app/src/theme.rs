@@ -1,5 +1,6 @@
 //! Design tokens and egui styling. See DESIGN.md for the reasoning.
 
+use crate::eds;
 use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Stroke,
     TextStyle,
@@ -21,6 +22,8 @@ pub struct Palette {
     pub baton: Color32,
     /// Baton color for text: tuned so small labels keep their contrast.
     pub baton_text: Color32,
+    /// An agent that waits for the user.
+    pub waiting: Color32,
     pub done: Color32,
     pub brick: Color32,
     /// Background of selected text and tabs.
@@ -48,6 +51,7 @@ pub const DARK: Palette = Palette {
     muted: rgb(0xa3aab5),
     baton: rgb(0xff6a3d),
     baton_text: rgb(0xff8255),
+    waiting: rgb(0xe5b45a),
     done: rgb(0x56be82),
     brick: rgb(0xf4857a),
     selection: rgb(0x44506b),
@@ -80,12 +84,13 @@ pub const LIGHT: Palette = Palette {
     selected: rgb(0xe2e5eb),
     sunken: rgb(0xfbfbfc),
     line: rgb(0xd5d9e0),
-    line_field: rgb(0x80879a),
+    line_field: rgb(0x798093),
     text: rgb(0x1a1d23),
     text_2: rgb(0x3a404a),
     muted: rgb(0x5b6270),
     baton: rgb(0xc8401a),
     baton_text: rgb(0xb83a16),
+    waiting: rgb(0x805300),
     done: rgb(0x1e7444),
     brick: rgb(0xb42318),
     selection: rgb(0xc9d6ee),
@@ -110,21 +115,37 @@ pub const LIGHT: Palette = Palette {
     ],
 };
 
-static LIGHT_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The palette in use, and whether it is a light one.
+static ACTIVE: std::sync::RwLock<(&Palette, bool)> = std::sync::RwLock::new((&DARK, false));
+
+fn active() -> (&'static Palette, bool) {
+    *ACTIVE
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// The active palette.
 pub fn palette() -> &'static Palette {
-    if is_light() { &LIGHT } else { &DARK }
+    active().0
 }
 
 pub fn is_light() -> bool {
-    LIGHT_ON.load(std::sync::atomic::Ordering::Relaxed)
+    active().1
 }
 
-/// Switches theme and restyles egui to match.
-pub fn set_light(ctx: &egui::Context, on: bool) {
-    LIGHT_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+/// Switches to `palette` and restyles egui to match. The palette stays in
+/// memory for good: the user switches a few times, and every token read is a
+/// plain reference.
+pub fn set(ctx: &egui::Context, palette: Palette, light: bool) {
+    *ACTIVE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = (Box::leak(Box::new(palette)), light);
     apply_style(ctx);
+}
+
+#[cfg(test)]
+pub fn set_light(ctx: &egui::Context, on: bool) {
+    set(ctx, if on { LIGHT } else { DARK }, on);
 }
 
 // Graphite with one accent: the vermilion baton marks what is running or next.
@@ -168,6 +189,9 @@ mod tokens {
     pub fn BATON_TEXT() -> Color32 {
         palette().baton_text
     }
+    pub fn WAITING() -> Color32 {
+        palette().waiting
+    }
     pub fn DONE() -> Color32 {
         palette().done
     }
@@ -177,11 +201,13 @@ mod tokens {
 }
 pub use tokens::*;
 
-pub const R_CONTROL: u8 = 6;
-pub const R_CARD: u8 = 8;
+pub const R_CONTROL: u8 = eds::RADIUS_MD as u8;
+pub const R_CARD: u8 = eds::RADIUS_LG as u8;
+/// The least height of anything to click.
+pub const CONTROL_H: f32 = eds::CONTROL_HEIGHT_SM;
 pub const SPINE: f32 = 3.0;
 
-/// Font family for titles (Noto Sans Medium).
+/// Font family for titles (Inter SemiBold).
 pub fn title_family() -> FontFamily {
     FontFamily::Name("title".into())
 }
@@ -196,31 +222,44 @@ fn install_fonts(ctx: &egui::Context) {
         defs.font_data
             .insert(name.into(), Arc::new(FontData::from_static(bytes)));
     };
+    // Medium, not Regular: its thinner strokes fall between two pixels at
+    // common scales (1.25) and look faded.
     add(
         &mut defs,
         "sans",
-        include_bytes!("../assets/fonts/NotoSans-Regular.ttf"),
+        include_bytes!("../assets/fonts/Inter-Medium.ttf"),
     );
     add(
         &mut defs,
-        "sans-medium",
-        include_bytes!("../assets/fonts/NotoSans-Medium.ttf"),
+        "sans-semibold",
+        include_bytes!("../assets/fonts/Inter-SemiBold.ttf"),
     );
     add(
         &mut defs,
         "mono",
+        include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
+    );
+    // For the scripts and symbols the two above leave out.
+    add(
+        &mut defs,
+        "noto",
+        include_bytes!("../assets/fonts/NotoSans-Regular.ttf"),
+    );
+    add(
+        &mut defs,
+        "noto-mono",
         include_bytes!("../assets/fonts/NotoSansMono-Regular.ttf"),
     );
     // Ours first; egui's bundled fonts stay as fallbacks for symbols and emoji.
     defs.families
         .entry(FontFamily::Proportional)
         .or_default()
-        .insert(0, "sans".into());
+        .splice(0..0, ["sans".into(), "noto".into()]);
     defs.families
         .entry(FontFamily::Monospace)
         .or_default()
-        .insert(0, "mono".into());
-    let mut title_stack = vec!["sans-medium".to_string()];
+        .splice(0..0, ["mono".into(), "noto-mono".into()]);
+    let mut title_stack = vec!["sans-semibold".to_string()];
     title_stack.extend(
         defs.families[&FontFamily::Proportional]
             .iter()
@@ -258,7 +297,7 @@ fn apply_style(ctx: &egui::Context) {
         let sp = &mut s.spacing;
         sp.item_spacing = egui::vec2(8.0, 6.0);
         sp.button_padding = egui::vec2(10.0, 5.0);
-        sp.interact_size.y = 24.0;
+        sp.interact_size.y = CONTROL_H;
         sp.window_margin = Margin::same(12);
         sp.menu_margin = Margin::same(6);
 
@@ -275,8 +314,8 @@ fn apply_style(ctx: &egui::Context) {
         // Selected tabs and text sit on slate: the baton stays for running work.
         v.selection.bg_fill = palette().selection;
         v.selection.stroke = Stroke::new(1.0, TEXT());
-        v.hyperlink_color = BATON();
-        v.warn_fg_color = BATON();
+        v.hyperlink_color = TEXT_2();
+        v.warn_fg_color = BRICK();
         v.error_fg_color = BRICK();
         v.text_cursor.stroke = Stroke::new(2.0, BATON());
 
@@ -298,8 +337,8 @@ fn apply_style(ctx: &egui::Context) {
         w.hovered.fg_stroke = Stroke::new(1.0, TEXT());
         w.hovered.corner_radius = cr;
         w.hovered.expansion = 0.0;
-        w.active.bg_fill = LINE();
-        w.active.weak_bg_fill = LINE();
+        w.active.bg_fill = palette().selection;
+        w.active.weak_bg_fill = palette().selection;
         w.active.bg_stroke = Stroke::new(1.0, BATON());
         w.active.fg_stroke = Stroke::new(1.0, TEXT());
         w.active.corner_radius = cr;
@@ -308,7 +347,6 @@ fn apply_style(ctx: &egui::Context) {
     });
 }
 
-/// A primary (amber) button: the one accent action of a view.
 /// Runs `add` with inactive widgets outlined in the field color. Checkboxes
 /// and radio buttons have no other edge on raised panels; buttons keep their
 /// borderless look because only this scope changes.
@@ -320,6 +358,30 @@ pub fn with_marks<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) ->
     .inner
 }
 
+/// A text field with an edge: its fill alone is too close to the panels'.
+pub fn field(ui: &mut egui::Ui, edit: egui::TextEdit) -> egui::Response {
+    with_marks(ui, |ui| ui.add(edit))
+}
+
+/// A button for a card or a row: small text, but as tall as any other.
+pub fn compact_button(text: &str) -> egui::Button<'static> {
+    let button = egui::Button::new(egui::RichText::new(text).small());
+    let button = button.min_size(egui::vec2(CONTROL_H, CONTROL_H));
+    // Words need an edge to read as a button on a card of the same fill; an
+    // arrow or a cross reads as one already.
+    if text.chars().count() > 1 {
+        button.stroke(Stroke::new(1.0, LINE_FIELD()))
+    } else {
+        button
+    }
+}
+
+/// A color as CSS writes it, for the pages Relay serves.
+pub fn css(c: Color32) -> String {
+    format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())
+}
+
+/// The primary button: the one accent action of a view.
 pub fn primary_button(text: &str) -> egui::Button<'static> {
     egui::Button::new(egui::RichText::new(text).color(CANVAS()).font(title(14.0)))
         .fill(BATON())
@@ -335,31 +397,12 @@ pub fn dialog_frame() -> egui::Frame {
         .inner_margin(20)
 }
 
-/// Draws the stack glyph: three offset card outlines. Used in empty states.
-pub fn paint_stack(painter: &egui::Painter, center: egui::Pos2, w: f32) {
-    let h = w * 0.62;
-    for i in 0..3 {
-        let o = (2 - i) as f32 * 7.0;
-        let r = egui::Rect::from_center_size(center + egui::vec2(o, -o), egui::vec2(w, h));
-        painter.rect_filled(r, R_CARD, SURFACE());
-        let stroke = if i == 2 {
-            Stroke::new(1.5, LINE_FIELD())
-        } else {
-            Stroke::new(1.0, LINE())
-        };
-        painter.rect_stroke(r, R_CARD, stroke, egui::StrokeKind::Inside);
-    }
-}
-
-/// Empty-state block: the stack glyph and one line of guidance.
+/// Empty-state block: one line that says what goes here and how to start.
 pub fn empty_state(ui: &mut egui::Ui, line: &str) {
     ui.vertical_centered(|ui| {
         ui.add_space(24.0);
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(96.0, 72.0), egui::Sense::hover());
-        paint_stack(ui.painter(), rect.center(), 64.0);
-        ui.add_space(8.0);
-        ui.label(egui::RichText::new(line).color(MUTED()));
-        ui.add_space(24.0);
+        ui.label(egui::RichText::new(line).color(TEXT_2()));
+        ui.add_space(12.0);
     });
 }
 

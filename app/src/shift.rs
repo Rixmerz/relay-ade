@@ -5,7 +5,7 @@
 //! not in a loop.
 
 use eframe::egui::{self, RichText};
-use relay_core::engine::GoalStatus;
+use relay_core::engine::{GoalStatus, Stop};
 use relay_core::milestones::State;
 
 use crate::App;
@@ -17,8 +17,9 @@ pub const SINCE: &str = "shift_since";
 /// What happened in one session since the shift started.
 pub struct SessionReport {
     pub name: String,
-    pub done: Vec<(String, Option<i64>)>,
+    pub done: Vec<(&'static str, String, Option<i64>)>,
     pub left: usize,
+    /// Why the session waits for the user.
     pub needs_you: Option<String>,
 }
 
@@ -26,7 +27,7 @@ pub struct Report {
     pub since: i64,
     pub sessions: Vec<SessionReport>,
     /// Milestones that ran out of fixes or could not be checked.
-    pub stuck: Vec<(String, &'static str)>,
+    pub stuck: Vec<(String, String)>,
 }
 
 impl App {
@@ -34,7 +35,15 @@ impl App {
         self.store.setting(SINCE).ok().flatten()?.parse().ok()
     }
 
-    /// Starts the shift: auto-pass on in every open session with queued legs.
+    /// Open sessions whose queue stopped for the user, and still has legs.
+    pub(crate) fn held_sessions(&mut self) -> Vec<String> {
+        let all = self.all_sessions().into_iter();
+        let held = all.filter(|(id, _)| self.is_live(*id) && self.board(*id).stop().is_some());
+        held.map(|(_, name)| name).collect()
+    }
+
+    /// Starts the shift: auto-pass on in every open session with queued legs,
+    /// but for those whose queue stopped for the user.
     /// Returns how many sessions run.
     pub(crate) fn start_shift(&mut self) -> usize {
         let now = relay_core::engine::now_secs();
@@ -47,7 +56,7 @@ impl App {
                 .goals()
                 .iter()
                 .any(|g| g.status == GoalStatus::Queued);
-            if queued {
+            if queued && self.board(id).stop().is_none() {
                 let actions = self.board(id).set_autorun(true);
                 self.apply(id, actions);
                 n += 1;
@@ -68,14 +77,19 @@ impl App {
     pub(crate) fn build_report(&mut self, since: i64) -> Report {
         let mut sessions = Vec::new();
         for (id, name) in self.all_sessions() {
-            let needs_you = self.needs_you.get(&id).cloned();
+            let stop = self.board(id).stop().map(|s| match s {
+                Stop::Red => "the queue stopped: the tests fail".to_string(),
+                Stop::Review => "the queue stopped for your review".to_string(),
+            });
+            let needs_you = self.needs_you.get(&id).cloned().or(stop);
             let goals = self.board(id).goals();
-            let done: Vec<(String, Option<i64>)> = goals
+            let done: Vec<(&'static str, String, Option<i64>)> = goals
                 .iter()
                 .filter(|g| g.status == GoalStatus::Done && !g.checkpoint)
                 .filter(|g| g.finished_at.is_some_and(|t| t >= since))
                 .map(|g| {
                     (
+                        crate::board::ending(g).mark,
                         g.text.clone(),
                         g.started_at.zip(g.finished_at).map(|(a, b)| b - a),
                     )
@@ -97,12 +111,14 @@ impl App {
         let mut stuck = Vec::new();
         for p in self.store.projects().unwrap_or_default() {
             for m in self.store.milestones(p.id).unwrap_or_default() {
+                let fixes = relay_core::milestones::MAX_FIXES;
+                let still = format!("still failing after {fixes} fixes");
                 let why = match m.state {
-                    State::NeedsYou => "failed its check twice",
+                    State::NeedsYou => still.as_str(),
                     State::Unverified => "could not be checked",
                     _ => continue,
                 };
-                stuck.push((format!("{} · {}", p.name, m.name), why));
+                stuck.push((format!("{} · {}", p.name, m.name), why.to_string()));
             }
         }
         Report {
@@ -125,7 +141,7 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
             ui.set_width(600.0);
             let hours = (relay_core::engine::now_secs() - rep.since).max(0) as u64;
             ui.label(
-                RichText::new("While you were away")
+                RichText::new("Night shift report")
                     .font(theme::title(17.0))
                     .color(TEXT()),
             );
@@ -146,6 +162,11 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
     }
 }
 
+fn count(n: usize, what: &str) -> String {
+    let s = if n == 1 { "" } else { "s" };
+    format!("{n} {what}{s}")
+}
+
 fn body(ui: &mut egui::Ui, rep: &Report) {
     let done: usize = rep.sessions.iter().map(|s| s.done.len()).sum();
     let waiting: Vec<&SessionReport> = rep
@@ -153,12 +174,19 @@ fn body(ui: &mut egui::Ui, rep: &Report) {
         .iter()
         .filter(|s| s.needs_you.is_some())
         .collect();
+    let red = rep.sessions.iter().flat_map(|s| &s.done);
+    let red = red.filter(|(mark, ..)| *mark == "✖").count();
+    let red = if red > 0 {
+        format!(", {red} with failing tests")
+    } else {
+        String::new()
+    };
     ui.label(
         RichText::new(format!(
-            "{} finished · {} stuck · {} waiting on you",
+            "{} finished{red} · {} stuck · {} waiting on you",
             crate::board::legs(done),
-            rep.stuck.len(),
-            waiting.len()
+            count(rep.stuck.len(), "milestone"),
+            count(waiting.len(), "session")
         ))
         .strong()
         .color(TEXT()),
@@ -180,11 +208,11 @@ fn body(ui: &mut egui::Ui, rep: &Report) {
     }
     for s in &rep.sessions {
         ui.label(RichText::new(&s.name).strong().color(TEXT()));
-        for (text, took) in &s.done {
+        for (mark, text, took) in &s.done {
             let t = took
                 .map(|t| format!("  ({} min)", t.max(0) / 60))
                 .unwrap_or_default();
-            ui.add(egui::Label::new(format!("✔ {text}{t}")).wrap());
+            ui.add(egui::Label::new(format!("{mark} {text}{t}")).wrap());
         }
         if s.left > 0 {
             ui.label(
