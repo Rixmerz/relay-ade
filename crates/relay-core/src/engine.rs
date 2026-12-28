@@ -13,6 +13,39 @@ pub enum GoalStatus {
     Done,
 }
 
+/// What is known about a finished leg. Kept apart from its status, because a
+/// leg that only left the queue must not look like one that was checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Outcome {
+    /// Claude's `/goal` evaluator marked it met.
+    Met,
+    /// Met, but the project's tests failed when its turn ended, and the queue
+    /// waits for the user to decide.
+    Red,
+    /// The same, and the user went on.
+    RedPassed,
+    /// It went as a plain prompt: nothing checked it.
+    Sent,
+    /// The user said it was done.
+    ByHand,
+}
+
+/// What made the queue wait for the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    /// The tests fail after a leg.
+    Red,
+    /// A review stop.
+    Review,
+}
+
+impl Outcome {
+    /// Whether the project's tests failed when the leg ended.
+    pub fn is_red(self) -> bool {
+        matches!(self, Self::Red | Self::RedPassed)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Goal {
     pub id: i64,
@@ -45,6 +78,10 @@ pub struct Goal {
     /// plain, since the evaluator can never mark a question met).
     #[serde(default)]
     pub as_prompt: Option<bool>,
+    /// How it ended. `None` while it waits or runs, and on legs finished
+    /// before Relay kept this.
+    #[serde(default)]
+    pub outcome: Option<Outcome>,
 }
 
 impl Goal {
@@ -515,6 +552,9 @@ impl Engine {
     }
 
     pub fn set_autorun(&mut self, on: bool) -> Vec<Action> {
+        if on {
+            self.let_red_go();
+        }
         self.autorun = on;
         self.pump()
     }
@@ -569,6 +609,55 @@ impl Engine {
             return Vec::new();
         };
         self.add_goal(&text)
+    }
+
+    /// Does a leg over, ahead of the rest of the queue: one cut short, or one
+    /// that ended with failing tests. The copy of a finished one goes to Claude
+    /// the same way it did.
+    pub fn again(&mut self, id: i64) -> Vec<Action> {
+        let Some(g) = self.goals.iter().find(|g| g.id == id) else {
+            return Vec::new();
+        };
+        let (done, text) = (g.status == GoalStatus::Done, g.text.clone());
+        let as_prompt = g.as_prompt;
+        let mut id = id;
+        if done {
+            // Off, or the first leg of the queue would go before this one.
+            self.autorun = false;
+            self.retry(id);
+            let copy = |g: &&Goal| g.status == GoalStatus::Queued && g.text == text;
+            let Some(copy) = self.goals.iter().find(copy) else {
+                return Vec::new();
+            };
+            id = copy.id;
+            if let Some(way) = as_prompt {
+                self.set_as_prompt(id, way);
+            }
+        }
+        self.reorder(id, 0);
+        self.set_autorun(true)
+    }
+
+    /// Whether a leg started now would reach Claude: no turn, leg, compaction,
+    /// usage limit or `/goal clear` is in the way.
+    pub fn can_start(&self) -> bool {
+        !self.busy
+            && !self.compacting
+            && !self.block_clear
+            && self.doing_index().is_none()
+            && self.rate_limited.is_none()
+    }
+
+    /// Starts a queued leg the way its card says, `/goal` included, while
+    /// nothing is under way (see [`Self::can_start`]); otherwise it does nothing
+    /// and returns no action. Auto-pass stays as it is.
+    pub fn start_leg(&mut self, id: i64) -> Vec<Action> {
+        let queued = |g: &Goal| g.id == id && g.status == GoalStatus::Queued && !g.checkpoint;
+        let idle = self.can_start();
+        match self.goals.iter().position(queued) {
+            Some(i) if idle && !self.is_passing(id) => vec![self.start(i)],
+            _ => Vec::new(),
+        }
     }
 
     /// Deletes a goal that is not running. Confirmation is the UI's job.
@@ -687,12 +776,14 @@ impl Engine {
     }
 
     fn start(&mut self, idx: usize) -> Action {
+        self.let_red_go();
         self.goals[idx].status = GoalStatus::Doing;
         self.goals[idx].started_at = Some(now_secs());
         // What an earlier try left on the card says nothing about this one.
         self.goals[idx].finished_at = None;
         self.goals[idx].reason = None;
         self.goals[idx].summary = None;
+        self.goals[idx].outcome = None;
         self.unconfirmed = Some(0);
         self.stalls = 0;
         self.silent_turns = 0;
@@ -976,6 +1067,7 @@ impl Engine {
             if let Some(d) = self.doing_index() {
                 let g = &mut self.goals[d];
                 g.status = GoalStatus::Done;
+                g.outcome = Some(Outcome::Sent);
                 g.summary = self.last_text.take();
                 g.finished_at = Some(now_secs());
             }
@@ -1084,11 +1176,61 @@ impl Engine {
     /// legs after it would build on that, and its card keeps why.
     pub fn stop_after(&mut self, id: i64, why: &str) {
         self.autorun = false;
+        self.mark_red(id, why);
+        if let Some(g) = self.goals.iter_mut().find(|g| g.id == id) {
+            g.outcome = Some(Outcome::Red);
+        }
+    }
+
+    /// Leg `id` was met but left something failing: its card says so, and the
+    /// queue goes on.
+    pub fn mark_red(&mut self, id: i64, why: &str) {
         if let Some(g) = self.goals.iter_mut().find(|g| g.id == id) {
             g.reason = Some(match &g.reason {
                 Some(r) => format!("{why}. {r}"),
                 None => why.to_string(),
             });
+            g.outcome = Some(Outcome::RedPassed);
+        }
+    }
+
+    /// The leg whose failing tests hold the queue, until auto-pass is turned on
+    /// or another leg starts.
+    pub fn held_by_red(&self) -> Option<&Goal> {
+        let held = |g: &&Goal| g.outcome == Some(Outcome::Red);
+        self.goals.iter().rev().find(held)
+    }
+
+    /// The user went on with the tests failing: that leg holds nothing now,
+    /// after a restart either.
+    fn let_red_go(&mut self) {
+        for g in &mut self.goals {
+            if g.outcome == Some(Outcome::Red) {
+                g.outcome = Some(Outcome::RedPassed);
+            }
+        }
+    }
+
+    /// Whether the last thing auto-pass met was a review stop, and it still
+    /// waits there.
+    pub fn held_for_review(&self) -> bool {
+        let last = self
+            .goals
+            .iter()
+            .rev()
+            .find(|g| g.status == GoalStatus::Done && g.outcome != Some(Outcome::Sent));
+        !self.autorun && self.doing().is_none() && last.is_some_and(|g| g.checkpoint)
+    }
+
+    /// Why the queue waits for the user with legs still in it, if it does.
+    pub fn stop(&self) -> Option<Stop> {
+        let left = self.goals.iter().any(|g| g.status == GoalStatus::Queued);
+        if !left {
+            None
+        } else if self.held_by_red().is_some() {
+            Some(Stop::Red)
+        } else {
+            self.held_for_review().then_some(Stop::Review)
         }
     }
 
@@ -1176,6 +1318,7 @@ impl Engine {
         g.started_at = Some(now_secs());
         g.finished_at = g.started_at;
         g.reason = Some(PASSED_ALONG.into());
+        g.outcome = Some(Outcome::Sent);
         let at = self.doing_index().map_or(0, |d| d + 1);
         self.goals.insert(at, g);
     }
@@ -1189,6 +1332,7 @@ impl Engine {
         }
         let g = &mut self.goals[d];
         g.status = GoalStatus::Done;
+        g.outcome = Some(Outcome::Met);
         g.summary = self.last_text.take();
         g.reason = reason;
         g.finished_at = Some(now_secs());
@@ -1296,7 +1440,10 @@ impl Engine {
                     met: true,
                     condition,
                     reason,
-                } if as_typed(&condition) == text => return self.finished(i, at, reason, said),
+                } if as_typed(&condition) == text => {
+                    self.finished(i, at, reason, said);
+                    return;
+                }
                 _ => {}
             }
         }
@@ -1307,7 +1454,8 @@ impl Engine {
         let cut_short = |g: &Goal| g.id == id && g.is_interrupted();
         if let Some(i) = self.goals.iter().position(cut_short) {
             self.owe_clear(id);
-            self.finished(i, now_secs(), Some("You marked it done".into()), None);
+            let at = self.finished(i, now_secs(), Some("You marked it done".into()), None);
+            self.goals[at].outcome = Some(Outcome::ByHand);
         }
         self.pump()
     }
@@ -1319,16 +1467,26 @@ impl Engine {
         self.clear_pending |= self.goals.iter().any(|g| g.id == id && g.is_interrupted());
     }
 
-    /// Leg `i`, out of the queue and after the ones done before it.
-    fn finished(&mut self, i: usize, at: i64, why: Option<String>, summary: Option<String>) {
+    /// Leg `i`, met, out of the queue and after the ones done before it.
+    /// Returns its new place.
+    fn finished(
+        &mut self,
+        i: usize,
+        at: i64,
+        why: Option<String>,
+        summary: Option<String>,
+    ) -> usize {
         let mut g = self.goals.remove(i);
         g.status = GoalStatus::Done;
         g.finished_at = Some(at);
         g.reason = why;
         g.summary = summary;
+        g.outcome = Some(Outcome::Met);
         let waits = |g: &Goal| g.status != GoalStatus::Done;
         let to = self.goals.iter().position(waits);
-        self.goals.insert(to.unwrap_or(self.goals.len()), g);
+        let to = to.unwrap_or(self.goals.len());
+        self.goals.insert(to, g);
+        to
     }
 
     /// The terminal closed or died: nothing is running any more, and the queue
@@ -1858,6 +2016,7 @@ mod tests {
             (b_goal.status, b_goal.summary.as_deref()),
             (GoalStatus::Done, Some("did b"))
         );
+        assert_eq!(b_goal.outcome, Some(Outcome::Sent), "nothing checked it");
         assert_eq!(next, vec![Action::Send(sent("a"))]);
     }
 
@@ -1912,12 +2071,131 @@ mod tests {
         assert_eq!(e.met_in_turn(&E::TurnEnd), Some(1));
         assert_eq!(e.met_in_turn(&E::TurnClosed), Some(1));
         e.stop_after(1, "Met, but `x` fails");
+        assert_eq!(e.goals()[0].outcome, Some(Outcome::Red));
         assert!(e.on_event(E::TurnEnd).is_empty(), "the next leg waits");
+        assert_eq!(e.held_by_red().map(|g| g.id), Some(1));
         assert_eq!(e.met_in_turn(&E::TurnEnd), None, "said once");
         assert_eq!(e.set_autorun(true), vec![Action::Send(sent("b"))]);
         // The closing line of a turn already over ends nothing.
         e.on_event(met("b"));
         assert_eq!(e.met_in_turn(&E::TurnClosed), None);
+    }
+
+    #[test]
+    fn a_red_leg_goes_again_before_the_rest() {
+        let mut e = running(&["a", "b"]);
+        e.on_event(met("a"));
+        e.stop_after(1, "Met, but `x` fails");
+        e.on_event(E::TurnEnd);
+        assert_eq!(e.again(1), vec![Action::Send(sent("a"))]);
+        let left: Vec<_> = e
+            .goals()
+            .iter()
+            .map(|g| (g.text.as_str(), g.status))
+            .collect();
+        assert_eq!(
+            left,
+            [
+                ("a", GoalStatus::Done),
+                ("a", GoalStatus::Doing),
+                ("b", GoalStatus::Queued)
+            ]
+        );
+        assert!(e.held_by_red().is_none());
+        assert_eq!(e.doing().and_then(|g| g.outcome), None);
+    }
+
+    #[test]
+    fn one_leg_starts_with_its_goal_and_auto_pass_stays_off() {
+        let mut e = Engine::default();
+        e.add_goal("a");
+        e.add_goal("b");
+        let b = e.goals()[1].id;
+        assert_eq!(e.start_leg(b), vec![Action::Send(sent("b"))]);
+        assert!(e.start_leg(1).is_empty(), "one at a time");
+        e.on_event(met("b"));
+        e.on_event(E::TurnEnd);
+        assert!(!e.autorun);
+        let of = |t: &str| e.goals().iter().find(|g| g.text == t).unwrap();
+        assert_eq!(of("b").outcome, Some(Outcome::Met));
+        assert_eq!(of("a").status, GoalStatus::Queued);
+    }
+
+    #[test]
+    fn a_red_leg_holds_nothing_once_the_user_went_on() {
+        let mut e = running(&["a", "b"]);
+        e.on_event(met("a"));
+        e.stop_after(1, "Met, but `x` fails");
+        e.on_event(E::TurnEnd);
+        e.set_autorun(true);
+        e.halt();
+        assert!(!e.autorun && e.held_by_red().is_none());
+        let a = e.goals().iter().find(|g| g.id == 1).unwrap();
+        assert_eq!(a.outcome, Some(Outcome::RedPassed));
+        let again = Engine::new(e.goals().to_vec());
+        assert!(again.held_by_red().is_none(), "after a restart either");
+    }
+
+    #[test]
+    fn a_red_leg_goes_again_the_way_it_went() {
+        let mut e = Engine::default();
+        e.add_goal("does it build?");
+        e.set_as_prompt(1, false);
+        e.set_autorun(true);
+        e.on_event(met("does it build?"));
+        e.stop_after(1, "Met, but `x` fails");
+        e.on_event(E::TurnEnd);
+        assert_eq!(e.again(1), vec![Action::Send(sent("does it build?"))]);
+    }
+
+    #[test]
+    fn a_leg_never_starts_into_a_pending_clear_or_compaction() {
+        let mut e = running(&["a", "b"]);
+        let b = e.goals()[1].id;
+        e.blocked("needs a key", true);
+        e.on_event(E::TurnEnd);
+        assert!(!e.can_start());
+        assert!(e.start_leg(b).is_empty(), "the clear would wipe it");
+
+        let mut e = Engine::default();
+        e.add_goal("a");
+        e.compacting = true;
+        assert!(e.start_leg(1).is_empty(), "the keys would be lost");
+        e.compacting = false;
+        assert_eq!(e.start_leg(1), vec![Action::Send(sent("a"))]);
+    }
+
+    #[test]
+    fn a_leg_passed_at_a_review_stop_does_not_hide_the_stop() {
+        let mut e = running(&["a"]);
+        e.add_checkpoint();
+        e.add_goal("b");
+        e.add_goal("c");
+        e.on_event(met("a"));
+        e.on_event(E::TurnEnd);
+        e.on_event(E::CommandDone);
+        let b = e.goals()[2].id;
+        e.send_goal_now(b);
+        e.on_event(E::UserPrompt("b".into()));
+        e.on_event(E::TurnEnd);
+        assert_eq!(e.goals()[2].outcome, Some(Outcome::Sent));
+        assert!(e.held_for_review());
+        assert_eq!(e.stop(), Some(Stop::Review));
+        e.set_autorun(true);
+        assert_eq!(e.stop(), None);
+    }
+
+    #[test]
+    fn a_review_stop_says_it_holds_the_queue() {
+        let mut e = running(&["a"]);
+        e.add_checkpoint();
+        e.add_goal("b");
+        e.on_event(met("a"));
+        e.on_event(E::TurnEnd);
+        assert!(e.held_for_review());
+        e.on_event(E::CommandDone);
+        e.set_autorun(true);
+        assert!(!e.held_for_review());
     }
 
     #[test]

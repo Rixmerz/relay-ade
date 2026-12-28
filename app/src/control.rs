@@ -328,6 +328,7 @@ fn card(app: &mut App, c: &Value) -> Answer {
         "goal" => CardAction::AsPrompt(need()?, false),
         "rewind" => CardAction::Rewind(need()?),
         "again" => CardAction::Again(need()?),
+        "start" => CardAction::Start(need()?),
         "done" => CardAction::MarkDone(need()?),
         "handoff" => {
             let to = c["to"]
@@ -337,7 +338,10 @@ fn card(app: &mut App, c: &Value) -> Answer {
         }
         other => return Err(format!("unknown card action {other:?}")),
     };
-    let passing = matches!(action, CardAction::SendNow(_) | CardAction::Again(_));
+    let passing = matches!(
+        action,
+        CardAction::SendNow(_) | CardAction::Again(_) | CardAction::Start(_)
+    );
     if passing && !app.is_live(sid) {
         return Err(NOT_OPEN.into());
     }
@@ -464,7 +468,7 @@ fn session_state(app: &mut App, project: &str, path: &str, s: &relay_store::Sess
         .map(|g| {
             json!({
                 "id": g.id, "text": g.text, "status": format!("{:?}", g.status),
-                "stacked": g.stacked, "checkpoint": g.checkpoint,
+                "stacked": g.stacked, "checkpoint": g.checkpoint, "outcome": g.outcome,
                 "reason": g.reason, "summary": g.summary,
             })
         })
@@ -476,6 +480,7 @@ fn session_state(app: &mut App, project: &str, path: &str, s: &relay_store::Sess
         "plain": b.plain_leg().map(|(t, seen)| json!({"text": t, "seen": seen})),
         "activity": b.activity().map(|(n, d)| json!({"tool": n, "detail": d})),
         "rate_limited": b.rate_limited(),
+        "held_by_red": b.held_by_red().map(|g| &g.text),
         "hook_files": flags, "goals": goals,
     })
 }
@@ -503,7 +508,7 @@ Commands (session defaults to the selected one):
   open session=N | select session=N
   add session=N text=T                  a leg added in Relay
   stack session=N text=T                a leg as the hook writes it
-  card session=N action=pass|delete|retry|halt|move|edit|prompt|goal|rewind|handoff|again|done id=N [to=N] [text=T]
+  card session=N action=pass|start|delete|retry|halt|move|edit|prompt|goal|rewind|handoff|again|done id=N [to=N] [text=T]
   autorun session=N on=true|false
   blocked session=N reason=T [holds_queue=true]
                                         only the user can unblock the running leg:

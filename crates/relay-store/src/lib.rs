@@ -1,6 +1,6 @@
 //! SQLite persistence: projects > routes (paths) > sessions > goals.
 
-use relay_core::engine::{Goal, GoalStatus};
+use relay_core::engine::{Goal, GoalStatus, Outcome};
 pub use relay_core::milestones::State as MsState;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::borrow::Borrow;
@@ -70,7 +70,7 @@ fn files_from_text(t: Option<String>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-const GOAL_COLS: &str = "g.id, g.text, g.status, g.summary, g.reason, g.started_at, g.finished_at, g.tokens, g.files, g.checkpoint, g.stacked, g.as_prompt";
+const GOAL_COLS: &str = "g.id, g.text, g.status, g.summary, g.reason, g.started_at, g.finished_at, g.tokens, g.files, g.checkpoint, g.stacked, g.as_prompt, g.outcome";
 
 /// Reads a goal from a row whose first columns are `GOAL_COLS`.
 fn goal_from_row(r: &rusqlite::Row) -> Result<Goal> {
@@ -88,6 +88,9 @@ fn goal_from_row(r: &rusqlite::Row) -> Result<Goal> {
         checkpoint: r.get(9)?,
         stacked: r.get(10)?,
         as_prompt: r.get(11)?,
+        outcome: r
+            .get::<_, Option<String>>(12)?
+            .and_then(|o| outcome_from(&o)),
     })
 }
 
@@ -163,7 +166,7 @@ CREATE INDEX IF NOT EXISTS milestone_legs_by_milestone ON milestone_legs(milesto
 /// does not know the change would misread or lose something: a new status, or a
 /// new column of `goals`, whose rows are written anew on every save. It then
 /// leaves the file alone instead.
-const FORMAT: i64 = 1;
+const FORMAT: i64 = 2;
 
 /// The setting holding the highest session id ever given. SQLite reuses the
 /// id of a deleted last row, and the new session would inherit what is kept
@@ -200,6 +203,27 @@ fn status_str(s: GoalStatus) -> &'static str {
     }
 }
 
+fn outcome_str(o: Outcome) -> &'static str {
+    match o {
+        Outcome::Met => "met",
+        Outcome::Red => "red",
+        Outcome::RedPassed => "red_passed",
+        Outcome::Sent => "sent",
+        Outcome::ByHand => "by_hand",
+    }
+}
+
+fn outcome_from(s: &str) -> Option<Outcome> {
+    match s {
+        "met" => Some(Outcome::Met),
+        "red" => Some(Outcome::Red),
+        "red_passed" => Some(Outcome::RedPassed),
+        "sent" => Some(Outcome::Sent),
+        "by_hand" => Some(Outcome::ByHand),
+        _ => None,
+    }
+}
+
 fn status_from(s: &str) -> GoalStatus {
     match s {
         "doing" => GoalStatus::Doing,
@@ -222,6 +246,7 @@ fn migrate(conn: &Connection) -> Result<()> {
             ("checkpoint", "INTEGER NOT NULL DEFAULT 0"),
             ("stacked", "INTEGER NOT NULL DEFAULT 0"),
             ("as_prompt", "INTEGER"),
+            ("outcome", "TEXT"),
         ],
     )?;
     add_columns(
@@ -230,6 +255,18 @@ fn migrate(conn: &Connection) -> Result<()> {
         &[("last_goal_id", "INTEGER NOT NULL DEFAULT 0")],
     )
 }
+
+/// How the legs finished before format 2 ended, read from the reason their
+/// card kept. One without a reason stays unknown: it may have been checked.
+/// A red one holds nothing: nobody knows whether the user went on.
+const PAST_OUTCOMES: &str = "
+UPDATE goals SET outcome = CASE
+    WHEN reason GLOB 'Met, but `*` fails*' THEN 'red_passed'
+    WHEN reason LIKE 'Sent alongside%' THEN 'sent'
+    WHEN reason LIKE 'You marked it done%' THEN 'by_hand'
+    ELSE 'met' END
+  WHERE outcome IS NULL AND status = 'done' AND checkpoint = 0 AND reason IS NOT NULL;
+";
 
 fn add_columns(conn: &Connection, table: &str, columns: &[(&str, &str)]) -> Result<()> {
     let mut st = conn.prepare("SELECT name FROM pragma_table_info(?1)")?;
@@ -287,6 +324,7 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
         if format < FORMAT {
+            conn.execute_batch(PAST_OUTCOMES)?;
             conn.pragma_update(None, "user_version", FORMAT)?;
         }
         Ok(Self {
@@ -768,7 +806,7 @@ impl Store {
         st.query_map([milestone_id], |r| {
             Ok(MilestoneLeg {
                 goal: goal_from_row(r)?,
-                session_id: r.get(12)?,
+                session_id: r.get(13)?,
             })
         })?
         .collect()
@@ -780,8 +818,8 @@ impl Store {
         tx.execute("DELETE FROM goals WHERE session_id=?1", [session_id])?;
         let mut insert = tx.prepare_cached(
                 "INSERT INTO goals(session_id, id, position, text, status, summary, reason,
-                                   started_at, finished_at, tokens, files, checkpoint, stacked, as_prompt)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                                   started_at, finished_at, tokens, files, checkpoint, stacked, as_prompt, outcome)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         )?;
         for (pos, g) in goals.iter().enumerate() {
             insert.execute(params![
@@ -798,7 +836,8 @@ impl Store {
                 files_to_text(&g.files),
                 g.checkpoint,
                 g.stacked,
-                g.as_prompt
+                g.as_prompt,
+                g.outcome.map(outcome_str)
             ])?;
         }
         drop(insert);
@@ -851,9 +890,9 @@ impl Store {
         let all = st.query_map([], |r| {
             Ok(Found {
                 goal: goal_from_row(r)?,
-                session_id: r.get(12)?,
-                session: r.get(13)?,
-                project: r.get(14)?,
+                session_id: r.get(13)?,
+                session: r.get(14)?,
+                project: r.get(15)?,
             })
         })?;
         let has = |t: &str| t.to_lowercase().contains(&q);
@@ -990,6 +1029,55 @@ mod tests {
     }
 
     #[test]
+    fn legs_finished_before_format_2_say_how_they_ended() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("relay-outcomes-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut s = Store::open(&path)?;
+        let (_, sid) = session(&s)?;
+        let done = |id, reason: Option<&str>| Goal {
+            id,
+            text: format!("leg {id}"),
+            status: GoalStatus::Done,
+            reason: reason.map(str::to_string),
+            ..Goal::default()
+        };
+        let waiting = Goal {
+            id: 6,
+            reason: Some("Set aside".into()),
+            ..Goal::default()
+        };
+        let old = [
+            done(1, Some("the tests pass")),
+            done(2, Some("Met, but `x` fails. the tests pass")),
+            done(3, Some("Sent alongside the running leg")),
+            done(4, Some("You marked it done")),
+            done(5, None),
+            done(7, Some("Met, but the docs stay as they were")),
+            waiting,
+        ];
+        s.save_goals(sid, &old)?;
+        // As the last Relay with format 1 left it.
+        s.conn
+            .execute_batch("ALTER TABLE goals DROP COLUMN outcome; PRAGMA user_version = 1;")?;
+        drop(s);
+        let ends = |s: &Store| -> Result<Vec<_>> {
+            Ok(s.goals(sid)?.into_iter().map(|g| g.outcome).collect())
+        };
+        let known = [
+            Outcome::Met,
+            Outcome::RedPassed,
+            Outcome::Sent,
+            Outcome::ByHand,
+        ]
+        .map(Some);
+        let expected = [&known[..], &[None, Some(Outcome::Met), None]].concat();
+        assert_eq!(ends(&Store::open(&path)?)?, expected);
+        assert_eq!(ends(&Store::open(&path)?)?, expected, "and only once");
+        let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
+    #[test]
     fn tree_roundtrip_and_cascade() -> Result<()> {
         let mut s = Store::in_memory()?;
         let a = s.add_project("a")?;
@@ -1020,6 +1108,7 @@ mod tests {
         h.files = vec!["/a.rs".into(), "/b.rs".into()];
         h.stacked = true;
         h.as_prompt = Some(true);
+        h.outcome = Some(Outcome::Red);
         s.save_goals(sid, &[g.clone(), h.clone()])?;
         assert_eq!(s.goals(sid)?[1], h);
         let found = s.search_goals("LOGIN", 10)?;

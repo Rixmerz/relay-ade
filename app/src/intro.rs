@@ -1,6 +1,5 @@
-//! "Welcome to Relay": a short introduction in steps (what it does, why it
-//! works, how to stack) that ends saying stacking is already on and where to
-//! turn it off.
+//! "Welcome to Relay": what a leg is and how the queue works, then how to
+//! start, with the way out of an older copy of the stacking hook.
 
 use std::path::PathBuf;
 
@@ -154,29 +153,20 @@ struct Step {
     lines: &'static [&'static str],
 }
 
-const STEPS: [Step; 3] = [
+const STEPS: [Step; 2] = [
     Step {
-        title: "Queue goals, Claude runs them one leg at a time",
+        title: "Queue the work, and Claude does it one leg at a time",
         lines: &[
-            "Each session keeps a queue of legs. Relay sends the next one to Claude as /goal and waits until it is met.",
-            "After the last leg it sends /goal clear, so the session never waits forever.",
-            "Milestones group legs into steps; a step's gate runs the project's check in the background once its legs are done.",
+            "A leg is one task for Claude. Each session keeps its legs in a queue.",
+            "Relay sends a leg as /goal, and Claude's own evaluator decides when it is met. With Auto-pass on, the next one goes then.",
         ],
     },
     Step {
-        title: "Why it works",
+        title: "How to start",
         lines: &[
-            "Claude's own /goal evaluator decides when a leg is done, not Relay and not a second agent.",
-            "Relay reads Claude's transcript, so it knows the moment a leg is met and hands over the next.",
-            "Gates never hold the queue: a failure only adds one fix leg at the end.",
-        ],
-    },
-    Step {
-        title: "How to stack",
-        lines: &[
-            "Type in Claude's prompt while it works: the text joins the queue instead of interrupting.",
-            "Or start a line with >> at any time. A pasted list becomes one leg per item.",
-            "Turn on Auto-pass and Relay hands over each leg on its own.",
+            "Create a project: a folder, with a Claude session that works in it.",
+            "Type in Claude's prompt while it works, or start a line with >>. The text joins the queue; a pasted list becomes one leg per item.",
+            "Turn on Auto-pass, and each leg goes on its own.",
         ],
     },
 ];
@@ -185,7 +175,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     if !app.intro.open {
         return;
     }
-    let last = STEPS.len();
+    let last = STEPS.len() - 1;
+    let first_run = app.store.projects().is_ok_and(|p| p.is_empty());
+    let mut create = false;
     let step = app.intro.step.min(last);
     let mut close = false;
     let mut next = None;
@@ -212,7 +204,16 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     ui.label(RichText::new(format!("•  {l}")).color(TEXT()));
                     ui.add_space(2.0);
                 }
-            } else {
+            }
+            if step == 0 {
+                let line = if crate::milestones::find_hk().is_some() {
+                    "If the project's tests fail when a leg ends, the queue stops and tells you."
+                } else {
+                    "Failing tests stop the queue only with the hook-n-hooks plugin, which is not installed."
+                };
+                ui.label(RichText::new(format!("•  {line}")).color(TEXT()));
+            }
+            if step == last {
                 setup(ui, installed, &app.intro.note, &mut change);
             }
             ui.add_space(16.0);
@@ -221,6 +222,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     if ui.add(theme::primary_button("Next")).clicked() {
                         next = Some(step + 1);
                     }
+                } else if first_run {
+                    create = ui.add(theme::primary_button("Create a project")).clicked();
+                    close = create || ui.button("Close").clicked();
                 } else if ui.add(theme::primary_button("Done")).clicked() {
                     close = true;
                 }
@@ -249,6 +253,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         let r = app.store.set_setting(SEEN, "1");
         app.report(r);
     }
+    if create {
+        app.hide_sidebar = false;
+        crate::sidebar::open_new_project(app);
+    }
 }
 
 fn setup(
@@ -257,19 +265,12 @@ fn setup(
     note: &Option<String>,
     change: &mut Option<fn(&mut Value)>,
 ) {
+    ui.add_space(6.0);
     ui.label(
-        RichText::new("Stacking is already on")
-            .font(theme::title(17.0))
-            .color(TEXT()),
+        RichText::new("Nothing to set up. To send what you type straight to Claude instead, untick \"Stack prompts typed while Claude works\" in Settings, above the projects.")
+            .small()
+            .color(TEXT_2()),
     );
-    ui.add_space(8.0);
-    for l in [
-        "Every session you open in Relay comes with the stacking hook. There is nothing to set up.",
-        "To turn it off, untick \"Stack prompts typed while Claude works\" in the ⋯ menu beside Projects.",
-    ] {
-        ui.label(RichText::new(format!("•  {l}")).color(TEXT()));
-        ui.add_space(2.0);
-    }
     // Earlier versions offered to copy the hook into Claude's global
     // settings; whoever did keeps a way to take it out.
     if installed {

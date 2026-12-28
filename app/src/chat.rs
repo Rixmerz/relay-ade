@@ -586,21 +586,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn header(app: &mut App, ui: &mut egui::Ui) {
-    // The view buttons in the top bar lead back too, so this one gives way.
+    // A narrow chat drops the pickers' names; their hover text says them.
     let wide = ui.available_width() > 460.0;
     ui.horizontal(|ui| {
         ui.label(RichText::new("Chat").font(theme::title(15.0)).color(TEXT()));
-        picker(app, ui, MODEL, &MODELS, "Model");
-        picker(app, ui, EFFORT, &EFFORTS, "Effort");
+        picker(app, ui, (MODEL, "Model"), &MODELS, wide);
+        picker(app, ui, (EFFORT, "Effort"), &EFFORTS, wide);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if wide
-                && ui
-                    .button("Back to terminal")
-                    .on_hover_text("Ctrl+Shift+J")
-                    .clicked()
-            {
-                app.chat.open = false;
-            }
             let any = app.chat.messages.as_ref().is_some_and(|m| !m.is_empty());
             if ui
                 .add_enabled(any, egui::Button::new("New chat"))
@@ -613,10 +605,17 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
     });
 }
 
-fn picker(app: &mut App, ui: &mut egui::Ui, key: &str, known: &[&'static str], what: &str) {
+fn picker(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    (key, what): (&str, &str),
+    known: &[&'static str],
+    named: bool,
+) {
+    let name = named.then(|| ui.label(RichText::new(what).small().color(TEXT_2())));
     let current = setting(app, key, known);
     let mut chosen = current;
-    egui::ComboBox::from_id_salt(key)
+    let picker = egui::ComboBox::from_id_salt(key)
         .width(84.0)
         .selected_text(RichText::new(current).small().color(TEXT_2()))
         .show_ui(ui, |ui| {
@@ -626,6 +625,9 @@ fn picker(app: &mut App, ui: &mut egui::Ui, key: &str, known: &[&'static str], w
         })
         .response
         .on_hover_text(format!("{what} of the chat, from the next message on"));
+    if let Some(name) = name {
+        picker.labelled_by(name.id);
+    }
     if chosen != current {
         let r = app.store.set_setting(key, chosen);
         app.report(r);

@@ -28,7 +28,7 @@ const SETTLE_EVERY: Duration = Duration::from_secs(2);
 const HK_LAST_WORDS: Duration = Duration::from_secs(15);
 const HK_VERIFY: &str = "hk verify";
 /// Said where the user sees it: a gate without hk trusts exit codes alone.
-const NO_HK: &str = "hook-n-hooks (hk) is not installed: gates trust exit codes, and nobody notices a run without tests.";
+const NO_HK: &str = "hook-n-hooks (hk) is not installed: a check only looks at the exit code, so a run without tests passes unnoticed.";
 
 #[derive(Default)]
 pub struct ViewState {
@@ -562,13 +562,20 @@ impl App {
         else {
             return;
         };
+        let why = format!("Met, but `{}` fails", red.check);
         if self.told_red.insert(session_id, red.tree.clone()) == Some(red.tree) {
+            // The user chose to go on: the queue does, but the card says it.
+            self.board(session_id).mark_red(leg, &why);
             return;
         }
-        let why = format!("Met, but `{}` fails", red.check);
         self.board(session_id).stop_after(leg, &why);
-        let msg = format!("{why}. The legs after it wait: turn auto-pass on to go on anyway.");
-        self.notify_unless_seen(session_id, "Relay: a leg ended on red", &msg);
+        let msg = format!("{why}. The legs after it wait: send it again, or go on anyway.");
+        // With the queue hidden, a focused window shows nothing of this.
+        if self.hide_board {
+            crate::notify::send("Relay: the tests fail", &msg);
+        } else {
+            self.notify_unless_seen(session_id, "Relay: the tests fail", &msg);
+        }
     }
 
     /// A leg is done: closes the hk requests its prompt opened, on a worker
@@ -719,7 +726,7 @@ enum Act {
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let Some((pid, pname, dir)) = current_project(app) else {
-        header(app, ui, "Milestones", None);
+        header(ui, "Milestones", None);
         theme::empty_state(
             ui,
             "No projects yet. Create a project to plan its milestones.",
@@ -727,7 +734,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         return;
     };
     let kind = ms::detect(&dir);
-    header(app, ui, &format!("Milestones · {pname}"), Some(kind));
+    header(ui, &format!("Milestones · {pname}"), Some(kind));
     let list = app.store.milestones(pid).unwrap_or_default();
     let mut act = None;
     egui::ScrollArea::vertical()
@@ -735,7 +742,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             ui.label(
             RichText::new(
-                "Legs grouped into steps. When every leg of a step is done, its gate runs the project's check in the background; the queue keeps going, and a failure adds one fix leg.",
+                "Legs grouped into steps. When every leg of a step is done, Relay runs the project's check in the background. The queue keeps going, and a failed check adds one leg to fix it.",
             )
             .color(TEXT_2()),
         );
@@ -823,37 +830,38 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-fn header(app: &mut App, ui: &mut egui::Ui, title: &str, kind: Option<Kind>) {
+fn header(ui: &mut egui::Ui, title: &str, kind: Option<Kind>) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(title).font(theme::title(15.0)).color(TEXT()));
         if let Some(k) = kind {
             ui.label(RichText::new(k.label()).small().color(TEXT_2()));
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .button("Back to terminal")
-                .on_hover_text("Ctrl+Shift+M")
-                .clicked()
-            {
-                app.milestones_view.open = false;
-            }
-        });
     });
     ui.add_space(6.0);
 }
 
 fn rules_line(ui: &mut egui::Ui, dir: &Path) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Good practices:").small().color(TEXT_2()));
-        let rules = installed_rules(session::claude_dir(), dir);
-        if rules.is_empty() {
-            let none = "not installed, neither for you nor in this project";
-            ui.label(RichText::new(none).small().color(MUTED()));
-        }
-        for f in rules {
-            ui.label(RichText::new(f).small().monospace().color(TEXT()));
-        }
-    });
+    let rules = installed_rules(session::claude_dir(), dir);
+    let title = match rules.len() {
+        0 => "Good practices: not installed, neither for you nor in this project".to_string(),
+        1 => "Good practices: 1 rule file".to_string(),
+        n => format!("Good practices: {n} rule files"),
+    };
+    let title = RichText::new(title).small().color(TEXT_2());
+    if rules.is_empty() {
+        ui.label(title);
+        return;
+    }
+    // Folded: dozens of names would push the milestones off the screen.
+    egui::CollapsingHeader::new(title)
+        .id_salt("rules")
+        .show_unindented(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for f in rules {
+                    ui.label(RichText::new(f).small().monospace().color(TEXT()));
+                }
+            });
+        });
 }
 
 /// The organization standards layer, from a `CLAUDE.md` above the project.
@@ -880,7 +888,8 @@ fn org_line(ui: &mut egui::Ui, org: &ms::OrgStandards) {
 /// its answer comes back as a draft to approve (see `plan`).
 fn ask_plan_row(ui: &mut egui::Ui, st: &mut ViewState, act: &mut Option<Act>) {
     ui.horizontal(|ui| {
-        let field = ui.add(
+        let field = theme::field(
+            ui,
             egui::TextEdit::singleline(&mut st.big_goal)
                 .hint_text("A large goal, e.g. migrate the API from Express to Axum")
                 .desired_width(ui.available_width() - 170.0),
@@ -955,7 +964,7 @@ fn station(ui: &mut egui::Ui, st: &mut ViewState, s: &Station, act: &mut Option<
                         .sense(egui::Sense::click()),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Show or hide its gate and new-leg field");
+                    .on_hover_text("Show or hide its check and the field for a new leg");
                 if name.clicked() {
                     st.expanded = if s.expanded { Some(-1) } else { Some(m.id) };
                 }
@@ -992,7 +1001,7 @@ fn station(ui: &mut egui::Ui, st: &mut ViewState, s: &Station, act: &mut Option<
             }
             for l in s.legs {
                 let (mark, color) = match l.goal.status {
-                    GoalStatus::Done => ("✔", TEXT_2()),
+                    GoalStatus::Done => (crate::board::ending(&l.goal).mark, TEXT_2()),
                     GoalStatus::Doing => ("▶", TEXT()),
                     GoalStatus::Queued => ("·", TEXT()),
                 };
@@ -1042,12 +1051,13 @@ fn gate_row(
     act: &mut Option<Act>,
 ) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Gate").small().color(TEXT_2()));
+        ui.label(RichText::new("Check").small().color(TEXT_2()));
         let saved = m.gate.as_deref().unwrap_or("");
         // The draft lives only while it is typed: kept longer, it would hide
         // and then overwrite a gate set elsewhere.
         let draft = st.gates.entry(m.id).or_insert_with(|| saved.to_string());
-        let field = ui.add(
+        let field = theme::field(
+            ui,
             egui::TextEdit::singleline(draft)
                 .hint_text(check)
                 .font(egui::TextStyle::Monospace)
@@ -1069,7 +1079,8 @@ fn gate_row(
 fn leg_row(ui: &mut egui::Ui, st: &mut ViewState, id: i64, act: &mut Option<Act>) {
     ui.horizontal(|ui| {
         let draft = st.drafts.entry(id).or_default();
-        let field = ui.add(
+        let field = theme::field(
+            ui,
             egui::TextEdit::singleline(draft)
                 .hint_text("Add a leg to this milestone")
                 .desired_width(ui.available_width() - 60.0),
@@ -1087,7 +1098,8 @@ fn leg_row(ui: &mut egui::Ui, st: &mut ViewState, id: i64, act: &mut Option<Act>
 fn add_row(ui: &mut egui::Ui, st: &mut ViewState, act: &mut Option<Act>) {
     ui.horizontal(|ui| {
         ui.add_space(28.0);
-        let field = ui.add(
+        let field = theme::field(
+            ui,
             egui::TextEdit::singleline(&mut st.new_name)
                 .hint_text("New milestone")
                 .desired_width((ui.available_width() - 130.0).clamp(120.0, 240.0)),

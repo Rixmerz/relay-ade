@@ -4,7 +4,7 @@
 
 use crate::App;
 use crate::rich;
-use crate::theme::{self, BATON_TEXT, MUTED, TEXT};
+use crate::theme::{self, MUTED, TEXT};
 use eframe::egui::{self, RichText};
 use jiff::civil::Date;
 use relay_core::engine::now_secs;
@@ -212,7 +212,8 @@ fn header(app: &mut App, ui: &mut egui::Ui, open: usize) {
 
 fn add_field(app: &mut App, ui: &mut egui::Ui) {
     let field = theme::with_marks(ui, |ui| {
-        ui.add(
+        theme::field(
+            ui,
             egui::TextEdit::singleline(&mut app.todos.adding)
                 .hint_text("Add something to do")
                 .desired_width(f32::INFINITY),
@@ -311,7 +312,7 @@ fn about(app: &App, ui: &mut egui::Ui, t: &Todo, act: &mut Option<Act>) {
                 name
             };
             let near = due <= today && t.done_at.is_none();
-            let color = if near { BATON_TEXT() } else { MUTED() };
+            let color = if near { TEXT() } else { MUTED() };
             ui.label(RichText::new(text).small().color(color));
         }
         if let Some((id, (project, _, session))) = place {
@@ -354,7 +355,8 @@ fn edit_field(ui: &mut egui::Ui, st: &mut TodoState, t: &Todo, act: &mut Option<
     let Some(edit) = &mut st.editing else { return };
     let hint = RichText::new("Editing · Enter saves, Esc cancels");
     let hint = ui.label(hint.small().color(MUTED()));
-    let field = ui.add(
+    let field = theme::field(
+        ui,
         egui::TextEdit::multiline(&mut edit.text)
             .desired_rows(1)
             .desired_width(f32::INFINITY)

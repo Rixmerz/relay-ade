@@ -4,6 +4,11 @@ mod board;
 mod chat;
 mod chat_tools;
 mod control;
+#[expect(
+    dead_code,
+    reason = "generated whole by EDS; Relay does not use every token"
+)]
+mod eds;
 mod fonts;
 mod hook;
 mod intro;
@@ -23,6 +28,7 @@ mod shift;
 mod sidebar;
 mod term;
 mod theme;
+mod themes;
 mod todos;
 #[cfg(test)]
 mod ui_tests;
@@ -31,7 +37,7 @@ mod update;
 mod wl_drop;
 
 use eframe::egui;
-use relay_core::engine::{Action, Engine};
+use relay_core::engine::{Action, Engine, Outcome};
 use relay_store::Store;
 use session::{Incoming, SessionEvent};
 use std::collections::{HashMap, HashSet};
@@ -48,7 +54,7 @@ const OPEN_SESSIONS: &str = "open_sessions";
 pub(crate) const REOPEN: &str = "reopen_sessions";
 /// "1": desktop notices only when Claude waits on the user.
 pub(crate) const NOTIFY_NEEDS_ONLY: &str = "notify_needs_only";
-/// "light" or "dark".
+/// A key from `themes::list`.
 pub(crate) const THEME: &str = "theme";
 /// Context tokens above which Relay sends `/compact` before the next leg;
 /// "0" turns it off. Unset means `engine::COMPACT_ABOVE`.
@@ -98,8 +104,9 @@ impl SessionState {
     pub(crate) fn color(self) -> egui::Color32 {
         match self {
             Self::Stopped | Self::Limited => theme::LINE_FIELD(),
-            Self::Idle => theme::DONE(),
-            Self::Working | Self::NeedsYou => theme::BATON(),
+            Self::Idle => theme::MUTED(),
+            Self::Working => theme::BATON(),
+            Self::NeedsYou => theme::WAITING(),
         }
     }
 }
@@ -661,6 +668,15 @@ impl App {
             == Some("1")
     }
 
+    /// Changes to theme `key` and remembers it.
+    pub(crate) fn use_theme(&mut self, ctx: &egui::Context, key: &str) {
+        if let Some((palette, light)) = themes::find(&self.store, key) {
+            theme::set(ctx, palette, light);
+            let r = self.store.set_setting(THEME, key);
+            self.report(r);
+        }
+    }
+
     /// Notifies on the desktop unless the user is already looking at it.
     fn notify_unless_seen(&self, session_id: i64, title: &str, body: &str) {
         if !self.window_focused || self.selected != Some(session_id) {
@@ -962,7 +978,9 @@ impl App {
                         board.mark_stacked(id);
                     }
                     let board = self.board(session_id);
-                    if !board.autorun {
+                    // A queue that stopped for the user waits for their word.
+                    let held = board.held_by_red().is_some() || board.held_for_review();
+                    if !board.autorun && !held {
                         actions.extend(board.set_autorun(true));
                     }
                     let last = board.goals().last().cloned();
@@ -1047,6 +1065,7 @@ impl App {
         let asked = self.chat.asks.is_waiting(session_id).then(|| ev.clone());
         let board = self.board(session_id);
         let before = board.goals().to_vec();
+        let was_held = board.held_for_review();
         let doing = board.doing().map(|g| g.id);
         let actions = board.on_event(ev);
         if let Some(ev) = asked {
@@ -1075,7 +1094,8 @@ impl App {
             self.notify_unless_seen(session_id, "Relay: Claude needs you", &msg);
         }
         let board = self.board(session_id);
-        let note = notify::finished(&before, board.goals());
+        let review = !was_held && board.held_for_review();
+        let note = notify::finished(&before, board.goals()).filter(|_| !review);
         let done = relay_core::engine::GoalStatus::Done;
         let any_done = board
             .goals()
@@ -1087,6 +1107,15 @@ impl App {
             self.limit_until.remove(&session_id);
         }
         let quiet = self.notify_needs_only();
+        if review {
+            let last = before.iter().find(|g| Some(g.id) == doing);
+            let last = last.map(|g| format!("After: {}", g.text));
+            self.notify_unless_seen(
+                session_id,
+                "Relay: stopped for your review",
+                &last.unwrap_or_default(),
+            );
+        }
         if let Some((title, body)) = note.filter(|_| !self.window_focused && !quiet) {
             notify::send(&title, &body);
         }
@@ -1233,7 +1262,12 @@ impl App {
                 );
             }
             ui.add_space(12.0);
-            let Some(sid) = self.selected else { return };
+            let Some(sid) = self.selected else {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.view_switch(ui, compact);
+                });
+                return;
+            };
             let crumb = self.breadcrumb(sid);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let state = self.state(sid);
@@ -1242,7 +1276,7 @@ impl App {
                     .goals()
                     .iter()
                     .filter(|g| !g.checkpoint)
-                    .map(|g| g.status)
+                    .map(|g| (g.status, g.outcome))
                     .collect::<Vec<_>>();
                 let text = match (state, self.resume_time(sid)) {
                     (SessionState::Limited, Some(t)) => format!("Usage limit · resumes {t}"),
@@ -1266,12 +1300,14 @@ impl App {
                 ui.add_space(12.0);
                 if let Some((p, f, s)) = crumb {
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!("{p} / {f} / {s}")).color(TEXT_2()),
-                            )
-                            .truncate(),
-                        );
+                        // Short of room, the session's name is what to keep.
+                        let whole = format!("{p} / {f} / {s}");
+                        let font = egui::TextStyle::Body.resolve(ui.style());
+                        let size = ui.painter().layout_no_wrap(whole.clone(), font, TEXT_2());
+                        let fits = size.size().x <= ui.available_width();
+                        let shown = if fits { whole.clone() } else { s };
+                        let label = egui::Label::new(RichText::new(shown).color(TEXT_2()));
+                        ui.add(label.truncate()).on_hover_text(whole);
                     });
                 }
             });
@@ -1296,13 +1332,15 @@ impl App {
             (1, "Milestones", "Ctrl+Shift+M"),
             (0, "Terminal", ""),
         ];
-        if !compact
-            && ui
-                .button("?")
-                .on_hover_text("What Relay does, and the stacking hook setup")
-                .clicked()
-        {
+        if !compact && ui.button("?").on_hover_text("How Relay works").clicked() {
             intro::open(self);
+        }
+        if ui
+            .button("Search")
+            .on_hover_text("Go to a session, run any action or find a past leg (Ctrl+Shift+P)")
+            .clicked()
+        {
+            palette::open(self);
         }
         for (id, label, key) in views {
             let r = ui.selectable_label(current == id, label);
@@ -1330,7 +1368,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(format!("Error: {e}")).color(theme::BRICK()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Dismiss").clicked() {
+                        if ui.add(theme::compact_button("Dismiss")).clicked() {
                             self.error = None;
                         }
                     });
@@ -1397,7 +1435,7 @@ impl App {
                 .board(sid)
                 .goals()
                 .iter()
-                .find(|g| g.status == relay_core::engine::GoalStatus::Queued)
+                .find(|g| g.status == relay_core::engine::GoalStatus::Queued && !g.checkpoint)
                 .map(|g| g.id);
             if let Some(id) = next {
                 let actions = self.board(sid).send_goal_now(id);
@@ -1479,7 +1517,9 @@ impl App {
             return;
         };
         let gap = 8.0;
-        let w = (ui.available_width() - gap) / 2.0;
+        // The row also puts its own space on each side of the line.
+        let around = 2.0 * ui.spacing().item_spacing.x;
+        let w = (ui.available_width() - gap - around) / 2.0;
         let h = ui.available_height();
         ui.horizontal(|ui| {
             ui.allocate_ui(egui::vec2(w, h), |ui| self.terminal_pane(ui));
@@ -1499,7 +1539,7 @@ impl App {
                         ui.label(egui::RichText::new(name).small().color(theme::TEXT_2()));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
-                                .small_button("✕")
+                                .add(theme::compact_button("✕"))
                                 .on_hover_text("Close split view")
                                 .clicked()
                             {
@@ -1517,10 +1557,27 @@ impl App {
 
     fn terminal_pane(&mut self, ui: &mut egui::Ui) {
         let Some(sid) = self.selected else {
-            theme::empty_state(
-                ui,
-                "Pick a session on the left. It launches when you click it.",
-            );
+            let first = self.store.projects().is_ok_and(|p| p.is_empty());
+            if first {
+                theme::empty_state(
+                    ui,
+                    "Start with a project: a folder, and a Claude session that works in it.",
+                );
+                ui.vertical_centered(|ui| {
+                    if ui
+                        .add(theme::primary_button("Create your first project"))
+                        .clicked()
+                    {
+                        self.hide_sidebar = false;
+                        sidebar::open_new_project(self);
+                    }
+                });
+            } else {
+                theme::empty_state(
+                    ui,
+                    "Pick a session on the left. It launches when you click it.",
+                );
+            }
             return;
         };
         match self.live.get_mut(&sid) {
@@ -1881,10 +1938,10 @@ impl eframe::App for App {
 }
 
 /// Room the leg strip leaves for the view buttons and the path to its left.
-const LEG_STRIP_RESERVE: f32 = 520.0;
+const LEG_STRIP_RESERVE: f32 = 600.0;
 
-/// "Leg 3 of 6" and one segment per leg: finished, running, waiting.
-fn leg_progress(ui: &mut egui::Ui, legs: &[relay_core::engine::GoalStatus]) {
+/// "3 of 6 done" and one segment per leg: green only where a check said so.
+fn leg_progress(ui: &mut egui::Ui, legs: &[(relay_core::engine::GoalStatus, Option<Outcome>)]) {
     use relay_core::engine::GoalStatus;
     if legs.is_empty() {
         return;
@@ -1898,9 +1955,11 @@ fn leg_progress(ui: &mut egui::Ui, legs: &[relay_core::engine::GoalStatus]) {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.x = GAP;
             // Laid out right to left, so the last leg is drawn first.
-            for st in legs.iter().rev() {
+            for (st, outcome) in legs.iter().rev() {
                 let color = match st {
-                    GoalStatus::Done => theme::DONE(),
+                    GoalStatus::Done if outcome.is_some_and(Outcome::is_red) => theme::BRICK(),
+                    GoalStatus::Done if *outcome == Some(Outcome::Met) => theme::DONE(),
+                    GoalStatus::Done => theme::MUTED(),
                     GoalStatus::Doing => theme::BATON(),
                     GoalStatus::Queued => theme::LINE_FIELD(),
                 };
@@ -1909,11 +1968,10 @@ fn leg_progress(ui: &mut egui::Ui, legs: &[relay_core::engine::GoalStatus]) {
             }
         });
     }
-    let finished = legs.iter().filter(|s| **s == GoalStatus::Done).count();
-    let current = (finished + 1).min(legs.len());
+    let finished = legs.iter().filter(|(s, _)| *s == GoalStatus::Done).count();
     ui.add_space(4.0);
     ui.label(
-        egui::RichText::new(format!("Leg {current} of {}", legs.len()))
+        egui::RichText::new(format!("{finished} of {} done", legs.len()))
             .small()
             .color(theme::MUTED()),
     );
@@ -2011,8 +2069,8 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             theme::install(&cc.egui_ctx);
-            if store.setting(THEME).ok().flatten().as_deref() == Some("light") {
-                theme::set_light(&cc.egui_ctx, true);
+            if let Some((palette, light)) = themes::find(&store, &themes::current(&store)) {
+                theme::set(&cc.egui_ctx, palette, light);
             }
             let mut app = App::new(store);
             app.control = control::serve(cc.egui_ctx.clone());
