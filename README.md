@@ -376,6 +376,8 @@ Optional on Linux: a Nerd Font (for prompt icons), `libnotify`
 
 ## Develop
 
+Building needs Rust 1.95 or newer, which the locked dependencies ask for.
+
 ```sh
 cargo run -p relay
 cargo test
