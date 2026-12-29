@@ -29,6 +29,12 @@ current one met, so:
   does the same after a few idle turns.
 - A message that arrives mid-goal without `/goal` is a complement from the user:
   fold it into the current goal; it does not replace it.
+- If the user interrupted you, answer them first. When your answer asks them
+  something, wait for theirs: a Stop hook that says the goal is not met does
+  not answer for them. Relay then stops the leg until they send it again.
+- A message that starts with `[Relay] This leg has taken` comes from Relay, not
+  the user: the leg took hours of work. Do what it says. If the leg goes on
+  without being met, Relay stops it and the queue waits.
 
 ## Sizing a request
 
@@ -60,7 +66,8 @@ Ambiguous cases:
   whose first milestone is the measurement, with a leg that writes the
   decision down. Write later milestones as outcomes ("the chosen model runs
   on the board"), not as a guess at the winner, and say the plan is revised
-  after the first milestone.
+  after the first milestone. Write the measurement as a leg that finds out
+  (below).
 - **The request can be read two ways and the readings lead to different
   work:** ask once in one line before sizing it.
 - **A leg needs something only the user can give** (a decision, a
@@ -73,6 +80,24 @@ Ambiguous cases:
 - **A complement mid-goal** that adds a new, separate outcome: finish the
   current goal and add the new outcome as its own leg; fold it in only when
   it changes the current one.
+
+## Legs that build and legs that find out
+
+A leg that **builds** ends when a check passes. A leg that **finds out** (a
+benchmark, a calibration, a search for a cause) can go on for ever: nobody
+knows the result, so a condition about the result may never be met.
+
+- Write its end as a report, met whatever the result: "the 12 tasks ran 3 times
+  at two levels, and the report says which tell the levels apart, which do not
+  and what to do next". Not "no task is saturated".
+- Put a budget in the text: how many runs, and how many hours. Reaching it ends
+  the leg with what there is.
+- One leg, one end. Preparing the material, measuring and writing the report
+  are three legs: the first can change the size of the others.
+- Pilot first: a small version of the whole path, its report included, before
+  the full size. The full size is its own leg, with the design fixed.
+- Changing the design a second time means that the leg was not understood:
+  report what was learned with `blocked` instead of trying a third.
 
 ## Proposing a plan for a large goal
 

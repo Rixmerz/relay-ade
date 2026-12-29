@@ -302,6 +302,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 if toggle.changed() {
                     app.set_compact(compact);
                 }
+                let mut stock = app.take_stock_after().is_some();
+                let toggle = theme::with_marks(ui, |ui| {
+                    ui.checkbox(&mut stock, "Take stock of long legs")
+                })
+                .on_hover_text(format!(
+                    "After {} hours of work on one leg, Relay asks Claude to stop at a safe point and \
+                     tell you what is done and what is missing. If the leg goes on without being met, \
+                     the queue waits for you.",
+                    relay_core::engine::TAKE_STOCK_AFTER / 3600
+                ));
+                if toggle.changed() {
+                    app.set_take_stock(stock);
+                }
                 let mut phone = app.phone_enabled();
                 let toggle = theme::with_marks(ui, |ui| ui.checkbox(&mut phone, "Phone page"))
                     .on_hover_text(

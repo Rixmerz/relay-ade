@@ -59,6 +59,8 @@ pub(crate) const THEME: &str = "theme";
 /// Context tokens above which Relay sends `/compact` before the next leg;
 /// "0" turns it off. Unset means `engine::COMPACT_ABOVE`.
 pub(crate) const COMPACT_ABOVE: &str = "compact_above";
+/// "0": Relay never asks Claude to take stock of a leg that takes too long.
+const TAKE_STOCK: &str = "take_stock";
 
 /// The variable that picks Claude Code's renderer; "0" is the classic one.
 const NO_FLICKER: &str = "CLAUDE_CODE_NO_FLICKER";
@@ -414,6 +416,7 @@ impl App {
                 let mut board = Engine::new(goals);
                 board.reserve_ids(last_id);
                 board.compact_above = self.compact_above();
+                board.take_stock_after = self.take_stock_after();
                 self.unread.remove(&session_id);
                 // Legs added while the board could not be read.
                 if let Some(meanwhile) = self.boards.remove(&session_id) {
@@ -655,6 +658,24 @@ impl App {
         let above = self.compact_above();
         for b in self.boards.values_mut() {
             b.compact_above = above;
+        }
+    }
+
+    /// Seconds of work after which Claude takes stock of a leg; `None` is off.
+    pub(crate) fn take_stock_after(&self) -> Option<i64> {
+        let set = self.store.setting(TAKE_STOCK).ok().flatten();
+        (set.as_deref() != Some("0")).then_some(relay_core::engine::TAKE_STOCK_AFTER)
+    }
+
+    /// Turns taking stock on or off, for every session at once.
+    pub(crate) fn set_take_stock(&mut self, on: bool) {
+        let r = self
+            .store
+            .set_setting(TAKE_STOCK, if on { "1" } else { "0" });
+        self.report(r);
+        let after = self.take_stock_after();
+        for b in self.boards.values_mut() {
+            b.take_stock_after = after;
         }
     }
 
@@ -1084,7 +1105,8 @@ impl App {
             .map(|g| (g.text.clone(), met && doing == Some(g.id)))
             .collect();
         if let Some(leg) = board.take_stalled() {
-            let msg = if board.autorun {
+            let held = board.goals().iter().any(|g| g.is_interrupted());
+            let msg = if board.autorun && !held {
                 format!("Set aside a leg Claude can only wait on; the queue goes on: {leg}")
             } else {
                 format!("A leg needs you, and the legs after it wait for it: {leg}")
@@ -1092,6 +1114,9 @@ impl App {
             // Not kept as a "needs you" notice: the `/goal clear` that follows
             // would clear it at once. The card keeps the reason.
             self.notify_unless_seen(session_id, "Relay: Claude needs you", &msg);
+        }
+        if let Some(leg) = self.board(session_id).take_overran() {
+            self.notify_unless_seen(session_id, "Relay: a leg is taking long", &leg);
         }
         let board = self.board(session_id);
         let review = !was_held && board.held_for_review();

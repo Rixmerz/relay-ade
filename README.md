@@ -23,7 +23,9 @@ babysitting it. It rests on six rules.
 2. **One leg, one verifiable goal.** Each leg is sent as `/goal <condition>`,
    so Claude's own evaluator decides when it is met. Write legs as outcomes
    you could check ("the login redirect returns to the page you came from"),
-   not as activities ("work on login"). A short leg is fine: Relay adds a
+   not as activities ("work on login"). A leg that finds something out ends
+   with a report whatever the result, and names its budget: "the benchmark ran
+   3 times and the report says which won". A short leg is fine: Relay adds a
    fixed clause to what it sends, so the evaluator marks the leg met only
    when Claude's closing message names the checks it ran and their results.
    The card keeps your text as typed.
@@ -149,6 +151,16 @@ are in good-practices-rules.
   transcript shows the command finished (or failed), then sends the leg. A
   leg is compacted for once, so a compaction that frees little never loops.
   "Compact between legs" in Settings turns it off.
+- **Long legs take stock.** After 2 hours of work on one leg (sleep and usage
+  limits do not count), Relay asks Claude, in the turn under way, to stop at a
+  safe point and tell you what is done, what is missing and a smaller goal. You
+  get a notification, and it asks again every 2 hours. If the evaluator then
+  finds the goal not met twice, Relay stops the leg and the queue waits. "Take
+  stock of long legs" in Settings turns it off.
+- **Your interruption counts.** When you interrupt a leg (Esc) and Claude only
+  answers you or asks you something, its `/goal` no longer sends it back to
+  work: Relay stops the leg, the queue waits, and the card offers to send it
+  again or to mark it done. A correction that Claude acts on does not stop it.
 - **Review stops** halt auto-pass at a chosen point. A per-session **leg
   time limit** stops a leg that runs too long. A **usage limit** holds the
   queue and resumes it at the reset time Claude names (or after 30 min).
