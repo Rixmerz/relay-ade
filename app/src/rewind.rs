@@ -431,6 +431,8 @@ mod tests {
         run(&tmp, &["init", "-q", "-b", "main"]);
         run(&tmp, &["config", "user.email", "t@example.com"]);
         run(&tmp, &["config", "user.name", "t"]);
+        // The developer's own global hooks could refuse these commits.
+        run(&tmp, &["config", "core.hooksPath", "/dev/null"]);
         std::fs::write(tmp.join("a.txt"), "one").unwrap();
         run(&tmp, &["add", "."]);
         run(&tmp, &["commit", "-qm", "one"]);

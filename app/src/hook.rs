@@ -196,23 +196,67 @@ pub fn mark_sent(inbox: &std::path::Path, prompt: &str) -> std::io::Result<()> {
     std::fs::write(dir.join(uuid::Uuid::new_v4().to_string()), prompt)
 }
 
-/// Whether `prompt` is one Relay marked; each mark is used once.
-fn sent_by_relay(inbox: &std::path::Path, prompt: &str) -> bool {
-    // Compared as typed: control characters are dropped on the way.
-    let plain = |t: &str| crate::term::plain_text(t).trim().to_string();
+/// The file that marks `prompt` as Relay's own.
+fn mark_of(inbox: &std::path::Path, prompt: &str) -> Option<std::path::PathBuf> {
+    // Compared as typed: control characters are dropped on the way. Without
+    // spaces: a paste tag can close inside a word and leave a line end there.
+    let plain = |t: &str| {
+        let mut t = crate::term::plain_text(t);
+        t.retain(|c| !c.is_whitespace());
+        t
+    };
     let prompt = plain(&relay_core::transcript::without_paste_tags(prompt));
-    let mark = std::fs::read_dir(sent_marks(inbox))
+    std::fs::read_dir(sent_marks(inbox))
         .into_iter()
         .flatten()
         .flatten()
         .map(|e| e.path())
         // The single file an older Relay, still running after an update, leaves.
         .chain([beside(inbox, ".sent")])
-        .find(|p| std::fs::read_to_string(p).is_ok_and(|t| plain(&t) == prompt));
+        .find(|p| std::fs::read_to_string(p).is_ok_and(|t| plain(&t) == prompt))
+}
+
+/// Whether `prompt` is one Relay marked; each mark is used once.
+fn sent_by_relay(inbox: &std::path::Path, prompt: &str) -> bool {
+    let mark = mark_of(inbox, prompt);
     if let Some(p) = &mark {
         let _ = std::fs::remove_file(p);
     }
     mark.is_some()
+}
+
+/// Whether the hook already got a plain prompt Relay typed. Claude shows it in
+/// the input box until every hook ends, and another Enter would submit it
+/// again, now without its mark. Commands carry no mark, so nothing is known.
+pub fn reached_hook(inbox: &std::path::Path, prompt: &str) -> bool {
+    !prompt.starts_with('/') && mark_of(inbox, prompt).is_none()
+}
+
+/// Present next to the inbox once Relay closed the session. Claude can outlive
+/// its terminal in the background, and what its hook stacked nobody would read.
+fn closed_flag(inbox: &std::path::Path) -> std::path::PathBuf {
+    beside(inbox, ".closed")
+}
+
+fn is_closed(inbox: &std::path::Path) -> bool {
+    closed_flag(inbox).exists()
+}
+
+/// Relay stops reading the inbox: prompts reach Claude as typed from here on.
+pub fn close_inbox(inbox: &std::path::Path) {
+    let _ = std::fs::remove_file(busy_flag(inbox));
+    if let Err(e) = std::fs::write(closed_flag(inbox), b"") {
+        log::warn!("cannot mark the session as closed: {e}");
+    }
+}
+
+/// Starts the inbox of a session anew: what an earlier run left was already
+/// read or is stale.
+pub fn open_inbox(inbox: &std::path::Path) {
+    let _ = std::fs::remove_file(inbox);
+    let _ = std::fs::remove_dir_all(sent_marks(inbox));
+    let _ = std::fs::remove_file(busy_flag(inbox));
+    let _ = std::fs::remove_file(closed_flag(inbox));
 }
 
 /// Present next to the inbox while Claude is working a turn in that session.
@@ -296,6 +340,9 @@ pub fn run() -> i32 {
     let Ok(inbox) = std::env::var(INBOX_ENV) else {
         return 0;
     };
+    if is_closed(std::path::Path::new(&inbox)) {
+        return 0;
+    }
     let mut input = String::new();
     if std::io::stdin().read_to_string(&mut input).is_err() {
         return 0;
@@ -434,6 +481,35 @@ mod tests {
         mark_sent(&inbox, "line 1\nline 2").unwrap();
         let wrapped = "<pasted_content id=\"85d7\">\nline 1\nline 2\n</pasted_content id=\"85d7\">";
         assert!(sent_by_relay(&inbox, wrapped));
+        // A long line read in two parts: the tag closes inside a word.
+        mark_sent(&inbox, "how it integrates the checkout").unwrap();
+        let cut = "<pasted_content id=\"85d7\">\nhow it integr\n</pasted_content id=\"85d7\">\nates the checkout";
+        assert!(sent_by_relay(&inbox, cut));
+    }
+
+    #[test]
+    fn a_prompt_the_hook_got_is_not_waiting_for_its_enter() {
+        let dir = std::env::temp_dir().join(format!("relay-got-{}", std::process::id()));
+        let inbox = dir.join("inbox");
+        mark_sent(&inbox, "fix it").unwrap();
+        assert!(!reached_hook(&inbox, "fix it"));
+        assert!(sent_by_relay(&inbox, "fix it"));
+        assert!(reached_hook(&inbox, "fix it"));
+        assert!(!reached_hook(&inbox, "/goal fix it"), "never marked");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_closed_session_takes_no_prompts_until_it_opens_again() {
+        let dir = std::env::temp_dir().join(format!("relay-closed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let inbox = dir.join("inbox");
+        std::fs::write(busy_flag(&inbox), b"").unwrap();
+        close_inbox(&inbox);
+        assert!(is_closed(&inbox) && !busy_flag(&inbox).exists());
+        open_inbox(&inbox);
+        assert!(!is_closed(&inbox));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

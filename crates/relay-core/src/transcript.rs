@@ -65,6 +65,37 @@ pub enum TranscriptEvent {
     BackgroundStarted,
 }
 
+/// Where a conversation goes on: Claude Code closes a transcript with this
+/// when it moves the session to the background, and writes to another one.
+#[derive(Debug, PartialEq)]
+pub struct Continued {
+    pub id: String,
+    /// When it moved. The new transcript starts with a copy of what came before.
+    pub at: String,
+}
+
+pub fn continued_in(line: &str) -> Option<Continued> {
+    // Most lines are long and are not this one: spare them a second parse.
+    if !line.contains("\"continued-in\"") {
+        return None;
+    }
+    let v: Value = serde_json::from_str(line).ok()?;
+    if v["type"] != "continued-in" {
+        return None;
+    }
+    Some(Continued {
+        id: v["continuedInSessionId"].as_str()?.to_string(),
+        at: v["timestamp"].as_str()?.to_string(),
+    })
+}
+
+/// Whether a line was written at `at` or later. Claude Code writes every time
+/// in UTC with the same digits, so they compare as text.
+pub fn is_since(line: &str, at: &str) -> bool {
+    serde_json::from_str::<Value>(line)
+        .is_ok_and(|v| v["timestamp"].as_str().is_some_and(|t| t >= at))
+}
+
 pub fn parse_line(line: &str) -> Vec<TranscriptEvent> {
     let Ok(v) = serde_json::from_str::<Value>(line) else {
         return Vec::new();
