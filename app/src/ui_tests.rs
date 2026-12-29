@@ -3002,7 +3002,13 @@ fn only_one_relay_uses_a_data_folder() {
     assert!(first.is_some());
     assert!(crate::lock_instance(&dir).unwrap_err().contains("already"));
     drop(first);
-    assert!(crate::lock_instance(&dir).is_ok());
+    // A process that another test is starting holds a copy of the lock until
+    // it runs its program, a few milliseconds later.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while crate::lock_instance(&dir).is_err() {
+        assert!(std::time::Instant::now() < until, "the lock was not let go");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
