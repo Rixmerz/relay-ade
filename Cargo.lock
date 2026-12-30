@@ -2891,7 +2891,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "relay"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "alacritty_terminal",
  "arboard",
@@ -2914,7 +2914,7 @@ dependencies = [
 
 [[package]]
 name = "relay-core"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "serde",
  "serde_json",
@@ -2922,7 +2922,7 @@ dependencies = [
 
 [[package]]
 name = "relay-store"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "relay-core",
  "rusqlite",

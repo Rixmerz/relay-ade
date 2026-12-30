@@ -3,7 +3,7 @@
 
 use crate::term::{PtyWriter, paste_bytes, plain_text};
 use relay_core::engine::{Action, Key};
-use relay_core::transcript::{TranscriptEvent, parse_line};
+use relay_core::transcript::{TranscriptEvent, continued_in, is_since, parse_line};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
@@ -179,6 +179,8 @@ pub fn spawn_tailer(
             .unwrap_or(0);
         let mut path: Option<PathBuf> = None;
         let mut pending = Vec::new();
+        // Set while reading the copy a continued conversation starts with.
+        let mut copied_until: Option<String> = None;
         let (mut inbox_offset, mut inbox_pending) = (0u64, Vec::new());
         while !stop.load(Ordering::Relaxed) {
             thread::sleep(POLL);
@@ -194,6 +196,7 @@ pub fn spawn_tailer(
                         path = Some(c.transcript);
                         offset = c.length;
                         pending.clear();
+                        copied_until = None;
                         events.push(Incoming::Conversation(uuid.clone()));
                     }
                 } else {
@@ -203,8 +206,26 @@ pub fn spawn_tailer(
             if path.is_none() {
                 path = find_transcript(&uuid);
             }
-            if let Some(p) = &path {
-                for line in read_new_lines(p, &mut offset, &mut pending) {
+            if let Some(p) = path.clone() {
+                for line in read_new_lines(&p, &mut offset, &mut pending) {
+                    if let Some(at) = &copied_until {
+                        if !is_since(&line, at) {
+                            continue;
+                        }
+                        copied_until = None;
+                    }
+                    if let Some(next) = continued_in(&line) {
+                        // Without this Relay waits for ever on the old file,
+                        // with the session busy and every prompt stacked.
+                        path = Some(p.with_file_name(format!("{}.jsonl", next.id)))
+                            .filter(|p| p.is_file());
+                        uuid = next.id;
+                        copied_until = Some(next.at);
+                        offset = 0;
+                        pending.clear();
+                        events.push(Incoming::Conversation(uuid.clone()));
+                        break;
+                    }
                     events.extend(parse_line(&line).into_iter().map(Incoming::Transcript));
                 }
             }
@@ -359,15 +380,13 @@ fn clear_box(write: &impl Fn(&[u8]), screen: &impl Fn() -> String, draft_wait: b
 
 /// Longest piece typed at once. Claude Code takes more than about 800
 /// characters arriving together for a paste, and a `/goal` in a paste is not a
-/// command: it runs as a plain prompt that no evaluator checks.
+/// command: it runs as a plain prompt that no evaluator checks. A plain prompt
+/// comes out cut in two, since a macOS terminal hands over 1024 bytes at a time.
 const PIECE: usize = 400;
 /// Between pieces, for Claude to read each on its own.
 const PIECE_GAP: Duration = Duration::from_millis(60);
 
 fn type_line(write: &impl Fn(&[u8]), line: &str) {
-    if !line.starts_with('/') {
-        return write(line.as_bytes());
-    }
     let mut rest = line;
     while let Some((at, _)) = rest.char_indices().nth(PIECE) {
         let (piece, more) = rest.split_at(at);
@@ -567,9 +586,16 @@ mod tests {
     }
 
     #[test]
-    fn a_long_goal_is_typed_in_pieces() {
+    fn a_long_prompt_is_typed_in_pieces() {
+        for (start, last) in [("/goal ", 206), ("", 200)] {
+            let text = format!("{start}{}", "ñ".repeat(1000));
+            assert_eq!(pieces(&text), [400, 400, last], "{start:?}");
+        }
+    }
+
+    /// Characters of each write `type_line` makes for `text`.
+    fn pieces(text: &str) -> Vec<usize> {
         let sizes = RefCell::new(Vec::new());
-        let text = format!("/goal {}", "ñ".repeat(1000));
         let all = RefCell::new(Vec::new());
         super::type_line(
             &|b: &[u8]| {
@@ -578,10 +604,10 @@ mod tests {
                     .push(String::from_utf8_lossy(b).chars().count());
                 all.borrow_mut().extend_from_slice(b);
             },
-            &text,
+            text,
         );
         assert_eq!(all.into_inner(), text.as_bytes());
-        assert_eq!(sizes.into_inner(), [400, 400, 206]);
+        sizes.into_inner()
     }
 
     #[test]
@@ -655,6 +681,59 @@ mod tests {
         assert!(matches!(
             next(),
             Incoming::Transcript(TranscriptEvent::UserPrompt(p)) if p == "after"
+        ));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Sent to the background, Claude goes on in a new transcript that starts
+    /// with a copy of the old one.
+    #[test]
+    fn the_tailer_follows_a_conversation_continued_in_another() {
+        use super::{Incoming, Tail, spawn_tailer};
+        use relay_core::transcript::TranscriptEvent;
+        let projects = runtime_dir().join("projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        let (old, new) = (projects.join("old.jsonl"), projects.join("new.jsonl"));
+        let line = |second: u32, rest: &str| {
+            format!("{{\"timestamp\":\"2026-12-29T12:41:{second:02}.000Z\",{rest}}}\n")
+        };
+        let prompt = |second: u32, t: &str| {
+            let rest = format!("\"type\":\"user\",\"message\":{{\"content\":\"{t}\"}}");
+            line(second, &rest)
+        };
+        std::fs::write(&old, "").unwrap();
+        let mark = serde_json::json!({
+            "id": "old", "transcript": old, "length": 0, "parents": [7],
+        });
+        let mark = format!("{}{mark}\n", crate::hook::CONVERSATION_MARK);
+        std::fs::write(projects.join("inbox"), mark).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tail = Tail {
+            session_id: 1,
+            uuid: "no-such-uuid".into(),
+            inbox: projects.join("inbox"),
+            pid: 7,
+        };
+        spawn_tailer(tail, tx, Default::default(), stop.clone());
+        std::thread::sleep(super::POLL * 3);
+        let turn_end = line(9, r#""type":"system","subtype":"stop_hook_summary""#);
+        std::fs::write(&new, prompt(1, "copied") + &prompt(6, "after") + &turn_end).unwrap();
+        let moved = line(5, r#""type":"continued-in","continuedInSessionId":"new""#);
+        std::fs::write(&old, prompt(1, "copied") + &moved).unwrap();
+        let next = || {
+            rx.recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap()
+                .event
+        };
+        let is_prompt = |event: Incoming, text: &str| matches!(event, Incoming::Transcript(TranscriptEvent::UserPrompt(p)) if p == text);
+        assert!(matches!(next(), Incoming::Conversation(id) if id == "old"));
+        assert!(is_prompt(next(), "copied"));
+        assert!(matches!(next(), Incoming::Conversation(id) if id == "new"));
+        assert!(is_prompt(next(), "after"), "the copy is not replayed");
+        assert!(matches!(
+            next(),
+            Incoming::Transcript(TranscriptEvent::TurnEnd)
         ));
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
     }

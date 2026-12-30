@@ -758,10 +758,7 @@ impl App {
         let mut env = HashMap::new();
         env.insert("RELAY_SESSION_ID".into(), session_id.to_string());
         let inbox = session::inbox_path(session_id);
-        // Goals stacked before a restart were already read or are stale.
-        let _ = std::fs::remove_file(&inbox);
-        let _ = std::fs::remove_dir_all(hook::sent_marks(&inbox));
-        let _ = std::fs::remove_file(hook::busy_flag(&inbox));
+        hook::open_inbox(&inbox);
         env.insert(hook::INBOX_ENV.into(), inbox.to_string_lossy().into_owned());
         // An inherited RELAY_BIN wins, so tests can point the hook at the real binary.
         let bin = std::env::var("RELAY_BIN").ok().or_else(current_exe_path);
@@ -863,7 +860,7 @@ impl App {
     }
 
     pub(crate) fn close_session(&mut self, session_id: i64) {
-        let _ = std::fs::remove_file(hook::busy_flag(&session::inbox_path(session_id)));
+        hook::close_inbox(&session::inbox_path(session_id));
         if self.live.remove(&session_id).is_some() {
             self.chat.asks.closed(session_id);
             quiet::touch(self, session_id);
@@ -1775,6 +1772,12 @@ impl App {
                 }
                 continue;
             }
+            // Its hooks are still running: the box empties when they end.
+            if tries < UNSENT_RETRIES && hook::reached_hook(&session::inbox_path(sid), &text) {
+                self.unsent
+                    .insert(sid, (text, std::time::Instant::now(), tries + 1));
+                continue;
+            }
             let head: String = text.chars().take(24).collect();
             if tries >= UNSENT_RETRIES {
                 self.trace
@@ -1820,6 +1823,9 @@ impl eframe::App for Shell {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for sid in app.live_ids() {
+            hook::close_inbox(&session::inbox_path(sid));
+        }
         app.live.clear();
         app.chat = chat::ChatState::default();
         if app.wl_dropped.is_some() {

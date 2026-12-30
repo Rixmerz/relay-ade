@@ -475,6 +475,63 @@ fn typing_right_after_a_prompt_stacks_and_idle_passes() {
     assert_eq!(board, ["right after"]);
 }
 
+/// End to end with a real Claude: Pass now of a prompt longer than the 1024
+/// bytes a macOS terminal hands over at once reaches a busy Claude, once.
+#[test]
+#[ignore = "launches a real Claude session; run by hand"]
+fn passing_a_long_leg_while_busy_reaches_claude_once() {
+    let dir = std::env::var("RELAY_E2E_DIR").expect("RELAY_E2E_DIR");
+    let store = Store::in_memory().unwrap();
+    let p = store.add_project("p").unwrap();
+    let r = store.add_route(p, &dir).unwrap();
+    let uuid = uuid::Uuid::new_v4().to_string();
+    let sid = store.add_session(r, "s", Some(&uuid)).unwrap();
+    let mut h = harness(App::new(store));
+    let ctx = h.ctx.clone();
+    h.state_mut().open_session(&ctx, sid);
+    let wait =
+        |h: &mut Harness<'_, App>, secs: u64, done: &dyn Fn(&mut Harness<'_, App>) -> bool| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+            while !done(h) && std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                // Claude keeps drawing: `run` would wait for it to settle.
+                h.step();
+            }
+            done(h)
+        };
+    wait(&mut h, 12, &|_| false);
+    let w = h.state().live[&sid].terminal.writer();
+    w.write(b"Run this bash command in the foreground and wait: sleep 25");
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    w.write(b"\r");
+    assert!(
+        wait(&mut h, 30, &|h| h.state_mut().board(sid).is_busy()),
+        "relay never saw Claude busy: {}",
+        h.state().live[&sid].terminal.screen_text()
+    );
+    wait(&mut h, 4, &|_| false);
+    let leg = format!("Reply with just ok. {}", "relleno sin sentido ".repeat(70));
+    let id = {
+        let board = h.state_mut().board(sid);
+        board.add_goal(&leg);
+        board.goals().last().unwrap().id
+    };
+    crate::board::run_action(h.state_mut(), sid, crate::board::CardAction::SendNow(id));
+    // Past every retry of the Enter, which must not send it again.
+    wait(&mut h, 20, &|_| false);
+    let board = h.state_mut().board(sid).goals().to_vec();
+    let is_done = |g: &relay_core::engine::Goal| g.status == relay_core::engine::GoalStatus::Done;
+    let screen = h.state().live[&sid].terminal.screen_text();
+    let transcript = std::fs::read_to_string(session::find_transcript(&uuid).unwrap()).unwrap();
+    let sent = transcript
+        .lines()
+        .filter(|l| l.contains(r#""operation":"enqueue""#) && l.contains("Reply with just ok."))
+        .count();
+    h.state_mut().close_session(sid);
+    assert!(board.iter().all(is_done), "{board:#?}\n{screen}");
+    assert_eq!(sent, 1, "Claude got it {sent} times");
+}
+
 #[test]
 fn dragging_over_terminal_text_and_copying_puts_it_on_the_clipboard() {
     use crate::term::{Launch, Terminal};
@@ -3002,12 +3059,11 @@ fn only_one_relay_uses_a_data_folder() {
     assert!(first.is_some());
     assert!(crate::lock_instance(&dir).unwrap_err().contains("already"));
     drop(first);
-    // A process that another test is starting holds a copy of the lock until
-    // it runs its program, a few milliseconds later.
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    // A program another test starts holds a copy of the lock until its exec.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while crate::lock_instance(&dir).is_err() {
-        assert!(std::time::Instant::now() < until, "the lock was not let go");
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(std::time::Instant::now() < end, "the lock was not let go");
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
