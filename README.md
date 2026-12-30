@@ -246,8 +246,10 @@ are in good-practices-rules.
 - **Unused sessions fold away.** A closed session nobody used for 3 days
   moves under "Inactive" at the end of the sidebar, a whole project once all
   its sessions did. Opening one brings it back. A session with legs still to
-  run never folds, and the filter finds folded ones too. Change the time, or
-  turn it off, in Settings.
+  run never folds on its own, and the filter finds folded ones too. Change the
+  time, or turn it off, in Settings. To fold one now, choose "Move to Inactive"
+  in its ⋯ menu: its terminal stops, its legs are kept, and it stays there
+  until you open it or choose "Move out of Inactive".
 - **A real terminal** (alacritty_terminal in egui): Nerd Font icons for prompt
   themes such as Oh My Posh, powerline separators drawn as exact shapes, bold,
   italic, underline and strikeout, a palette tuned to the theme, mouse

@@ -1,5 +1,5 @@
-//! Sessions nobody used for days. The sidebar folds them under "Inactive",
-//! so the ones in use are not lost among them.
+//! Sessions nobody used for days, or that the user set aside. The sidebar folds
+//! them under "Inactive", so the ones in use are not lost among them.
 
 use crate::theme::{MUTED, with_marks};
 use crate::{App, session};
@@ -37,6 +37,71 @@ pub fn touch(app: &mut App, session: i64) {
         .store
         .set_setting(&used_key(session), &now_secs().to_string());
     app.report(r);
+}
+
+fn aside_key(session: i64) -> String {
+    format!("inactive:{session}")
+}
+
+fn is_aside(app: &App, session: i64) -> bool {
+    let set = app.store.setting(&aside_key(session));
+    set.ok().flatten().is_some()
+}
+
+/// Folds a session now, whatever it has left to run, until it is opened or
+/// brought back. Its terminal stops: a folded one would go on unseen.
+pub fn set_aside(app: &mut App, session: i64) {
+    app.close_session(session);
+    let r = app.store.set_setting(&aside_key(session), "1");
+    app.report(r);
+    if app.split == Some(session) {
+        app.split = None;
+    }
+    if app.selected == Some(session) {
+        app.selected = None;
+        // Or the next start would show it again.
+        let r = app.store.delete_setting(crate::LAST_SESSION);
+        app.report(r);
+    }
+}
+
+/// Opening a session takes it out of those set aside.
+pub fn opened(app: &mut App, session: i64) {
+    if is_aside(app, session) {
+        let r = app.store.delete_setting(&aside_key(session));
+        app.report(r);
+    }
+}
+
+/// Puts a folded session back in the list without opening it. Noted as used,
+/// or one unused for days would stay folded.
+pub fn bring_back(app: &mut App, session: i64) {
+    opened(app, session);
+    touch(app, session);
+}
+
+/// The item of a session's menu that folds it or brings it back.
+pub fn menu_item(app: &mut App, ui: &mut egui::Ui, session: i64) {
+    if sessions(app).contains(&session) {
+        if ui.button("Move out of Inactive").clicked() {
+            bring_back(app, session);
+        }
+        return;
+    }
+    let (label, hint) = if app.is_live(session) {
+        (
+            "Stop and move to Inactive",
+            "Stops its terminal. Its legs are kept; opening it brings it back",
+        )
+    } else {
+        (
+            "Move to Inactive",
+            "Its legs are kept; opening it brings it back",
+        )
+    };
+    if ui.button(label).on_hover_text(hint).clicked() {
+        set_aside(app, session);
+    }
 }
 
 fn days(app: &App) -> i64 {
@@ -81,14 +146,16 @@ fn at_rest(app: &mut App, session: i64) -> bool {
 /// The sessions to fold.
 pub fn sessions(app: &mut App) -> HashSet<i64> {
     let limit = days(app) * DAY_SECS;
-    if limit <= 0 {
-        return HashSet::new();
-    }
     let now = now_secs();
     let all = app.all_sessions();
     all.into_iter()
         .map(|(id, _)| id)
-        .filter(|id| at_rest(app, *id) && last_used(app, *id).is_some_and(|t| now - t >= limit))
+        .filter(|id| {
+            is_aside(app, *id)
+                || limit > 0
+                    && at_rest(app, *id)
+                    && last_used(app, *id).is_some_and(|t| now - t >= limit)
+        })
         .collect()
 }
 
@@ -101,7 +168,7 @@ pub fn group(ui: &mut egui::Ui, count: usize, alone: bool, add: impl FnOnce(&mut
         .show_unindented(ui, add)
         .header_response
         .on_hover_text(
-            "Sessions you have not used lately. Change after how long in Settings, above",
+            "Sessions you moved here or have not used lately. Change after how long in Settings, above",
         );
 }
 

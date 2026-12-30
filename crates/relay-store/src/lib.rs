@@ -173,7 +173,7 @@ const FORMAT: i64 = 2;
 /// under the old one's.
 const LAST_SESSION_ID: &str = "last_session_id";
 /// Settings kept per session, as `prefix` + session id.
-const PER_SESSION: [&str; 3] = ["claude_options:", "leg_limit:", "font_size:"];
+const PER_SESSION: [&str; 4] = ["claude_options:", "leg_limit:", "font_size:", "inactive:"];
 
 pub struct Store {
     conn: Connection,
@@ -1142,6 +1142,7 @@ mod tests {
         for id in [a, kept] {
             s.set_setting(&format!("claude_options:{id}"), "{}")?;
             s.set_setting(&format!("rewind:{id}:1"), "abc")?;
+            s.set_setting(&format!("inactive:{id}"), "1")?;
         }
         let b = s.add_session(r, "b", None)?;
         s.delete_session(b)?;
@@ -1149,6 +1150,7 @@ mod tests {
         assert!(s.add_session(r, "c", None)? > b, "id given twice");
         assert_eq!(s.setting(&format!("claude_options:{a}"))?, None);
         assert_eq!(s.setting(&format!("rewind:{a}:1"))?, None);
+        assert_eq!(s.setting(&format!("inactive:{a}"))?, None);
         assert!(s.setting(&format!("claude_options:{kept}"))?.is_some());
         assert!(s.setting(&format!("rewind:{kept}:1"))?.is_some());
         s.delete_project(1)?;

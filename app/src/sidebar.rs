@@ -1195,6 +1195,7 @@ fn session_menu(app: &mut App, ui: &mut egui::Ui, s: &relay_store::Session) {
     {
         app.close_session(s.id);
     }
+    crate::quiet::menu_item(app, ui, s.id);
     ui.separator();
     if ui
         .button(RichText::new("Delete session").color(BRICK()))
