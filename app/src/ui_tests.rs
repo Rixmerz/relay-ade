@@ -3069,6 +3069,41 @@ fn only_one_relay_uses_a_data_folder() {
 }
 
 #[test]
+fn taking_stock_is_on_until_turned_off_for_every_session() {
+    use relay_core::engine::TAKE_STOCK_AFTER;
+    let (mut app, sid) = app_with_goals(&["a"]);
+    assert_eq!(app.board(sid).take_stock_after, Some(TAKE_STOCK_AFTER));
+    app.set_take_stock(false);
+    assert_eq!(app.board(sid).take_stock_after, None);
+    // A session opened later follows the setting too.
+    let other = app.store.add_session(1, "other", None).unwrap();
+    assert_eq!(app.board(other).take_stock_after, None);
+    app.set_take_stock(true);
+    assert_eq!(app.board(other).take_stock_after, Some(TAKE_STOCK_AFTER));
+}
+
+#[test]
+fn a_leg_you_interrupted_offers_to_go_again() {
+    use relay_core::transcript::TranscriptEvent as E;
+    let (mut app, sid) = app_with_goals(&["build the shed", "paint it"]);
+    let b = app.board(sid);
+    b.set_autorun(true);
+    b.on_event(E::Interrupted);
+    b.on_event(E::UserPrompt("how far are we?".into()));
+    b.on_event(E::StopBlocked);
+    b.on_event(E::GoalStatus {
+        met: false,
+        condition: "build the shed".into(),
+        reason: Some("no roof yet".into()),
+    });
+    b.on_event(E::TurnEnd);
+    let h = harness(app);
+    h.get_by_label_contains("Stopped: you interrupted it. no roof yet");
+    h.get_by_label("Send again");
+    h.get_by_label("Mark done");
+}
+
+#[test]
 fn a_weekly_limit_waits_until_its_day() {
     use relay_core::transcript::parse_reset;
     let now = jiff::civil::date(2026, 10, 4).at(15, 0, 0, 0);

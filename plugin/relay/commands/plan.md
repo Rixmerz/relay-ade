@@ -16,11 +16,14 @@ Plan this goal for Relay, without implementing any of it: $ARGUMENTS
    a plan: say in one line that it fits as one goal or a few legs, list
    them, and stop. If later steps depend on what an early step finds out,
    make that measurement the first milestone and write the rest as outcomes.
+   A leg that finds something out (a benchmark, a calibration, a spike) ends
+   with a report whatever the result, names its budget in runs and hours, and
+   starts with a small pilot, as "Legs that build and legs that find out" says.
    Otherwise split the goal into 2 to 7 milestones in order, fewer for a
    smaller goal. Each has:
    - `name`: a short outcome.
-   - `legs`: 1 to 5 checkable outcomes, each small enough for one `/goal`
-     and met by Claude alone. Anything that needs the user (a decision,
+   - `legs`: 1 to 5 checkable outcomes, each small enough for one `/goal`,
+     with one end, and met by Claude alone. Anything that needs the user (a decision,
      production access, credentials, a purchase, a device, real people)
      goes in its own leg starting with "User:".
    - `gate` (optional): the command that proves the milestone is done

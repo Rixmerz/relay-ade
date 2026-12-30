@@ -96,16 +96,20 @@ impl Goal {
     /// Whether Relay set this leg aside because Claude could only wait on
     /// the user; auto-pass skips it until the user moves it.
     pub fn is_stalled(&self) -> bool {
-        self.reason
-            .as_deref()
-            .is_some_and(|r| SET_ASIDE.iter().any(|why| r.starts_with(why)))
+        self.reason.as_deref().is_some_and(|r| {
+            SET_ASIDE
+                .iter()
+                .chain(&CUT_SHORT)
+                .any(|why| r.starts_with(why))
+        })
     }
 
-    /// Whether this leg was running when its terminal closed and nobody knows
-    /// how it ended.
+    /// Whether this leg was cut short with its work half done: its terminal
+    /// closed, the user interrupted it or it ran out of time. It holds the
+    /// queue until the user sends it again or marks it done.
     pub fn is_interrupted(&self) -> bool {
         let why = self.reason.as_deref().unwrap_or_default();
-        self.status == GoalStatus::Queued && why.starts_with(INTERRUPTED)
+        self.status == GoalStatus::Queued && CUT_SHORT.iter().any(|c| why.starts_with(c))
     }
 
     /// Whether starting this leg types it as a plain prompt instead of `/goal`.
@@ -246,6 +250,41 @@ fn cut(text: &str) -> String {
         None => text.to_string(),
     }
 }
+/// Seconds of work on one leg after which Relay asks Claude to take stock, by
+/// default. Few legs that end well take this long.
+pub const TAKE_STOCK_AFTER: i64 = 2 * 60 * 60;
+/// The most a silence between two events counts as work. The longest command
+/// Claude waits for takes ten minutes; past this the computer slept, a usage
+/// limit held the session or nobody answered a dialog.
+const GAP_MAX: i64 = 15 * 60;
+/// Verdicts that still find the leg not met after Relay asked to take stock
+/// before it stops the leg. The first can come before Claude reads the message.
+const STOCK_GRACE: u8 = 2;
+
+/// What Relay types in the running turn of a leg that takes too long. hk
+/// knows by the `[Relay] ` that it is not a request of the user.
+fn take_stock_prompt(worked: i64) -> String {
+    let hours = worked / 3600;
+    let time = match hours {
+        0 => format!("{} minutes", worked / 60),
+        1 => "1 hour".to_string(),
+        h => format!("{h} hours"),
+    };
+    format!(
+        "[Relay] This leg has taken {time} of work and its goal is not met. Finish the step under way \
+         and start nothing new. If one short step is left, do it and close the goal. If not, tell the user \
+         what is done and its evidence, what is missing, why it takes this long, and a smaller goal that \
+         would end; then run \"$RELAY_BIN\" ctl --json \
+         '{{\"cmd\":\"blocked\",\"holds_queue\":true,\"reason\":\"<what the user must decide>\"}}' and stop."
+    )
+}
+
+/// Whether a message of Claude's ends by asking the user something.
+fn ends_asking(text: &str) -> bool {
+    let closing = |c: char| !c.is_alphanumeric() && c != '?';
+    text.trim_end_matches(closing).ends_with('?')
+}
+
 /// Time for the TUI to settle after Ctrl+B / Esc before the next input.
 const SETTLE_SHORT_MS: u64 = 400;
 const SETTLE_LONG_MS: u64 = 1200;
@@ -333,6 +372,22 @@ pub struct Engine {
     /// The leg the last compaction was for: it starts next even if the
     /// context is still large, so a compaction that frees little never loops.
     compacted_for: Option<i64>,
+    /// Relay typed the Esc whose interruption comes next: not the user's.
+    own_esc: bool,
+    /// The user interrupted the running leg and Claude has not worked since.
+    user_stopped: bool,
+    /// Seconds of work on one leg after which Claude is asked to take stock;
+    /// `None` never asks.
+    pub take_stock_after: Option<i64>,
+    /// Seconds of work on the running leg, and when the last event came.
+    worked: i64,
+    last_event: Option<i64>,
+    /// Times Claude was asked to take stock of the running leg, and the
+    /// verdicts since the first that still found it not met.
+    stocks: u8,
+    unmet_since_stock: u8,
+    /// Set when Claude was asked to take stock; the app shows it once.
+    overran: Option<String>,
 }
 
 /// Idle "not met" verdicts in a row before Relay pauses the leg. Claude Code
@@ -354,8 +409,16 @@ pub const LOST: &str = "Not delivered: Claude never got this prompt";
 /// may build on what it left half done, and sending it again could do its work
 /// twice: only this one holds the queue until the user says what to do.
 pub const INTERRUPTED: &str = "Interrupted: the session closed before Relay saw how this ended";
-/// What the reason of a leg auto-pass skips starts with.
-const SET_ASIDE: [&str; 6] = [STALLED, CLEARED, BLOCKED, REFUSED, LOST, INTERRUPTED];
+/// The reason on a leg the user interrupted: Claude answered them, and its
+/// `/goal` would send it back to the work they had just stopped.
+pub const USER_STOPPED: &str = "Stopped: you interrupted it";
+/// The reason on a leg that went on too long after Claude was asked to stop.
+pub const OUT_OF_TIME: &str = "Stopped: it took too long without being met";
+/// What the reason of a leg cut short starts with: it holds the queue.
+const CUT_SHORT: [&str; 3] = [INTERRUPTED, USER_STOPPED, OUT_OF_TIME];
+/// What the reason of a leg set aside starts with. Auto-pass skips it, unless
+/// it was cut short.
+const SET_ASIDE: [&str; 5] = [STALLED, CLEARED, BLOCKED, REFUSED, LOST];
 /// Turns with no verdict before a confirmed `/goal` counts as lost.
 const SILENT_LIMIT: u8 = 2;
 /// The same while background work runs.
@@ -761,6 +824,7 @@ impl Engine {
             a.push(Action::WaitMs(SETTLE_SHORT_MS));
         }
         a.push(Action::Key(Key::Esc));
+        self.own_esc = true;
         a.push(Action::WaitMs(SETTLE_LONG_MS));
         self.running_tools.clear();
         self.busy = false;
@@ -775,6 +839,19 @@ impl Engine {
         self.awaiting_set = false;
     }
 
+    /// What was counted for the leg before says nothing about this one.
+    fn new_leg(&mut self) {
+        self.stalls = 0;
+        self.silent_turns = 0;
+        self.revived = false;
+        self.user_stopped = false;
+        self.worked = 0;
+        // The wait before the leg is not work on it.
+        self.last_event = None;
+        self.stocks = 0;
+        self.unmet_since_stock = 0;
+    }
+
     fn start(&mut self, idx: usize) -> Action {
         self.let_red_go();
         self.goals[idx].status = GoalStatus::Doing;
@@ -785,9 +862,7 @@ impl Engine {
         self.goals[idx].summary = None;
         self.goals[idx].outcome = None;
         self.unconfirmed = Some(0);
-        self.stalls = 0;
-        self.silent_turns = 0;
-        self.revived = false;
+        self.new_leg();
         self.awaiting_set = false;
         self.busy = true;
         self.clear_pending = false;
@@ -901,6 +976,47 @@ impl Engine {
     }
 
     pub fn on_event(&mut self, ev: TranscriptEvent) -> Vec<Action> {
+        self.count_work(now_secs());
+        let tool_ended = matches!(ev, TranscriptEvent::ToolEnd { .. });
+        let actions = self.board_event(ev);
+        // With no tool running no permission dialog can be on screen, and one
+        // would take what is typed as its answer.
+        if actions.is_empty() && tool_ended && self.running_tools.is_empty() {
+            return self.take_stock();
+        }
+        actions
+    }
+
+    fn count_work(&mut self, now: i64) {
+        let last = self.last_event.replace(now);
+        if self.doing_index().is_some() {
+            self.worked += last.map_or(0, |t| (now - t).clamp(0, GAP_MAX));
+        }
+    }
+
+    /// Asks Claude, in the turn under way, to take stock of a leg that has
+    /// taken too long, once per `take_stock_after` of work. A turn can last
+    /// hours, and nothing else would stop it before it ends.
+    fn take_stock(&mut self) -> Vec<Action> {
+        let Some(after) = self.take_stock_after else {
+            return Vec::new();
+        };
+        let due = after.saturating_mul(i64::from(self.stocks) + 1);
+        let judged = self.plain.is_none() && self.unconfirmed.is_none();
+        let Some(d) = self.doing_index().filter(|_| judged && self.worked >= due) else {
+            return Vec::new();
+        };
+        self.stocks = self.stocks.saturating_add(1);
+        self.overran = Some(self.goals[d].text.clone());
+        vec![Action::Send(take_stock_prompt(self.worked))]
+    }
+
+    /// The text of a leg Claude was just asked to take stock of, once.
+    pub fn take_overran(&mut self) -> Option<String> {
+        self.overran.take()
+    }
+
+    fn board_event(&mut self, ev: TranscriptEvent) -> Vec<Action> {
         use TranscriptEvent as E;
         match ev {
             E::UserPrompt(p) => self.on_prompt(&p),
@@ -985,9 +1101,47 @@ impl Engine {
             // and by now Claude may be on the next leg.
             E::TurnClosed if !self.held_open => {}
             E::TurnEnd | E::TurnClosed => return self.turn_over(&E::TurnEnd),
-            end @ (E::Interrupted | E::CommandDone) => return self.turn_over(&end),
+            E::Interrupted => {
+                let own = std::mem::take(&mut self.own_esc);
+                self.user_stopped = !own && self.doing_index().is_some();
+                return self.turn_over(&E::Interrupted);
+            }
+            E::CommandDone => return self.turn_over(&E::CommandDone),
         }
         Vec::new()
+    }
+
+    /// Stops the running leg at the end of a turn that left it not met, when
+    /// going on is not what the user wants: they interrupted it and Claude only
+    /// answered or asked them something, or it took too long and Claude was
+    /// already asked to stop. Without this the `/goal` sends Claude back to it.
+    fn cut_short(&mut self) -> Option<Vec<Action>> {
+        let answered = self.turn_tools == 0 || self.last_text.as_deref().is_some_and(ends_asking);
+        self.user_stopped &= answered;
+        if !self.verdict_this_turn || self.doing_index().is_none() {
+            return None;
+        }
+        if self.stocks > 0 {
+            self.unmet_since_stock = self.unmet_since_stock.saturating_add(1);
+        }
+        let why = if self.user_stopped {
+            USER_STOPPED
+        } else if self.unmet_since_stock >= STOCK_GRACE {
+            OUT_OF_TIME
+        } else {
+            return None;
+        };
+        let mut actions = self.interrupt_prefix();
+        let not_yet = self.pending_reason.take();
+        self.set_aside(match not_yet {
+            Some(w) => format!("{why}. {w}"),
+            None => why.to_string(),
+        });
+        self.verdict_this_turn = false;
+        self.own_clears += 1;
+        self.busy = true;
+        actions.push(Action::Send(GOAL_CLEAR.into()));
+        Some(actions)
     }
 
     /// Claude took a prompt.
@@ -1032,8 +1186,12 @@ impl Engine {
     /// A Stop hook sent Claude back to work: nothing ended, but a goal Claude
     /// can only wait on shows here, one idle verdict after another.
     fn turn_goes_on(&mut self) -> Vec<Action> {
+        let cut = self.cut_short();
         self.turn_tools = 0;
         self.verdict_this_turn = false;
+        if let Some(stop) = cut {
+            return stop;
+        }
         if self.stalls >= STALL_LIMIT && self.doing_index().is_some() {
             let clear = self.pause_stalled();
             // It waits in Claude's input; the next leg must not pass it.
@@ -1051,12 +1209,21 @@ impl Engine {
         self.met = None;
         self.running_tools.clear();
         self.activity = None;
-        self.turn_tools = 0;
         self.busy = false;
+        let cut = matches!(end, E::TurnEnd)
+            .then(|| self.cut_short())
+            .flatten();
+        self.turn_tools = 0;
         // A turn end inside a compaction is not its end; the command's
         // output (or the user's Esc) is.
         if !matches!(end, E::TurnEnd) {
             self.compacting = false;
+        }
+        if !matches!(end, E::Interrupted) {
+            self.own_esc = false;
+        }
+        if let Some(stop) = cut {
+            return stop;
         }
         if self.rate_limited.is_some() {
             return Vec::new();
@@ -1376,9 +1543,7 @@ impl Engine {
         g.started_at = Some(now_secs());
         g.as_prompt = Some(false);
         g.reason = None;
-        self.stalls = 0;
-        self.silent_turns = 0;
-        self.revived = false;
+        self.new_leg();
         self.unconfirmed = None;
         let at = self
             .goals
@@ -1504,6 +1669,7 @@ impl Engine {
             last_id: self.last_id,
             context_tokens: self.context_tokens,
             compact_above: self.compact_above,
+            take_stock_after: self.take_stock_after,
             ..Self::default()
         };
     }
@@ -2484,6 +2650,194 @@ mod tests {
         e.on_event(E::UserPrompt("/goal clear".into()));
         e.on_event(E::GoalCleared);
         assert_eq!(e.halt(), vec![]);
+    }
+
+    /// The keys that stop a turn and clear its goal.
+    fn stop_and_clear() -> Vec<Action> {
+        vec![
+            Action::Key(Key::Esc),
+            Action::WaitMs(SETTLE_LONG_MS),
+            Action::Send(GOAL_CLEAR.into()),
+        ]
+    }
+
+    /// The evaluator sends Claude back to leg `a` at the end of its turn.
+    fn sent_back(e: &mut Engine) -> Vec<Action> {
+        e.on_event(E::StopBlocked);
+        e.on_event(not_met("a"));
+        e.on_event(E::TurnEnd)
+    }
+
+    fn a_tool(e: &mut Engine) -> Vec<Action> {
+        e.on_event(E::ToolStart {
+            id: "t".into(),
+            name: "Bash".into(),
+            detail: None,
+        });
+        e.on_event(E::ToolEnd { id: "t".into() })
+    }
+
+    /// Leg `a` of two runs and the user interrupts it to say something.
+    fn interrupted_by_the_user() -> Engine {
+        let mut e = running(&["a", "b"]);
+        e.on_event(E::UserPrompt(sent("a")));
+        a_tool(&mut e);
+        e.on_event(E::Interrupted);
+        e.on_event(E::UserPrompt("what do we have so far?".into()));
+        e
+    }
+
+    #[test]
+    fn a_leg_the_user_interrupted_waits_once_claude_answered() {
+        let mut e = interrupted_by_the_user();
+        e.on_event(E::AssistantText("Three of five.".into()));
+        assert_eq!(sent_back(&mut e), stop_and_clear());
+        assert_eq!(e.take_stalled().as_deref(), Some("a"));
+        // Relay's own Esc and clear end: nothing else starts.
+        assert!(e.on_event(E::Interrupted).is_empty());
+        e.on_event(E::UserPrompt(GOAL_CLEAR.into()));
+        e.on_event(E::GoalCleared);
+        assert!(e.on_event(E::CommandDone).is_empty(), "b waits for a");
+        let a = e.goals()[0].clone();
+        assert!(a.is_interrupted() && a.is_stalled());
+        assert!(a.reason.is_some_and(|r| r.starts_with(USER_STOPPED)));
+        assert_eq!(e.again(a.id), vec![Action::Send(sent("a"))]);
+        assert_eq!(e.goals()[0].reason, None);
+    }
+
+    #[test]
+    fn a_question_from_claude_after_an_interruption_waits_for_its_answer() {
+        let mut e = interrupted_by_the_user();
+        a_tool(&mut e);
+        e.on_event(E::AssistantText(
+            "Two ways. **Which one do you want?**".into(),
+        ));
+        assert_eq!(sent_back(&mut e), stop_and_clear());
+    }
+
+    #[test]
+    fn a_correction_claude_acts_on_does_not_stop_the_leg() {
+        let mut e = interrupted_by_the_user();
+        a_tool(&mut e);
+        e.on_event(E::AssistantText("Done that way.".into()));
+        assert!(sent_back(&mut e).is_empty());
+        // The interruption was dealt with: a later idle turn is not about it.
+        assert!(sent_back(&mut e).is_empty());
+        assert_eq!(e.doing().map(|g| g.text.as_str()), Some("a"));
+    }
+
+    #[test]
+    fn text_sent_from_relay_is_not_the_user_stopping_the_leg() {
+        let mut e = running(&["a"]);
+        e.on_event(E::UserPrompt(sent("a")));
+        e.send_now("use the other file");
+        e.on_event(E::Interrupted);
+        e.on_event(E::UserPrompt("use the other file".into()));
+        assert!(sent_back(&mut e).is_empty());
+    }
+
+    /// Leg `a` of two after `hours` of work, asked about every hour.
+    fn worked_for(hours: i64) -> Engine {
+        let mut e = running(&["a", "b"]);
+        e.take_stock_after = Some(3600);
+        e.on_event(E::UserPrompt(sent("a")));
+        e.worked = hours * 3600;
+        e
+    }
+
+    #[test]
+    fn a_long_leg_is_asked_to_take_stock_once_per_period() {
+        let mut e = worked_for(1);
+        let asked = a_tool(&mut e);
+        let [Action::Send(text)] = asked.as_slice() else {
+            panic!("asked {asked:?}");
+        };
+        assert!(text.starts_with("[Relay] This leg has taken 1 hour of work"));
+        assert!(!text.contains('\n'), "a line break would send it in parts");
+        assert_eq!(e.take_overran().as_deref(), Some("a"));
+        assert_eq!(e.take_overran(), None);
+        assert!(a_tool(&mut e).is_empty(), "asked already");
+        e.worked = 2 * 3600;
+        assert_eq!(a_tool(&mut e).len(), 1, "and again after another period");
+        assert_eq!(e.doing().map(|g| g.text.as_str()), Some("a"));
+    }
+
+    #[test]
+    fn a_long_leg_that_goes_on_after_taking_stock_is_stopped() {
+        let mut e = worked_for(1);
+        a_tool(&mut e);
+        assert!(sent_back(&mut e).is_empty(), "it may not have read it yet");
+        a_tool(&mut e);
+        assert_eq!(sent_back(&mut e), stop_and_clear());
+        let a = &e.goals()[0];
+        assert!(a.is_interrupted(), "the queue waits");
+        assert!(
+            a.reason
+                .as_ref()
+                .is_some_and(|r| r.starts_with(OUT_OF_TIME))
+        );
+    }
+
+    #[test]
+    fn a_long_leg_that_is_met_ends_like_any_other() {
+        let mut e = worked_for(1);
+        a_tool(&mut e);
+        e.on_event(met("a"));
+        assert_eq!(e.on_event(E::TurnEnd), vec![Action::Send(sent("b"))]);
+        assert!(a_tool(&mut e).is_empty(), "b starts from zero");
+    }
+
+    #[test]
+    fn nothing_is_typed_while_another_tool_may_ask_for_permission() {
+        let mut e = worked_for(1);
+        for id in ["one", "two"] {
+            e.on_event(E::ToolStart {
+                id: id.into(),
+                name: "Bash".into(),
+                detail: None,
+            });
+        }
+        assert!(e.on_event(E::ToolEnd { id: "one".into() }).is_empty());
+        assert_eq!(e.on_event(E::ToolEnd { id: "two".into() }).len(), 1);
+    }
+
+    #[test]
+    fn a_leg_never_takes_stock_when_it_is_off_or_runs_as_a_prompt() {
+        let mut e = worked_for(9);
+        e.take_stock_after = None;
+        assert!(a_tool(&mut e).is_empty());
+        let mut e = running(&["ready?"]);
+        e.take_stock_after = Some(3600);
+        e.on_event(E::UserPrompt("ready?".into()));
+        e.worked = 9 * 3600;
+        assert!(a_tool(&mut e).is_empty());
+    }
+
+    #[test]
+    fn time_asleep_is_not_work() {
+        let mut e = running(&["a"]);
+        e.count_work(1_000);
+        e.count_work(1_600);
+        assert_eq!(e.worked, 600);
+        e.count_work(1_600 + 8 * 3600);
+        assert_eq!(e.worked, 600 + GAP_MAX);
+        e.count_work(0);
+        assert_eq!(e.worked, 600 + GAP_MAX, "the clock went back");
+    }
+
+    #[test]
+    fn the_wait_before_a_leg_is_not_work_on_it() {
+        let mut e = Engine::default();
+        e.add_goal("a");
+        e.count_work(1_000);
+        e.set_autorun(true);
+        e.count_work(1_600);
+        assert_eq!(e.worked, 0);
+        e.count_work(1_700);
+        assert_eq!(e.worked, 100);
+        // A goal typed in Claude's own prompt starts from zero too.
+        e.on_event(E::UserPrompt("/goal b".into()));
+        assert_eq!((e.worked, e.last_event), (0, None));
     }
 
     #[test]
