@@ -2020,6 +2020,96 @@ fn a_session_in_use_or_with_work_left_never_folds() {
     assert_eq!(folded(&mut app), [alpha]);
 }
 
+/// Opens the menu of the first project's session row and clicks an item.
+fn pick_in_session_menu(h: &mut Harness<'_, App>, item: &str) {
+    let row = h.query_all_by_label_contains("shell: ").next().unwrap();
+    row.click_secondary();
+    h.run();
+    h.get_by_label(item).click();
+    h.run();
+}
+
+#[test]
+fn a_session_moved_to_inactive_stays_there_until_brought_back() {
+    let (mut app, [zeta, _, _]) = three_projects();
+    // Folding on its own is off, and work is left: neither matters by hand.
+    app.store.set_setting("quiet_after_days", "0").unwrap();
+    let _ = app.board(zeta).add_goal("still to do");
+    app.persist(zeta);
+    let mut h = picker_window(app);
+    pick_in_session_menu(&mut h, "Move to Inactive");
+    assert!(h.query_by_label("zeta").is_none());
+    h.get_by_label("beta");
+    // It is kept: another start reads the same, with the leg still there.
+    h.state_mut().boards.clear();
+    h.get_by_label("Inactive · 1").click();
+    h.run();
+    assert_eq!(shown_projects(&h), ["beta", "alpha", "zeta"]);
+    assert_eq!(h.state_mut().board(zeta).goals().len(), 1);
+    let row = h.query_all_by_label_contains("shell: ").last().unwrap();
+    row.click_secondary();
+    h.run();
+    h.get_by_label("Move out of Inactive").click();
+    h.run();
+    assert_eq!(shown_projects(&h), ["zeta", "beta", "alpha"]);
+    assert!(h.query_by_label("Inactive · 1").is_none());
+}
+
+#[test]
+fn moving_an_open_session_to_inactive_stops_it_and_opening_brings_it_back() {
+    let (app, [zeta, _, _]) = three_projects();
+    let mut h = picker_window(app);
+    let ctx = h.ctx.clone();
+    h.state_mut().open_session(&ctx, zeta);
+    h.run();
+    pick_in_session_menu(&mut h, "Stop and move to Inactive");
+    let app = h.state_mut();
+    assert!(!app.is_live(zeta) && app.selected.is_none());
+    assert_eq!(app.store.setting(crate::LAST_SESSION).unwrap(), None);
+    assert!(crate::quiet::sessions(app).contains(&zeta));
+    app.open_session(&ctx, zeta);
+    assert!(app.is_live(zeta) && !crate::quiet::sessions(app).contains(&zeta));
+    // Stopped again, it is a session just used: not set aside any more.
+    app.close_session(zeta);
+    app.selected = None;
+    assert!(!crate::quiet::sessions(app).contains(&zeta));
+}
+
+#[test]
+fn a_session_unused_for_days_can_be_brought_back_without_opening() {
+    let (mut app, [zeta, _, _]) = three_projects();
+    used(&mut app, zeta, 10);
+    assert!(crate::quiet::sessions(&mut app).contains(&zeta));
+    crate::quiet::bring_back(&mut app, zeta);
+    assert!(!crate::quiet::sessions(&mut app).contains(&zeta) && !app.is_live(zeta));
+}
+
+#[test]
+#[ignore = "renders with wgpu; run by hand"]
+fn render_move_to_inactive() {
+    let (app, _) = three_projects();
+    let mut h = picker_window(app);
+    let row = h.query_all_by_label_contains("shell: ").next().unwrap();
+    row.click_secondary();
+    h.run();
+    let shot = |h: &mut Harness<'_, App>, name: &str| {
+        let path = format!("../target/inactive-{name}.png");
+        h.render().unwrap().save(path).unwrap();
+    };
+    shot(&mut h, "menu");
+    h.get_by_label("Move to Inactive").click();
+    h.run();
+    shot(&mut h, "folded");
+    h.get_by_label("Inactive · 1").click();
+    h.run();
+    h.query_all_by_label_contains("shell: ")
+        .last()
+        .unwrap()
+        .click_secondary();
+    h.run();
+    shot(&mut h, "back");
+}
+
 #[test]
 #[ignore = "renders with wgpu; run by hand"]
 fn render_chat_quiet() {
